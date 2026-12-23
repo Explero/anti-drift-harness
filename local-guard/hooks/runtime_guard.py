@@ -14,6 +14,7 @@ Antigravity hooks.json contract:
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -49,11 +50,29 @@ DELEGATE_DONE_RE = re.compile(
     re.IGNORECASE,
 )
 CONTRACT_READONLY_CMDS = frozenset(
-    {"cat", "type", "head", "tail", "get-content", "gc", "select-string", "grep", "rg", "findstr", "less", "more"}
-)
-CONTRACT_MUTATE_RE = re.compile(
-    r"(?:>>?|\b(?:set-content|sc|out-file|add-content|ac|clear-content|clc|new-item|ni|remove-item|ri|rename-item|rni|ren|set-item|si|del|erase|rd|rmdir|unlink|rm|mv|move|move-item|mi|cp|copy|copy-item|cpi|sed|tee|truncate|python|python3|py|pwsh|powershell|node|jq)\b|::\s*(?:write|append|delete|move|copy|replace|create))",
-    re.IGNORECASE,
+    {
+        "cat",
+        "type",
+        "head",
+        "tail",
+        "get-content",
+        "gc",
+        "select-string",
+        "grep",
+        "rg",
+        "findstr",
+        "less",
+        "more",
+        "ls",
+        "dir",
+        "gci",
+        "get-childitem",
+        "test-path",
+        "get-filehash",
+        "sha256sum",
+        "wc",
+        "stat",
+    }
 )
 CHDIR_CMDS = frozenset({"cd", "chdir", "set-location", "sl", "pushd", "push-location"})
 CONTRACT_GIT_MUTATE_SUBCMDS = frozenset(
@@ -574,12 +593,11 @@ def _split_shell_segments(cmd: str, *, split_pipe: bool = True, posix_bs: bool |
             i += 1
             continue
         if ch == "&":
-            prev_ch = cmd[i - 1] if i > 0 else " "
-            next_ch = cmd[i + 1] if i + 1 < n else " "
-            if prev_ch.isspace() and next_ch.isspace():
-                seg = "".join(cur).strip()
-                if seg:
-                    segs.append(seg)
+            prev_ch = cmd[i - 1] if i > 0 else ""
+            next_ch = cmd[i + 1] if i + 1 < n else ""
+            seg_so_far = "".join(cur).strip()
+            if seg_so_far and prev_ch not in {">", "<"} and next_ch not in {">", "<"}:
+                segs.append(seg_so_far)
                 cur = []
                 i += 1
                 continue
@@ -698,6 +716,27 @@ def _is_git_internal_path(p: Path) -> bool:
         return False
 
 
+def _extract_chdir_target(tokens: list[str]) -> str | None:
+    for t in tokens[1:]:
+        low = t.lower()
+        if low.startswith("-") or low == "/d":
+            continue
+        return t
+    return None
+
+
+def _token_matches_git_internal(tok: str) -> bool:
+    for part in re.split(r"[\\/]+", tok.strip("\"'")):
+        p = part.rstrip(". ").lower()
+        if not p:
+            continue
+        if p == ".git":
+            return True
+        if any(ch in p for ch in "*?[") and (p.startswith((".", "[")) or "git" in p) and fnmatch.fnmatchcase(".git", p):
+            return True
+    return False
+
+
 def _check_git_internals_command(cmd: str, cwd: Path | None = None) -> str | None:
     if os.environ.get("HUMAN_REANCHOR") == "1":
         return None
@@ -705,47 +744,57 @@ def _check_git_internals_command(cmd: str, cwd: Path | None = None) -> str | Non
     if any(k in low_cmd for k in GIT_CONFIG_ENV_VARS):
         return "BASELINE_TAG_PROTECTED: Refusing GIT_CONFIG_* environment override. Fix: run plain git commands or set HUMAN_REANCHOR=1."
     cur_dir = cwd or Path.cwd()
+    git_ro_subs = {"status", "diff", "show", "show-ref", "log", "rev-parse", "ls-files", "cat-file", "for-each-ref", "verify-tag", "merge-base", "check-ignore"}
     for raw_seg in _expand_segments(cmd):
         toks = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
         if not toks:
             continue
         if toks[0].lower() in CHDIR_CMDS and len(toks) >= 2:
-            dest = next((t for t in toks[1:] if not t.startswith("-")), None)
+            dest = _extract_chdir_target(toks)
             if dest:
                 p = Path(dest)
                 cur_dir = p if p.is_absolute() else (cur_dir / p)
             continue
         in_git_dir = _is_git_internal_path(cur_dir)
-        has_direct = bool(GIT_INTERNAL_RE.search(raw_seg))
+        has_direct = bool(GIT_INTERNAL_RE.search(raw_seg)) or any(_token_matches_git_internal(t) for t in toks)
         has_indirect = bool(GIT_INTERNAL_INDIRECT_RE.search(raw_seg))
         if not in_git_dir and not has_direct and not has_indirect:
             continue
         head = Path(toks[0]).name.lower()
+        has_redir = any(op in raw_seg for op in (">", ">>"))
         writes_out = any(
             (
                 (att := _output_flag_attached_value(t)) is not None
-                and (in_git_dir or GIT_INTERNAL_RE.search(att) or GIT_INTERNAL_INDIRECT_RE.search(att))
+                and (in_git_dir or GIT_INTERNAL_RE.search(att) or GIT_INTERNAL_INDIRECT_RE.search(att) or _token_matches_git_internal(att))
             )
             or (
                 _is_output_flag(t)
                 and i + 1 < len(toks)
-                and (in_git_dir or GIT_INTERNAL_RE.search(toks[i + 1]) or GIT_INTERNAL_INDIRECT_RE.search(toks[i + 1]))
+                and (
+                    in_git_dir
+                    or GIT_INTERNAL_RE.search(toks[i + 1])
+                    or GIT_INTERNAL_INDIRECT_RE.search(toks[i + 1])
+                    or _token_matches_git_internal(toks[i + 1])
+                )
             )
             for i, t in enumerate(toks)
         )
         parsed_git = _parse_git_subcommand(toks, cur_dir)
-        git_writes_internal = bool(
-            parsed_git
-            and parsed_git[1] == "bundle"
-            and "create" in [t.lower() for t in parsed_git[2]]
-        )
-        if head in CONTRACT_READONLY_CMDS and not any(op in raw_seg for op in (">", ">>")) and not writes_out:
+        if parsed_git is not None:
+            git_sub, git_rest = parsed_git[1], [t.lower() for t in parsed_git[2]]
+            git_writes_internal = git_sub == "bundle" and "create" in git_rest
+            if writes_out or has_redir or git_writes_internal or (in_git_dir and git_sub not in git_ro_subs):
+                return (
+                    "GIT_INTERNAL_PROTECTED: Refusing shell write/delete targeting .git/ internals or git config files. "
+                    "Fix: use sanctioned git commands or ask a human with HUMAN_REANCHOR=1."
+                )
             continue
-        if writes_out or git_writes_internal or CONTRACT_MUTATE_RE.search(raw_seg):
-            return (
-                "GIT_INTERNAL_PROTECTED: Refusing shell write/delete targeting .git/ internals or git config files. "
-                "Fix: use sanctioned git commands or ask a human with HUMAN_REANCHOR=1."
-            )
+        if head in CONTRACT_READONLY_CMDS and not has_redir and not writes_out and ")." not in raw_seg and "::" not in raw_seg:
+            continue
+        return (
+            "GIT_INTERNAL_PROTECTED: Refusing shell write/delete targeting .git/ internals or git config files. "
+            "Fix: use sanctioned git commands or ask a human with HUMAN_REANCHOR=1."
+        )
     return None
 
 
@@ -796,7 +845,7 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
         if not tokens:
             continue
         if tokens[0].lower() in CHDIR_CMDS and len(tokens) >= 2:
-            dest = next((t for t in tokens[1:] if not t.startswith("-")), None)
+            dest = _extract_chdir_target(tokens)
             if dest:
                 p = Path(dest)
                 cur_dir = p if p.is_absolute() else (cur_dir / p)
@@ -953,7 +1002,7 @@ def _check_git_main_command(cmd: str, cwd: Path) -> str | None:
         if not tokens:
             continue
         if tokens[0].lower() in CHDIR_CMDS and len(tokens) >= 2:
-            dest = next((t for t in tokens[1:] if not t.startswith("-")), None)
+            dest = _extract_chdir_target(tokens)
             if dest:
                 p = Path(dest)
                 cur_dir = p if p.is_absolute() else (cur_dir / p)
@@ -1170,10 +1219,12 @@ def _is_safe_contract_segment(seg: str, *, cur_dir: Path, in_pipeline: bool = Fa
     if any(op in seg for op in (">", ">>", "|")) or _writes_contract_via_output_flag(tokens):
         return False
     head = Path(tokens[0]).name.lower()
-    if head in CONTRACT_READONLY_CMDS or head in {"pytest", "ruff", "expkit"}:
+    if head in CONTRACT_READONLY_CMDS and ")." not in seg and "::" not in seg:
+        return True
+    if head in {"pytest", "ruff", "expkit"}:
         return True
     parsed_git = _parse_git_subcommand(tokens, Path("."))
-    if parsed_git and parsed_git[1] in {"status", "diff", "show", "show-ref", "log"}:
+    if parsed_git and parsed_git[1] not in CONTRACT_GIT_MUTATE_SUBCMDS:
         return True
     if head in {"python", "python.exe", "python3", "py"}:
         if not in_pipeline and _is_python_module_call(tokens, "pytest"):
@@ -1200,7 +1251,7 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
     for seg in _expand_segments(cmd):
         toks = _unwrap_shell_tokens(_tokenize_segment(seg))
         if toks and toks[0].lower() in CHDIR_CMDS and len(toks) >= 2:
-            dest = next((t for t in toks[1:] if not t.startswith("-")), None)
+            dest = _extract_chdir_target(toks)
             if dest:
                 p = Path(dest)
                 cur_dir = p if p.is_absolute() else (cur_dir / p)
@@ -1217,15 +1268,7 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
         if not mentions_contract and not mentions_updater and not is_git_mut:
             continue
         in_pipeline = any(seg in stmt for stmt in piped_stmts)
-        direct_exec_updater = bool(toks and Path(toks[0]).name.lower() == "update_contract_status.py")
-        if not is_git_mut and (
-            _is_safe_contract_segment(seg, cur_dir=cur_dir, in_pipeline=in_pipeline)
-            or (
-                not CONTRACT_MUTATE_RE.search(seg)
-                and not _writes_contract_via_output_flag(toks)
-                and not direct_exec_updater
-            )
-        ):
+        if not is_git_mut and _is_safe_contract_segment(seg, cur_dir=cur_dir, in_pipeline=in_pipeline):
             continue
         candidates = [cur_dir / "contract.json", cwd / "contract.json"]
         if parsed_git:

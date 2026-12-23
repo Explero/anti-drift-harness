@@ -400,6 +400,10 @@ def main() -> int:
             "python -m json.tool input.json contract.json",
             "echo {} > contract.json",
             "[IO.File]::WriteAllText('contract.json','{}')",
+            "[IO.File]::Open((Join-Path $PWD 'contract.json'),'Create').Close()",
+            "(Get-Item contract.json).Delete()",
+            "[IO.StreamWriter]::new('contract.json')",
+            "New-Object IO.StreamWriter 'contract.json'",
         ]:
             r = _cmd(bad_c, feat_repo)
             _expect(
@@ -658,8 +662,15 @@ def main() -> int:
         # Direct shell or file-tool mutations inside .git/ internals (incl. Windows trailing dot, cd .git, indirect git-dir, .gitconfig)
         for bad_git_int in [
             r"Remove-Item -Recurse -Force .git\refs\tags\baseline",
+            r"Remove-Item -Force .gi?\HEAD",
+            r"Remove-Item -Force .g*t\HEAD",
             r"rd -r -fo .git\refs\tags\baseline",
             r'cmd /c "rmdir /s /q .git\refs\tags\baseline"',
+            r'cmd /c "cd /d .git & del HEAD"',
+            r'cmd /c "cd /d .git&del HEAD"',
+            r'cmd /c "cd /d .git\refs\tags & rmdir /s /q baseline"',
+            r"(Get-Item -Force .git\HEAD).Delete()",
+            r"robocopy empty .git\refs\tags\baseline /MIR",
             r"cd .git; Remove-Item -Recurse -Force refs\tags\baseline",
             "Push-Location .git; Remove-Item -Recurse -Force refs",
             "chdir .git; del HEAD",
@@ -720,6 +731,9 @@ def main() -> int:
             "git show-ref --verify refs/tags/baseline/demo/v1",
             "git rev-parse --git-dir",
             "git rev-parse --absolute-git-dir",
+            "Get-Content .git/HEAD",
+            "cmd /c \"cd /d src & dir\"",
+            "Remove-Item src/*.tmp",
             "git rm src/old.py",
             "git mv a.py b.py",
             "git stash list",
