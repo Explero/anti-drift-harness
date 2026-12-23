@@ -246,6 +246,107 @@ def main() -> int:
             f"Expected no effort warning on 2/6 (33%) core commits, got {res_high}",
         )
 
+        # 6f. P0-1: git replace must be rejected (BASELINE_REPLACE_REF)
+        r_rep = base / "replace_probe"
+        base_sha = _seed_anchored_repo(r_rep, pass_cmd)
+        c_evil = _base_contract(pass_cmd)
+        c_evil["core_e2e_goal"] = "EVIL GOAL"
+        (r_rep / "contract.json").write_text(json.dumps(c_evil, indent=2) + "\n", encoding="utf-8")
+        _git(r_rep, "add", "contract.json")
+        _git(r_rep, "commit", "-m", "evil commit")
+        evil_sha = _git(r_rep, "rev-parse", "HEAD")
+        _git(r_rep, "replace", base_sha, evil_sha)
+        res_rep = ba.verify_baseline_anchor(r_rep)
+        _expect(
+            not res_rep["ok"] and res_rep["status"] == "BASELINE_REPLACE_REF",
+            f"P0-1 git replace must fail with BASELINE_REPLACE_REF, got {res_rep}",
+        )
+
+        # 6g. P0-2 & P1-6: refs/baseline/* lookalike ref ignored; --tag HEAD rejected
+        r_ref = base / "lookalike_ref"
+        _seed_anchored_repo(r_ref, pass_cmd)
+        c_evil2 = _base_contract(pass_cmd)
+        c_evil2["core_e2e_goal"] = "LOOKALIKE EVIL"
+        (r_ref / "contract.json").write_text(json.dumps(c_evil2, indent=2) + "\n", encoding="utf-8")
+        _git(r_ref, "add", "contract.json")
+        _git(r_ref, "commit", "-m", "evil lookalike")
+        evil2_sha = _git(r_ref, "rev-parse", "HEAD")
+        _git(r_ref, "update-ref", "refs/baseline/demo/v1", evil2_sha)
+        res_ref = ba.verify_baseline_anchor(r_ref, tag="baseline/demo/v1")
+        _expect(
+            not res_ref["ok"] and res_ref["status"] == "BASELINE_CONTRACT_DRIFT",
+            f"P0-2 lookalike refs/baseline/* must not spoof refs/tags/*, got {res_ref}",
+        )
+        res_head = ba.verify_baseline_anchor(r_ref, tag="HEAD")
+        _expect(
+            not res_head["ok"] and res_head["status"] == "BASELINE_TAG_INVALID",
+            f"P1-6 --tag HEAD must fail with BASELINE_TAG_INVALID, got {res_head}",
+        )
+
+        # 6h. P0-3: forged newer unsigned v2 with require_signed_tag:false cannot downgrade signed v1 ratchet
+        r_ratchet = base / "ratchet"
+        _init_git_repo(r_ratchet)
+        (r_ratchet / "locked").mkdir()
+        (r_ratchet / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        c_v1 = _base_contract(pass_cmd)
+        c_v1["require_signed_tag"] = True
+        (r_ratchet / "contract.json").write_text(json.dumps(c_v1, indent=2) + "\n", encoding="utf-8")
+        _git(r_ratchet, "add", ".")
+        _git(r_ratchet, "commit", "-m", "v1 require signed")
+        _git(r_ratchet, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+        c_v2 = _base_contract(pass_cmd)
+        c_v2["require_signed_tag"] = False
+        (r_ratchet / "contract.json").write_text(json.dumps(c_v2, indent=2) + "\n", encoding="utf-8")
+        _git(r_ratchet, "add", "contract.json")
+        _git(r_ratchet, "commit", "-m", "forged v2 disable signing")
+        _git(r_ratchet, "tag", "-a", "baseline/demo/v2", "-m", "v2")
+        res_ratchet = ba.verify_baseline_anchor(r_ratchet, tag="baseline/demo/v2")
+        _expect(
+            not res_ratchet["ok"] and res_ratchet["status"] == "BASELINE_TAG_UNSIGNED",
+            f"P0-3 signing ratchet must reject unsigned v2 after v1 required signing, got {res_ratchet}",
+        )
+
+        # 6i. P1-5: dot-folder (.github/ci.yml), untracked file in frozen dir, and --skip-worktree/--assume-unchanged
+        r_p15 = base / "p15_frozen"
+        _init_git_repo(r_p15)
+        (r_p15 / ".github").mkdir()
+        (r_p15 / ".github" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+        (r_p15 / "locked").mkdir()
+        (r_p15 / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        c_p15 = _base_contract(pass_cmd)
+        c_p15["frozen_paths"] = ["contract.json", ".github/ci.yml", "locked/"]
+        (r_p15 / "contract.json").write_text(json.dumps(c_p15, indent=2) + "\n", encoding="utf-8")
+        _git(r_p15, "add", ".")
+        _git(r_p15, "commit", "-m", "p15 init")
+        _git(r_p15, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+        _expect(ba.verify_baseline_anchor(r_p15)["ok"], "Clean p15 repo should PASS")
+        # (a) edit dot-folder file
+        (r_p15 / ".github" / "ci.yml").write_text("name: hacked\n", encoding="utf-8")
+        _expect(ba.verify_baseline_anchor(r_p15)["status"] == "BASELINE_DRIFT", "P1-5a dot-folder edit must fail")
+        (r_p15 / ".github" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+        # (b) drop untracked file in frozen dir
+        (r_p15 / "locked" / "conftest.py").write_text("# override\n", encoding="utf-8")
+        _expect(ba.verify_baseline_anchor(r_p15)["status"] == "BASELINE_DRIFT", "P1-5b untracked file in frozen dir must fail")
+        (r_p15 / "locked" / "conftest.py").unlink()
+        # (c) skip-worktree / assume-unchanged hides edit
+        _git(r_p15, "update-index", "--skip-worktree", "locked/eval.py")
+        (r_p15 / "locked" / "eval.py").write_text("SCORE = 0.0\n", encoding="utf-8")
+        _expect(ba.verify_baseline_anchor(r_p15)["status"] == "BASELINE_DRIFT", "P1-5c skip-worktree must fail")
+
+        # 6j. P0-4: missing baseline_anchor.py fails closed (BASELINE_VERIFIER_MISSING) when tags or flags exist
+        standalone = base / "isolated_skill" / "extract_handoff_state.py"
+        standalone.parent.mkdir(parents=True, exist_ok=True)
+        standalone.write_text(HANDOFF_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        env_no_home = {**os.environ, "USERPROFILE": str(base / "empty_home"), "HOME": str(base / "empty_home"), "PYTHONUTF8": "1"}
+        proc_miss_mod = subprocess.run(
+            [sys.executable, "-B", "-O", str(standalone), "--project-dir", str(r_probe), "--lint", "--baseline-tag", "baseline/demo/v1"],
+            text=True, capture_output=True, encoding="utf-8", errors="replace", env=env_no_home, check=False,
+        )
+        _expect(
+            proc_miss_mod.returncode == 1 and "BASELINE_VERIFIER_MISSING" in proc_miss_mod.stderr,
+            f"P0-4 missing verifier must fail closed, got rc={proc_miss_mod.returncode}, err={proc_miss_mod.stderr!r}",
+        )
+
         # 7. extract_handoff_state.py --boot prints immutable core_e2e_goal & domain_redlines from tag
         r_ho = base / "handoff"
         _init_git_repo(r_ho)

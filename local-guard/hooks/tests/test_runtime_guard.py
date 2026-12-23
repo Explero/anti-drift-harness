@@ -413,19 +413,29 @@ def main() -> int:
             r = _cmd(good_c, feat_repo)
             _expect(r.get("decision") == "allow", f"Allowed `{good_c}` must allow, got {r}")
 
-        # 6b. Hardened contract bypass probes: unsafe updater/pytest substring, git revert/restore/apply/stash
+        # 6b. Hardened contract bypass probes (P1-7: whole-tree git, output flags, untrusted updater path, substring)
         for bad_bypass in [
             "python evil.py # update_contract_status.py contract.json",
             'python -c "open(\'contract.json\',\'w\').write(\'{}\')" # update_contract_status.py',
             'python -c "open(\'contract.json\',\'w\').write(\'{}\')" # -m pytest',
             "python -m http.server # update_contract_status.py contract.json",
             "python evil.py update_contract_status.py contract.json",
+            "python scratch/update_contract_status.py contract.json",
             "echo bad | python scripts/update_contract_status.py contract.json",
             "python scripts/update_contract_status.py contract.json > contract.json",
+            "python -m pytest --junitxml=contract.json",
+            "git diff --output=contract.json",
+            "ruff check --output-file contract.json .",
             "git checkout HEAD -- contract.json",
+            "git checkout -- .",
+            "git reset --hard HEAD~1",
             "git restore contract.json",
+            "git restore --source=HEAD~1 .",
             "git apply --include=contract.json fix.patch",
+            "git apply evil.patch",
+            "git stash",
             "git stash push -- contract.json",
+            "git checkout-index -f contract.json",
             f"git -C {feat_repo} checkout -- contract.json",
         ]:
             r = _cmd(bad_bypass, feat_repo)
@@ -434,11 +444,20 @@ def main() -> int:
                 f"Contract bypass failed for `{bad_bypass}`: got {r}",
             )
 
-        # 6c. Immutable baseline/* Git tag protection (create/delete/force/push) + HUMAN_REANCHOR=1 override
+        # 6c. Immutable baseline/* Git tag, replace, alias, fetch, push, and .git/ write protection (P0-1..P0-3, P1-8)
         for bad_tag in [
             'git tag -a baseline/demo/v2 -m "agent-forged"',
             "git tag baseline/demo/v2",
+            "git tag --color baseline/demo/v9 HEAD",
+            "git -c alias.mk=tag mk baseline/demo/v8",
+            "git fetch . HEAD:refs/tags/baseline/demo/v7",
+            "git replace HEAD~1 HEAD",
+            "git update-ref --stdin",
+            "git update-ref refs/baseline/demo/v1 HEAD",
             "git push origin baseline/demo/v2",
+            "git push --mirror origin",
+            "git push origin --tags --force",
+            "git push --prune origin +refs/tags/*:refs/tags/*",
             "git tag -d baseline/demo/v1",
             "git tag -f baseline/demo/v1 HEAD",
             "git tag --delete baseline/demo/v1",
@@ -462,12 +481,37 @@ def main() -> int:
                 r_wrong_env.get("decision") == "deny" and "BASELINE_TAG_PROTECTED" in r_wrong_env.get("reason", ""),
                 f"HUMAN_MAIN_OVERRIDE must not bypass baseline tag guard for `{bad_tag}`: got {r_wrong_env}",
             )
-        # Read-only baseline/* queries and non-baseline scratch tags remain allowed
+        # Direct write_file/edit_file into .git/ internals must be denied
+        _, r_git_write = _run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-git-int",
+                "cwd": str(feat_repo),
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tp_small),
+                "toolCall": {
+                    "id": "w_git",
+                    "name": "write_file",
+                    "args": {"Path": str(feat_repo / ".git" / "refs" / "tags" / "baseline" / "demo" / "v9")},
+                },
+            },
+            state_env,
+        )
+        _expect(
+            r_git_write.get("decision") == "deny" and "GIT_INTERNAL_PROTECTED" in r_git_write.get("reason", ""),
+            f"Expected GIT_INTERNAL_PROTECTED for .git/ write, got {r_git_write}",
+        )
+        # Read-only baseline/* queries, non-baseline tags, and normal dev commands remain allowed (zero false positives)
         for good_tag in [
             "git tag -l baseline/*",
+            "git tag -n5 baseline/*",
             "git tag -v baseline/demo/v1",
             "git tag -d v0.1-scratch",
+            "git replace -l",
+            "git checkout feat-branch",
+            "git restore src.py",
             "python -B -O -m pytest tests/test_contract.py",
+            "python -m json.tool contract.json | findstr locked",
         ]:
             r = _cmd(good_tag, feat_repo)
             _expect(r.get("decision") == "allow", f"Allowed cmd `{good_tag}` must allow, got {r}")

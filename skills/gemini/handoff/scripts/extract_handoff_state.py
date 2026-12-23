@@ -615,6 +615,7 @@ def _load_baseline_anchor():
     candidates = [here.parent / "baseline_anchor.py"]
     if len(here.parents) >= 5:
         candidates.append(here.parents[4] / "local-guard" / "hooks" / "baseline_anchor.py")
+    candidates.append(Path.home() / ".gemini" / "config" / "hooks" / "baseline_anchor.py")
     for cand in candidates:
         if cand.is_file():
             spec = importlib.util.spec_from_file_location("baseline_anchor", cand)
@@ -628,12 +629,25 @@ def _load_baseline_anchor():
 def _check_baseline_anchor(
     root: Path, baseline_tag: str | None, run_smoke: bool, require_signed: bool = False
 ) -> dict | None:
-    if not baseline_tag:
-        rc, inside = _git(root, "rev-parse", "--is-inside-work-tree")
-        if rc != 0 or inside != "true":
-            return None
+    rc_in, inside = _git(root, "rev-parse", "--is-inside-work-tree")
+    in_git = rc_in == 0 and inside == "true"
+    if not baseline_tag and not require_signed and not in_git:
+        return None
     mod = _load_baseline_anchor()
     if mod is None:
+        has_tags = False
+        if in_git:
+            rc_t, out_t = _git(root, "tag", "--list", "baseline/*")
+            has_tags = rc_t == 0 and bool(out_t.strip())
+        if baseline_tag or require_signed or has_tags:
+            return {
+                "ok": False,
+                "status": "BASELINE_VERIFIER_MISSING",
+                "error": (
+                    "BASELINE_VERIFIER_MISSING: baseline_anchor.py not found next to extract_handoff_state.py "
+                    "or under ~/.gemini/config/hooks/; refusing to silently skip baseline verification."
+                ),
+            }
         return None
     return mod.verify_baseline_anchor(root, tag=baseline_tag, run_smoke=run_smoke, require_signed=require_signed)
 

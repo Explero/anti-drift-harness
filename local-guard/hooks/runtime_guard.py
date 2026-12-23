@@ -57,10 +57,15 @@ CONTRACT_MUTATE_RE = re.compile(
     r"(?:>>?|\b(?:set-content|sc|out-file|add-content|ac|clear-content|clc|new-item|ni|remove-item|ri|rename-item|rni|ren|set-item|si|del|erase|rm|mv|move|move-item|mi|cp|copy|copy-item|cpi|sed|tee|truncate|python|python3|py|pwsh|powershell|node|jq)\b)",
     re.IGNORECASE,
 )
-CONTRACT_GIT_MUTATE_SUBCMDS = frozenset({"checkout", "restore", "apply", "stash"})
+CONTRACT_GIT_MUTATE_SUBCMDS = frozenset(
+    {"checkout", "restore", "apply", "am", "stash", "checkout-index", "read-tree", "reset"}
+)
+CONTRACT_OUTPUT_FLAGS = frozenset(
+    {"-o", "--output", "--output-file", "--junitxml", "--report-log", "--log-file"}
+)
 SINGLE_PIPE_RE = re.compile(r"(?<!\|)\|(?!\|)")
 GIT_TAG_VALUE_OPTS = frozenset(
-    {"-m", "--message", "-F", "--file", "-u", "--local-user", "--sort", "--format", "--color", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
+    {"-m", "--message", "-F", "--file", "-u", "--local-user", "--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
 )
 TERMINAL_WAIT_STATUSES = frozenset({"completed", "failed", "cancelled", "canceled", "error", "done", "succeeded"})
 
@@ -351,11 +356,21 @@ def _parse_git_subcommand(tokens: list[str], cur_dir: Path) -> tuple[Path, str, 
     return None
 
 
+def _has_git_alias_override(tokens: list[str]) -> bool:
+    for idx, tok in enumerate(tokens):
+        low = tok.lower()
+        if low in {"-c", "--config-env"} and idx + 1 < len(tokens) and "alias." in tokens[idx + 1].lower():
+            return True
+        if low.startswith(("-calias.", "--config-env=")) and "alias." in low:
+            return True
+    return False
+
+
 def _is_baseline_ref(ref: str) -> bool:
     norm = ref.strip().lstrip("+").removeprefix(":").removeprefix("+").lower()
     if ":" in norm:
         norm = norm.split(":", 1)[1].lstrip("+")
-    return norm.removeprefix("refs/tags/").startswith("baseline/")
+    return norm.removeprefix("refs/tags/").startswith("baseline/") or norm.startswith("refs/baseline/")
 
 
 def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
@@ -376,8 +391,23 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
         if not parsed:
             continue
         git_dir, sub, rest = parsed
+        if _has_git_alias_override(tokens):
+            return (
+                f"BASELINE_TAG_PROTECTED: Refusing inline git `-c alias.*` override in {git_dir}. "
+                "Fix: run explicit git subcommands without inline alias overrides."
+            )
+        low_rest = [t.lower() for t in rest]
         blocked = False
-        if sub == "tag":
+        if any("refs/tags/baseline/" in t or "refs/baseline/" in t for t in low_rest) and sub not in {
+            "show", "log", "diff", "rev-parse", "verify-tag", "cat-file", "for-each-ref", "ls-remote", "merge-base"
+        }:
+            blocked = True
+        elif sub == "replace":
+            readonly_rep = any(t in {"-l", "--list"} for t in low_rest) and not any(
+                t in {"-d", "--delete", "-f", "--force", "--edit", "--graft"} for t in low_rest
+            )
+            blocked = not readonly_rep
+        elif sub == "tag":
             readonly_tag = False
             pos: list[str] = []
             j = 0
@@ -390,23 +420,28 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
                     after_dd = True
                 elif t in GIT_TAG_VALUE_OPTS and j + 1 < len(rest):
                     j += 1
-                elif t.lower() in {"-l", "--list", "-v", "--verify"} or re.fullmatch(r"-[lvn]+", t):
+                elif t.lower() in {"-l", "--list", "-v", "--verify"} or re.fullmatch(r"-(?:[lv]+|n\d*)", t):
                     readonly_tag = True
                 elif not t.startswith("-"):
                     pos.append(t)
                 j += 1
-            # Block ALL mutating git tag operations on baseline/* (create, delete, or force-move)
-            # so an agent cannot forge baseline/<proj>/v2 to hijack latest-tag discovery.
             blocked = (not readonly_tag) and any(_is_baseline_ref(r) for r in pos)
         elif sub == "update-ref":
-            blocked = any("refs/tags/baseline/" in t.lower() for t in rest)
+            blocked = ("--stdin" in low_rest) or any("refs/tags/baseline/" in t or "refs/baseline/" in t for t in low_rest)
         elif sub == "push":
             pos = [t for t in rest if not t.startswith("-")]
             refs = pos[1:] if len(pos) >= 2 else pos
-            blocked = any(_is_baseline_ref(r) for r in refs)
+            has_force = any(
+                t in {"-f", "--force", "--force-with-lease"} or t.startswith("--force-with-lease=")
+                for t in low_rest
+            )
+            has_bulk = any(t in {"--mirror", "--prune"} for t in low_rest)
+            has_forced_tags = ("--tags" in low_rest) and has_force
+            has_tag_glob = any("refs/tags/*" in r.lower() for r in refs)
+            blocked = has_bulk or has_forced_tags or has_tag_glob or any(_is_baseline_ref(r) for r in refs)
         if blocked:
             return (
-                f"BASELINE_TAG_PROTECTED: Refusing mutating operation on protected baseline/* tag in {git_dir}. "
+                f"BASELINE_TAG_PROTECTED: Refusing mutating operation on protected baseline/* or replace refs in {git_dir}. "
                 "Fix: only a human may cut/update baseline/* tags after inspecting raw diffs with HUMAN_REANCHOR=1."
             )
     return None
@@ -467,7 +502,39 @@ def _is_python_updater_call(tokens: list[str]) -> bool:
         if tok.startswith("-"):
             i += 1
             continue
-        return Path(tok.replace("\\", "/")).name.lower() == "update_contract_status.py"
+        norm = tok.replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        return norm.lower() == "scripts/update_contract_status.py"
+    return False
+
+
+def _writes_contract_via_output_flag(tokens: list[str]) -> bool:
+    for idx, tok in enumerate(tokens):
+        low = tok.lower()
+        if "=" in low:
+            flag, val = low.split("=", 1)
+            if flag in CONTRACT_OUTPUT_FLAGS and "contract.json" in val:
+                return True
+        elif low in CONTRACT_OUTPUT_FLAGS and idx + 1 < len(tokens) and "contract.json" in tokens[idx + 1].lower():
+            return True
+    return False
+
+
+def _is_git_broad_contract_mutator(sub: str, rest: list[str]) -> bool:
+    low_rest = [t.lower() for t in rest]
+    if sub in {"apply", "am", "stash", "checkout-index", "read-tree"}:
+        return True
+    if sub == "reset":
+        return any(t in {"--hard", "--merge", "--keep"} for t in low_rest)
+    if sub == "restore":
+        pos = [t for t in rest if not t.startswith("-")]
+        return (not pos) or any(t in {".", "./", "*", ":/"} or "contract.json" in t.lower() for t in pos)
+    if sub == "checkout":
+        if "--" in rest:
+            after = rest[rest.index("--") + 1 :]
+            return (not after) or any(t in {".", "./", "*", ":/"} or "contract.json" in t.lower() for t in after)
+        return any("contract.json" in t.lower() for t in rest)
     return False
 
 
@@ -496,7 +563,7 @@ def _is_safe_contract_segment(seg: str, *, in_pipeline: bool = False) -> bool:
     tokens = _unwrap_shell_tokens(_tokenize_segment(seg))
     if not tokens:
         return True
-    if any(op in seg for op in (">", ">>", "|")):
+    if any(op in seg for op in (">", ">>", "|")) or _writes_contract_via_output_flag(tokens):
         return False
     head = Path(tokens[0]).name.lower()
     if head in CONTRACT_READONLY_CMDS or head in {"pytest", "ruff", "expkit"}:
@@ -510,7 +577,7 @@ def _is_safe_contract_segment(seg: str, *, in_pipeline: bool = False) -> bool:
         if not in_pipeline and _is_python_updater_call(tokens):
             return True
         # `python -m json.tool [infile]` is read-only ONLY when no 2nd output-file positional arg is given!
-        if not in_pipeline and _is_python_module_call(tokens, "json.tool"):
+        if _is_python_module_call(tokens, "json.tool"):
             for idx in range(1, len(tokens)):
                 if tokens[idx].lower() == "-m" and idx + 1 < len(tokens) and tokens[idx + 1].lower() == "json.tool":
                     pos_args = [t for t in tokens[idx + 2 :] if not t.startswith("-")]
@@ -522,7 +589,7 @@ def _is_safe_contract_segment(seg: str, *, in_pipeline: bool = False) -> bool:
 
 
 def _check_contract_command(cmd: str, cwd: Path) -> str | None:
-    if os.environ.get("HUMAN_CONTRACT_UNLOCK") == "1" or "contract.json" not in cmd.lower():
+    if os.environ.get("HUMAN_CONTRACT_UNLOCK") == "1":
         return None
     piped_stmts = [s for s in re.split(r"&&|\|\||;|\r?\n", cmd) if SINGLE_PIPE_RE.search(s)]
     cur_dir = cwd
@@ -534,13 +601,19 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
                 p = Path(dest)
                 cur_dir = p if p.is_absolute() else (cur_dir / p)
             continue
-        if "contract.json" not in seg.lower():
+        parsed_git = _parse_git_subcommand(toks, cur_dir)
+        is_git_mut = bool(
+            parsed_git
+            and parsed_git[1] in CONTRACT_GIT_MUTATE_SUBCMDS
+            and _is_git_broad_contract_mutator(parsed_git[1], parsed_git[2])
+        )
+        mentions_contract = "contract.json" in seg.lower()
+        if not mentions_contract and not is_git_mut:
             continue
         in_pipeline = any(seg in stmt for stmt in piped_stmts)
-        parsed_git = _parse_git_subcommand(toks, cur_dir)
-        is_git_mut = bool(parsed_git and parsed_git[1] in CONTRACT_GIT_MUTATE_SUBCMDS)
-        if _is_safe_contract_segment(seg, in_pipeline=in_pipeline) or (
-            not is_git_mut and not CONTRACT_MUTATE_RE.search(seg)
+        if not is_git_mut and (
+            _is_safe_contract_segment(seg, in_pipeline=in_pipeline)
+            or (not CONTRACT_MUTATE_RE.search(seg) and not _writes_contract_via_output_flag(toks))
         ):
             continue
         candidates = [cur_dir / "contract.json", cwd / "contract.json"]
@@ -549,9 +622,10 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
         root = _find_git_root(parsed_git[0] if parsed_git else cur_dir)
         if root:
             candidates.append(root / "contract.json")
-        for m in re.finditer(r"[^\s\"'`;|&<>]*contract\.json", seg, re.IGNORECASE):
-            p = Path(m.group(0).strip("\"'"))
-            candidates.append(p if p.is_absolute() else (cur_dir / p))
+        if mentions_contract:
+            for m in re.finditer(r"[^\s\"'`;|&<>]*contract\.json", seg, re.IGNORECASE):
+                p = Path(m.group(0).strip("\"'"))
+                candidates.append(p if p.is_absolute() else (cur_dir / p))
         if any(_is_locked_contract(c) for c in candidates):
             return (
                 "CONTRACT_LOCKED: Locked contract.json cannot be modified by shell commands. "
@@ -672,20 +746,29 @@ def _handle_pre_tool_use(payload: dict) -> dict:
     eff_name, eff_args = _extract_tool(tool_name, tool_args)
 
     if tool_name in {"write_file", "edit_file"}:
-        if os.environ.get("HUMAN_CONTRACT_UNLOCK") != "1":
-            raw_path = str(tool_args.get("Path") or tool_args.get("path") or "")
-            if raw_path:
-                target_path = Path(raw_path)
-                if not target_path.is_absolute():
-                    target_path = base_cwd / target_path
-                if _is_locked_contract(target_path):
-                    return {
-                        "decision": "deny",
-                        "reason": (
-                            f"CONTRACT_LOCKED: Refusing {tool_name} on locked {target_path.name}. "
-                            "Fix: use the sanctioned status updater or ask the user to set HUMAN_CONTRACT_UNLOCK=1."
-                        ),
-                    }
+        raw_path = str(tool_args.get("Path") or tool_args.get("path") or "")
+        if raw_path:
+            target_path = Path(raw_path)
+            if not target_path.is_absolute():
+                target_path = base_cwd / target_path
+            if os.environ.get("HUMAN_REANCHOR") != "1" and any(
+                part.lower() == ".git" for part in target_path.parts
+            ):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"GIT_INTERNAL_PROTECTED: Refusing {tool_name} inside .git internals ({target_path}). "
+                        "Fix: use sanctioned git commands or ask a human with HUMAN_REANCHOR=1."
+                    ),
+                }
+            if os.environ.get("HUMAN_CONTRACT_UNLOCK") != "1" and _is_locked_contract(target_path):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"CONTRACT_LOCKED: Refusing {tool_name} on locked {target_path.name}. "
+                        "Fix: use the sanctioned status updater or ask the user to set HUMAN_CONTRACT_UNLOCK=1."
+                    ),
+                }
         return {"decision": "allow"}
 
     if tool_name == "run_command":

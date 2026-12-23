@@ -37,7 +37,7 @@ All components are modular. Install only the layers you need.
 
 1. Copy `rules/GEMINI.template.md` to your global Gemini instructions path (e.g., `~/.gemini/config/GEMINI.md`) and replace `<NOTES_DIR>`, `<REFERENCE_MANAGER>`, and `<COMPUTE_HANDBOOK_PATH>` with your local paths (or remove optional sections).
 2. Copy `rules/AGENTS.template.md` to your repository root as `AGENTS.md`.
-3. Copy any desired skills from `skills/gemini/` into your `~/.gemini/config/skills/` directory and replace `<SKILLS_DIR>` / `<NOTES_DIR>` placeholders in `SKILL.md`.
+3. Copy any desired skills from `skills/gemini/` into your `~/.gemini/config/skills/` directory and replace `<SKILLS_DIR>` / `<NOTES_DIR>` placeholders in `SKILL.md`. Also copy `local-guard/hooks/baseline_anchor.py` into `~/.gemini/config/hooks/baseline_anchor.py` (or next to `extract_handoff_state.py`) so `--lint`/`--boot` always find the baseline anchor verifier.
 4. Optional: set `PIN_BOARD_DIR` if you want `/pin` boards stored in a central notes folder instead of `./ideas`:
    ```bash
    export PIN_BOARD_DIR="/path/to/your/notes/ideas"
