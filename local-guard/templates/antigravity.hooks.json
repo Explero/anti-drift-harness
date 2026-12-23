@@ -1,0 +1,35 @@
+{
+  "runtime-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/local-guard/hooks/runtime_guard.py",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_t3-code_delegate_task|delegate_task|run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/local-guard/hooks/runtime_guard.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_t3-code_delegate_task|delegate_task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/local-guard/hooks/runtime_guard.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

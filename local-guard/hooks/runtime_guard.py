@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+"""Universal Antigravity runtime guard (stdlib-only, zero exp-kit coupling).
+
+Enforces 4 runtime invariants across scientific & software projects:
+1. Two-tier context watermark handoff (PreInvocation yellow warning + PreToolUse red brake).
+2. Mandatory worktree isolation for write delegates & no bare git commit/push on main/master.
+3. Per-repo single-writer lock for concurrent write delegates (PreToolUse + PostToolUse).
+4. Tamper protection for locked contract.json files (write_file/edit_file/run_command).
+
+Antigravity hooks.json contract:
+- Always exit 0; PreToolUse blocks ONLY via stdout {"decision": "deny", "reason": "..."}.
+- PreInvocation emits strict PreInvocationHookResult JSON (injectSteps / terminationBehavior).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+YELLOW_BYTES = 600 * 1024
+YELLOW_DELEGATES = 15
+YELLOW_STEPS = 120
+RED_BYTES = int(1.5 * 1024 * 1024)
+RED_DELEGATES = 30
+RED_COMPACTIONS = 1
+LOCK_TTL_SECONDS = int(os.environ.get("RUNTIME_GUARD_LOCK_TTL", "1500"))
+
+READONLY_ROLES = frozenset({"research", "review"})
+MAIN_BRANCHES = frozenset({"main", "master"})
+PROTECTED_CONTRACT_KEYS = frozenset(
+    {"claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha"}
+)
+GIT_VALUE_OPTS = frozenset(
+    {"-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
+)
+SHELL_WRAPPERS = frozenset({"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "sh", "bash"})
+DELEGATE_DONE_RE = re.compile(
+    r"Delegated task\s+\S+(?:\s+\(([^)\n]+)\))?\s+\[(completed|failed|cancelled|canceled|stopped|error)\]",
+    re.IGNORECASE,
+)
+SEGMENT_SPLIT_RE = re.compile(r"(?:\s*(?:&&|\|\||;|\r?\n|\|)\s*|(?<![>0-9])\s+&\s+(?![>0-9]))")
+CONTRACT_READONLY_CMDS = frozenset(
+    {"cat", "type", "head", "tail", "get-content", "gc", "select-string", "grep", "rg", "findstr", "less", "more"}
+)
+CONTRACT_MUTATE_RE = re.compile(
+    r"(?:>>?|\b(?:set-content|sc|out-file|add-content|ac|clear-content|clc|new-item|ni|remove-item|ri|rename-item|rni|ren|set-item|si|del|erase|rm|mv|move|move-item|mi|cp|copy|copy-item|cpi|sed|tee|truncate|python|python3|py|pwsh|powershell|node|jq)\b)",
+    re.IGNORECASE,
+)
+TERMINAL_WAIT_STATUSES = frozenset({"completed", "failed", "cancelled", "canceled", "error", "done", "succeeded"})
+
+
+@contextmanager
+def _file_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as fh:
+        if fh.tell() == 0:
+            fh.write(b"0")
+            fh.flush()
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("runtime_guard lock timed out")
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _read_json(path: Path, default: dict) -> dict:
+    if not path.is_file():
+        return dict(default)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else dict(default)
+    except (OSError, ValueError):
+        return dict(default)
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _state_dir(payload: dict) -> Path:
+    override = os.environ.get("RUNTIME_GUARD_STATE_DIR")
+    if override:
+        return Path(override)
+    art = payload.get("artifactDirectoryPath")
+    return (Path(art) / "scratch") if art else (Path(__file__).resolve().parent / ".state")
+
+
+def _global_lock_file() -> Path:
+    override = os.environ.get("RUNTIME_GUARD_STATE_DIR")
+    return (Path(override) if override else Path(__file__).resolve().parent) / ".writer_locks.json"
+
+
+def _extract_tool(tool_name: str, tool_args: dict) -> tuple[str, dict]:
+    args = tool_args if isinstance(tool_args, dict) else {}
+    if tool_name == "call_mcp_tool":
+        tname = str(args.get("ToolName") or "")
+        targs = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else {}
+        if tname == "tool_call":
+            inner_args = targs.get("arguments")
+            return str(targs.get("name") or ""), inner_args if isinstance(inner_args, dict) else {}
+        return tname, targs
+    if tool_name.startswith("mcp_t3-code_"):
+        return tool_name[len("mcp_t3-code_") :], args
+    return tool_name, args
+
+
+def _scan_transcript(transcript_path: str | None, state_file: Path, conv_id: str) -> dict:
+    empty = {"bytes": 0, "delegates": 0, "compactions": 0, "completed": []}
+    if not transcript_path:
+        return empty
+    tp = Path(transcript_path)
+    try:
+        st = tp.stat()
+    except OSError:
+        return empty
+    state = _read_json(state_file, {})
+    cache = state.get("transcript_cache", {}).get(conv_id)
+    if (
+        isinstance(cache, dict)
+        and cache.get("size") == st.st_size
+        and cache.get("mtime_ns") == st.st_mtime_ns
+    ):
+        return {
+            "bytes": st.st_size,
+            "delegates": int(cache.get("delegates", 0)),
+            "compactions": int(cache.get("compactions", 0)),
+            "completed": list(cache.get("completed", [])),
+        }
+
+    delegates, compactions, completed = 0, 0, []
+    try:
+        with tp.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
+                if not any(
+                    k in line
+                    for k in ("PLANNER_RESPONSE", "CHECKPOINT", "CONTEXT_SUMMARY", "Delegated task ")
+                ):
+                    continue
+                try:
+                    obj = json.loads(line.lstrip("\ufeff"))
+                except ValueError:
+                    continue
+                step_type = str(obj.get("type") or "")
+                if step_type == "PLANNER_RESPONSE":
+                    for tc in obj.get("tool_calls") or obj.get("toolCalls") or []:
+                        if isinstance(tc, dict):
+                            ename, _ = _extract_tool(str(tc.get("name") or ""), tc.get("args") or {})
+                            if ename == "delegate_task":
+                                delegates += 1
+                elif step_type == "CONTEXT_SUMMARY" or (
+                    step_type == "CHECKPOINT"
+                    and str(obj.get("source") or "").upper() == "SYSTEM"
+                    and "compaction" in str(obj.get("content") or "").lower()
+                ):
+                    compactions += 1
+                if step_type in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                    content = str(obj.get("content") or "")
+                    for m in DELEGATE_DONE_RE.finditer(content):
+                        completed.append(
+                            {"step_index": int(obj.get("step_index") or 0), "title": (m.group(1) or "").strip()}
+                        )
+    except OSError:
+        return {**empty, "bytes": st.st_size}
+
+    state.setdefault("transcript_cache", {})[conv_id] = {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "delegates": delegates,
+        "compactions": compactions,
+        "completed": completed[-40:],
+    }
+    try:
+        _write_json_atomic(state_file, state)
+    except OSError:
+        pass
+    return {"bytes": st.st_size, "delegates": delegates, "compactions": compactions, "completed": completed[-40:]}
+
+
+def _find_git_root(start: Path) -> Path | None:
+    try:
+        cur = start.resolve()
+    except OSError:
+        return None
+    if cur.is_file():
+        cur = cur.parent
+    for cand in (cur, *cur.parents):
+        if (cand / ".git").exists():
+            return cand
+    return None
+
+
+def _git_branch(start: Path) -> str | None:
+    root = _find_git_root(start)
+    if not root:
+        return None
+    git_entry = root / ".git"
+    git_dir = git_entry
+    if git_entry.is_file():
+        try:
+            first = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+            if first.lower().startswith("gitdir:"):
+                rel = first.split(":", 1)[1].strip()
+                git_dir = Path(rel) if Path(rel).is_absolute() else (root / rel)
+        except OSError:
+            return None
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    return head[16:].strip() if head.startswith("ref: refs/heads/") else None
+
+
+def _is_locked_contract(path: Path) -> bool:
+    if path.name.lower() != "contract.json" or not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(data, dict):
+        return True
+    if data.get("locked") is False:
+        return False
+    return data.get("locked") is True or bool(PROTECTED_CONTRACT_KEYS.intersection(data.keys()))
+
+
+def _tokenize_segment(seg: str) -> list[str]:
+    try:
+        tokens = shlex.split(seg, posix=(os.name != "nt"))
+    except ValueError:
+        tokens = seg.split()
+    return [t.strip("\"'") for t in tokens if t]
+
+
+def _unwrap_shell_tokens(tokens: list[str]) -> list[str]:
+    while tokens:
+        idx = 0
+        while idx < len(tokens) and (tokens[idx] == "&" or "=" in tokens[idx]):
+            idx += 1
+        tokens = tokens[idx:]
+        if not tokens:
+            return []
+        exe = Path(tokens[0]).name.lower()
+        if exe not in SHELL_WRAPPERS:
+            return tokens
+        i = 1
+        while i < len(tokens):
+            flag = tokens[i].lower()
+            if flag in {"/c", "/k", "-c", "-command", "/d", "/v:off", "/v:on", "-noprofile", "-noninteractive"}:
+                i += 1
+                if flag in {"/c", "/k", "-c", "-command"}:
+                    return _tokenize_segment(" ".join(tokens[i:])) if i < len(tokens) else []
+            elif flag.startswith(("/", "-")):
+                i += 1
+            else:
+                return tokens[i:]
+        return []
+    return []
+
+
+def _expand_segments(cmd: str) -> list[str]:
+    """Split a command into executable segments, recursively unwrapping shell wrappers like `cmd /c "..."`."""
+    out: list[str] = []
+    queue = [s.strip() for s in SEGMENT_SPLIT_RE.split(cmd) if s.strip()]
+    seen = 0
+    while queue and seen < 64:
+        seen += 1
+        seg = queue.pop(0)
+        tokens = _tokenize_segment(seg)
+        idx = 0
+        while idx < len(tokens) and (tokens[idx] == "&" or "=" in tokens[idx]):
+            idx += 1
+        tokens = tokens[idx:]
+        if not tokens:
+            continue
+        exe = Path(tokens[0]).name.lower()
+        if exe in SHELL_WRAPPERS:
+            i = 1
+            inner = ""
+            while i < len(tokens):
+                flag = tokens[i].lower()
+                if flag in {"/c", "/k", "-c", "-command"}:
+                    inner = " ".join(tokens[i + 1 :])
+                    break
+                if flag.startswith(("/", "-")):
+                    i += 1
+                else:
+                    inner = " ".join(tokens[i:])
+                    break
+            if inner:
+                sub_segs = [s.strip() for s in SEGMENT_SPLIT_RE.split(inner) if s.strip()]
+                queue = sub_segs + queue
+            continue
+        out.append(seg)
+    return out
+
+
+def _check_git_main_command(cmd: str, cwd: Path) -> str | None:
+    if os.environ.get("HUMAN_MAIN_OVERRIDE") == "1":
+        return None
+    cur_dir = cwd
+    for raw_seg in _expand_segments(cmd):
+        tokens = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
+        if not tokens:
+            continue
+        if tokens[0].lower() in {"cd", "set-location", "sl"} and len(tokens) >= 2:
+            dest = next((t for t in tokens[1:] if not t.startswith("-")), None)
+            if dest:
+                p = Path(dest)
+                cur_dir = p if p.is_absolute() else (cur_dir / p)
+            continue
+        if Path(tokens[0]).name.lower() not in {"git", "git.exe"}:
+            continue
+        git_dir = cur_dir
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            low_tok = tok.lower()
+            if tok == "-C" and i + 1 < len(tokens):
+                p = Path(tokens[i + 1])
+                git_dir = p if p.is_absolute() else (cur_dir / p)
+                i += 2
+            elif low_tok in GIT_VALUE_OPTS and i + 1 < len(tokens):
+                i += 2
+            elif tok.startswith("-"):
+                i += 1
+            else:
+                break
+        if i >= len(tokens):
+            continue
+        sub, rest = tokens[i].lower(), tokens[i + 1 :]
+        branch = _git_branch(git_dir)
+        if sub == "commit" and branch in MAIN_BRANCHES:
+            return (
+                f"MAIN_BRANCH_PROTECTED: Refusing `git commit` on protected branch '{branch}' in {git_dir}. "
+                "Fix: use a git worktree/feature branch, or set HUMAN_MAIN_OVERRIDE=1."
+            )
+        if sub == "push":
+            pos = [a for a in rest if not a.startswith("-")]
+            for ref in pos[1:] if len(pos) >= 2 else pos:
+                dst = ref.split(":", 1)[1] if ":" in ref else ref
+                norm = dst.lstrip("+").removeprefix("refs/heads/").lower()
+                if norm in MAIN_BRANCHES or (norm == "head" and branch in MAIN_BRANCHES):
+                    return (
+                        f"MAIN_BRANCH_PROTECTED: Refusing `git push` targeting '{branch if norm == 'head' else norm}'. "
+                        "Fix: push a feature branch/worktree, or set HUMAN_MAIN_OVERRIDE=1."
+                    )
+            if branch in MAIN_BRANCHES and len(pos) < 2:
+                return (
+                    f"MAIN_BRANCH_PROTECTED: Refusing bare `git push` on protected branch '{branch}' in {git_dir}. "
+                    "Fix: push a feature branch/worktree, or set HUMAN_MAIN_OVERRIDE=1."
+                )
+    return None
+
+
+def _is_safe_contract_segment(seg: str) -> bool:
+    tokens = _unwrap_shell_tokens(_tokenize_segment(seg))
+    if not tokens:
+        return True
+    if any(op in seg for op in (">", ">>")):
+        return False
+    head = Path(tokens[0]).name.lower()
+    if head in CONTRACT_READONLY_CMDS or head in {"pytest", "ruff", "expkit"}:
+        return True
+    if head in {"git", "git.exe"} and len(tokens) >= 2 and tokens[1].lower() in {"status", "diff", "show", "log"}:
+        return True
+    if head in {"python", "python.exe", "python3", "py"}:
+        low_seg = seg.lower()
+        if " -m pytest" in low_seg or "update_contract_status.py" in low_seg:
+            return True
+        # `python -m json.tool [infile]` is read-only ONLY when no 2nd output-file positional arg is given!
+        for idx in range(len(tokens) - 1):
+            if tokens[idx] == "-m" and tokens[idx + 1].lower() == "json.tool":
+                pos_args = [t for t in tokens[idx + 2 :] if not t.startswith("-")]
+                return len(pos_args) <= 1
+    return False
+
+
+def _check_contract_command(cmd: str, cwd: Path) -> str | None:
+    if os.environ.get("HUMAN_CONTRACT_UNLOCK") == "1" or "contract.json" not in cmd.lower():
+        return None
+    cur_dir = cwd
+    for seg in _expand_segments(cmd):
+        toks = _tokenize_segment(seg)
+        if toks and toks[0].lower() in {"cd", "set-location", "sl"} and len(toks) >= 2:
+            dest = next((t for t in toks[1:] if not t.startswith("-")), None)
+            if dest:
+                p = Path(dest)
+                cur_dir = p if p.is_absolute() else (cur_dir / p)
+            continue
+        if "contract.json" not in seg.lower():
+            continue
+        if _is_safe_contract_segment(seg) or not CONTRACT_MUTATE_RE.search(seg):
+            continue
+        candidates = [cur_dir / "contract.json", cwd / "contract.json"]
+        root = _find_git_root(cur_dir)
+        if root:
+            candidates.append(root / "contract.json")
+        for m in re.finditer(r"[^\s\"'`;|&<>]*contract\.json", seg, re.IGNORECASE):
+            p = Path(m.group(0).strip("\"'"))
+            candidates.append(p if p.is_absolute() else (cur_dir / p))
+        if any(_is_locked_contract(c) for c in candidates):
+            return (
+                "CONTRACT_LOCKED: Locked contract.json cannot be modified by shell commands. "
+                "Fix: use the sanctioned status updater or ask the user to set HUMAN_CONTRACT_UNLOCK=1."
+            )
+    return None
+
+
+def _handle_pre_invocation(payload: dict) -> dict:
+    if int(payload.get("invocationNum") or 0) != 0:
+        return {}
+    conv_id = str(payload.get("conversationId") or "unknown")
+    state_file = _state_dir(payload) / ".hook_state.json"
+    metrics = _scan_transcript(payload.get("transcriptPath"), state_file, conv_id)
+    steps = int(payload.get("initialNumSteps") or 0)
+
+    is_red = (
+        metrics["bytes"] >= RED_BYTES
+        or metrics["delegates"] >= RED_DELEGATES
+        or metrics["compactions"] >= RED_COMPACTIONS
+    )
+    is_yellow = (
+        metrics["bytes"] >= YELLOW_BYTES
+        or metrics["delegates"] >= YELLOW_DELEGATES
+        or steps >= YELLOW_STEPS
+    )
+    bucket = "red" if is_red else ("yellow" if is_yellow else None)
+
+    state = _read_json(state_file, {})
+    warned = state.setdefault("warned_buckets", {})
+    prev = warned.get(conv_id)
+    if bucket is None:
+        if conv_id in warned:
+            del warned[conv_id]
+            try:
+                _write_json_atomic(state_file, state)
+            except OSError:
+                pass
+        return {}
+    if prev == bucket or (prev == "red" and bucket == "yellow"):
+        return {}
+
+    warned[conv_id] = bucket
+    try:
+        _write_json_atomic(state_file, state)
+    except OSError:
+        pass
+    kb = metrics["bytes"] // 1024
+    if bucket == "red":
+        msg = (
+            f"[RUNTIME_GUARD RED] Context watermark reached (transcript={kb}KB, delegates={metrics['delegates']}, "
+            f"compactions={metrics['compactions']}). New delegate_task calls are blocked until /handoff."
+        )
+        umd = f"**上下文红灯刹车**：`{kb} KB` / 派单 `{metrics['delegates']}` 次 / 压缩 `{metrics['compactions']}` 次。请先执行 `/handoff` 冷启动新会话。"
+    else:
+        msg = (
+            f"[RUNTIME_GUARD YELLOW] Context watermark warning (transcript={kb}KB, delegates={metrics['delegates']}, "
+            f"steps={steps}). Finish the current milestone and run /handoff."
+        )
+        umd = f"**上下文黄灯预警**：`{kb} KB` / 派单 `{metrics['delegates']}` 次 / 步数 `{steps}`。建议本小里程碑收尾后执行 `/handoff`。"
+    return {"injectSteps": [{"systemMessage": {"systemMessage": msg, "metadata": {"user_markdown": umd}}}]}
+
+
+def _repo_key(eff_args: dict, cwd: Path) -> str:
+    target = eff_args.get("target") or {}
+    env_id = str(target.get("environmentId") or "local").strip()
+    proj_id = str(target.get("projectId") or "").strip()
+    if proj_id:
+        return f"{env_id}::{proj_id}"
+    root = _find_git_root(cwd)
+    return f"{env_id}::{str(root or cwd.resolve()).lower()}"
+
+
+def _prune_locks(
+    locks: dict, conv_id: str, metrics: dict, last_user_input: str, has_transcript: bool, now: float
+) -> dict:
+    if os.environ.get("RUNTIME_GUARD_CLEAR_LOCK") == "1":
+        return {}
+    tp_completed = list(metrics.get("completed") or [])
+    live_titles = (
+        [] if has_transcript else [(m.group(1) or "").strip() for m in DELEGATE_DONE_RE.finditer(last_user_input or "")]
+    )
+
+    kept: dict = {}
+    for repo, info in locks.items():
+        if not isinstance(info, dict) or now - float(info.get("started_at") or 0) > LOCK_TTL_SECONDS:
+            continue
+        if info.get("conversation_id") == conv_id:
+            lock_title = str(info.get("title") or "").strip()
+            lock_step = int(info.get("step_idx") or 0)
+            # When transcript exists, it is the single source of truth with monotonic step_index (zero lastUserInput replay!).
+            done_tp = any(
+                int(c.get("step_index") or 0) > lock_step
+                and (
+                    (lock_title and c.get("title") and lock_title.lower() == c["title"].lower())
+                    or (not lock_title and not c.get("title"))
+                )
+                for c in tp_completed
+            )
+            acq_input = str(info.get("acquired_last_user_input") or "")
+            done_live = (not has_transcript) and bool(last_user_input) and last_user_input != acq_input and any(
+                (lock_title and t and lock_title.lower() == t.lower()) or (not lock_title and not t)
+                for t in live_titles
+            )
+            if done_tp or done_live:
+                continue
+        kept[repo] = info
+    return kept
+
+
+def _handle_pre_tool_use(payload: dict) -> dict:
+    tool_call = payload.get("toolCall") or {}
+    tool_name = str(tool_call.get("name") or "")
+    tool_id = str(tool_call.get("id") or "")
+    tool_args = tool_call.get("args") or {}
+    base_cwd = Path(str(tool_args.get("Cwd") or tool_args.get("cwd") or payload.get("cwd") or os.getcwd()))
+    conv_id = str(payload.get("conversationId") or "unknown")
+    eff_name, eff_args = _extract_tool(tool_name, tool_args)
+
+    if tool_name in {"write_file", "edit_file"}:
+        if os.environ.get("HUMAN_CONTRACT_UNLOCK") != "1":
+            raw_path = str(tool_args.get("Path") or tool_args.get("path") or "")
+            if raw_path:
+                target_path = Path(raw_path)
+                if not target_path.is_absolute():
+                    target_path = base_cwd / target_path
+                if _is_locked_contract(target_path):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"CONTRACT_LOCKED: Refusing {tool_name} on locked {target_path.name}. "
+                            "Fix: use the sanctioned status updater or ask the user to set HUMAN_CONTRACT_UNLOCK=1."
+                        ),
+                    }
+        return {"decision": "allow"}
+
+    if tool_name == "run_command":
+        cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        reason = _check_contract_command(cmd, base_cwd) or _check_git_main_command(cmd, base_cwd)
+        return {"decision": "deny", "reason": reason} if reason else {"decision": "allow"}
+
+    if eff_name == "delegate_task":
+        state_file = _state_dir(payload) / ".hook_state.json"
+        metrics = _scan_transcript(payload.get("transcriptPath"), state_file, conv_id)
+        art = payload.get("artifactDirectoryPath")
+        bypass = os.environ.get("RUNTIME_GUARD_HANDOFF_BYPASS") == "1" or bool(
+            art and (Path(art) / "scratch" / ".handoff_override").is_file()
+        )
+        if not bypass and (
+            metrics["bytes"] >= RED_BYTES
+            or metrics["delegates"] >= RED_DELEGATES
+            or metrics["compactions"] >= RED_COMPACTIONS
+        ):
+            kb = metrics["bytes"] // 1024
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"CONTEXT_HANDOFF_REQUIRED: transcript={kb}KB, delegates={metrics['delegates']}, "
+                    f"compactions={metrics['compactions']}. Fix: run /handoff (extract_handoff_state.py + "
+                    "t3_thread_launch) or set RUNTIME_GUARD_HANDOFF_BYPASS=1 / scratch/.handoff_override."
+                ),
+            }
+
+        role = str(eff_args.get("role") or "").strip().lower()
+        if role not in READONLY_ROLES:
+            target = eff_args.get("target") or {}
+            env_id = str(target.get("environmentId") or "").strip()
+            if env_id:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"WORKTREE_REQUIRED: Linked remote environment '{env_id}' does not support "
+                        "isolation='worktree' in delegate_task. Fix: use `t3_thread_launch` with "
+                        "`environmentId`, `projectId`, `workspaceStrategy: {\"type\": \"worktree\", ...}`, "
+                        "and `notifyOnCompletion: true` (or use role='research'/'review' for read-only work)."
+                    ),
+                }
+            if (target.get("projectId") or _find_git_root(base_cwd)) and eff_args.get("isolation") != "worktree":
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"WORKTREE_REQUIRED: Write delegate_task (role='{role or 'unspecified'}') must set "
+                        '`"isolation": "worktree"` (or use role="research"/"review" for read-only work).'
+                    ),
+                }
+
+            lock_file = _global_lock_file()
+            repo = _repo_key(eff_args, base_cwd)
+            now = time.time()
+            try:
+                has_tp = bool(payload.get("transcriptPath") and Path(str(payload["transcriptPath"])).is_file())
+                with _file_lock(lock_file.with_suffix(".lock")):
+                    locks = _prune_locks(
+                        _read_json(lock_file, {}),
+                        conv_id,
+                        metrics,
+                        str(payload.get("lastUserInput") or ""),
+                        has_tp,
+                        now,
+                    )
+                    existing = locks.get(repo)
+                    if existing and existing.get("tool_call_id") != tool_id:
+                        age = int(max(0, now - float(existing.get("started_at") or now)))
+                        holder = existing.get("title") or existing.get("tool_call_id") or "unknown"
+                        _write_json_atomic(lock_file, locks)
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"SINGLE_WRITER_LOCK: Repo '{repo}' already has an active writer delegate "
+                                f"('{holder}', started {age}s ago). Wait for completion, cancel it via "
+                                "task_cancel, use role='research'/'review', or set RUNTIME_GUARD_CLEAR_LOCK=1."
+                            ),
+                        }
+                    locks[repo] = {
+                        "tool_call_id": tool_id,
+                        "conversation_id": conv_id,
+                        "client_request_id": str(eff_args.get("clientRequestId") or ""),
+                        "mode": str(eff_args.get("mode") or "async"),
+                        "title": str(eff_args.get("title") or ""),
+                        "step_idx": int(payload.get("stepIdx") or 0),
+                        "acquired_last_user_input": str(payload.get("lastUserInput") or ""),
+                        "started_at": now,
+                    }
+                    _write_json_atomic(lock_file, locks)
+            except (TimeoutError, OSError) as exc:
+                # Fail-closed with exit 0 on lock contention so host never fails open!
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"SINGLE_WRITER_LOCK_BUSY: Could not acquire writer lock for '{repo}' ({exc}). "
+                        "Retry shortly or set RUNTIME_GUARD_CLEAR_LOCK=1."
+                    ),
+                }
+    return {"decision": "allow"}
+
+
+def _handle_post_tool_use(payload: dict) -> dict:
+    tool_call = payload.get("toolCall") or {}
+    tool_id = str(tool_call.get("id") or "")
+    eff_name, eff_args = _extract_tool(str(tool_call.get("name") or ""), tool_call.get("args") or {})
+    conv_id = str(payload.get("conversationId") or "unknown")
+    if eff_name not in {"delegate_task", "task_cancel"}:
+        return {}
+    lock_file = _global_lock_file()
+    if not lock_file.is_file():
+        return {}
+
+    has_err = bool(payload.get("error"))
+    has_result = "result" in payload
+    res = payload.get("result")
+    wait_finished = (not has_result) or (
+        isinstance(res, dict)
+        and not bool(res.get("timedOut"))
+        and not bool(res.get("waitTimedOut"))
+        and str(res.get("status") or "").lower() in TERMINAL_WAIT_STATUSES
+    )
+    release_delegate = eff_name == "delegate_task" and (
+        has_err or (str(eff_args.get("mode") or "async") == "wait" and wait_finished)
+    )
+    cancel_task_id = str(eff_args.get("taskId") or "").strip()
+    release_cancel = eff_name == "task_cancel" and not has_err and bool(cancel_task_id)
+    if not release_delegate and not release_cancel:
+        return {}
+
+    try:
+        with _file_lock(lock_file.with_suffix(".lock")):
+            locks = _read_json(lock_file, {})
+            changed = False
+            for repo in list(locks.keys()):
+                info = locks[repo]
+                if not isinstance(info, dict) or (release_delegate and info.get("tool_call_id") == tool_id):
+                    del locks[repo]
+                    changed = True
+                elif release_cancel and info.get("conversation_id") == conv_id:
+                    req_id = str(info.get("client_request_id") or "")
+                    tid = str(info.get("tool_call_id") or "")
+                    matched = (bool(tid) and cancel_task_id == tid) or (
+                        bool(req_id)
+                        and (
+                            cancel_task_id == req_id
+                            or cancel_task_id.endswith((":" + req_id, "%3A" + req_id, "%3a" + req_id))
+                        )
+                    )
+                    if matched:
+                        del locks[repo]
+                        changed = True
+            if changed:
+                _write_json_atomic(lock_file, locks)
+    except (TimeoutError, OSError):
+        pass
+    return {}
+
+
+def process_event(payload: dict) -> dict:
+    event = str(payload.get("hookEventName") or "")
+    if event == "PreInvocation":
+        return _handle_pre_invocation(payload)
+    if event == "PreToolUse":
+        return _handle_pre_tool_use(payload)
+    if event == "PostToolUse":
+        return _handle_post_tool_use(payload)
+    return {}
+
+
+def main() -> int:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    raw = sys.stdin.read().lstrip("\ufeff")
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        print("{}")
+        return 0
+    if not isinstance(payload, dict):
+        print("{}")
+        return 0
+    try:
+        out = process_event(payload)
+    except (OSError, ValueError, TypeError, KeyError, TimeoutError) as exc:
+        out = (
+            {"decision": "deny", "reason": f"RUNTIME_GUARD_INTERNAL_ERROR: {type(exc).__name__}: {exc}"}
+            if payload.get("hookEventName") == "PreToolUse"
+            else {}
+        )
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

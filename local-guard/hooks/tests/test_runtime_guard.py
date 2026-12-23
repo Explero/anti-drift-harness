@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""DoD-1 & DoD-2 regression tests for runtime_guard.py (including all red-team bypass probes P0-01..P0-05 & P1-03)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+
+HOOK_DIR = Path(__file__).resolve().parents[1]
+SCRIPT = HOOK_DIR / "runtime_guard.py"
+sys.path.insert(0, str(HOOK_DIR))
+
+import runtime_guard as rg
+
+
+def _run_hook(
+    payload: dict, extra_env: dict[str, str] | None = None, encoding: str = "utf-8"
+) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONUTF8": "1"}
+    if extra_env:
+        env.update(extra_env)
+    cmd = ["cmd", "/c", f"{sys.executable} -X utf8 {SCRIPT}"] if os.name == "nt" else [sys.executable, "-X", "utf8", str(SCRIPT)]
+    proc = subprocess.run(
+        cmd,
+        input=json.dumps(payload, ensure_ascii=False).encode(encoding),
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Hook exited non-zero ({proc.returncode}): stderr={proc.stderr!r}")
+    out = json.loads((proc.stdout.decode("utf-8", errors="replace").strip()) or "{}")
+    return proc.returncode, out
+
+
+def _make_git_repo(path: Path, branch: str = "main") -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / ".git").mkdir()
+    (path / ".git" / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
+
+
+def _write_transcript(
+    path: Path,
+    *,
+    delegates: int = 0,
+    compactions: int = 0,
+    pad_bytes: int = 0,
+    completed_events: list[tuple[int, str]] | None = None,
+    encoding: str = "utf-8",
+) -> None:
+    lines: list[str] = []
+    idx = 0
+    for i in range(delegates):
+        lines.append(
+            json.dumps(
+                {
+                    "step_index": idx,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "t3-code",
+                                "ToolName": "delegate_task",
+                                "Arguments": {"role": "implementation", "title": f"t{i}"},
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+        idx += 1
+    for _ in range(compactions):
+        lines.append(
+            json.dumps(
+                {
+                    "step_index": idx,
+                    "source": "SYSTEM",
+                    "type": "CHECKPOINT",
+                    "content": "# Resuming from a compaction\n\nYou are continuing work.",
+                }
+            )
+        )
+        idx += 1
+    for step_i, title in completed_events or []:
+        lines.append(
+            json.dumps(
+                {
+                    "step_index": step_i,
+                    "type": "USER_INPUT",
+                    "content": f"Delegated task node:t1 ({title}) [completed]: done",
+                }
+            )
+        )
+    if pad_bytes > 0:
+        lines.append(json.dumps({"step_index": idx + 1, "type": "GENERIC", "content": "x" * pad_bytes}))
+    path.write_text("\n".join(lines) + "\n", encoding=encoding)
+
+
+def _delegate_payload(
+    *,
+    cwd: Path,
+    art: Path,
+    tp: Path,
+    conv: str = "c1",
+    tool_id: str = "call_1",
+    role: str = "implementation",
+    isolation: str | None = "worktree",
+    mode: str = "async",
+    title: str = "Task A",
+    project_id: str | None = "proj-1",
+    environment_id: str | None = None,
+    step_idx: int = 5,
+    client_req_id: str = "",
+) -> dict:
+    d_args: dict = {"role": role, "mode": mode, "title": title, "task": "do work"}
+    if isolation is not None:
+        d_args["isolation"] = isolation
+    if client_req_id:
+        d_args["clientRequestId"] = client_req_id
+    target: dict = {}
+    if environment_id:
+        target["environmentId"] = environment_id
+    if project_id:
+        target["projectId"] = project_id
+    if target:
+        d_args["target"] = target
+    return {
+        "hookEventName": "PreToolUse",
+        "conversationId": conv,
+        "artifactDirectoryPath": str(art),
+        "transcriptPath": str(tp),
+        "cwd": str(cwd),
+        "stepIdx": step_idx,
+        "toolCall": {
+            "id": tool_id,
+            "name": "call_mcp_tool",
+            "args": {"ServerName": "t3-code", "ToolName": "delegate_task", "Arguments": d_args},
+        },
+    }
+
+
+def _expect(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        state_env = {"RUNTIME_GUARD_STATE_DIR": str(base / "state")}
+        art = base / "art"
+        art.mkdir()
+        repo = base / "repo"
+        _make_git_repo(repo, branch="main")
+        feat_repo = base / "feat_repo"
+        _make_git_repo(feat_repo, branch="feat/upgrade")
+
+        # 1. PreInvocation yellow warning fires once at inv=0, skips inv=1, dedupes repeat inv=0
+        tp_yellow = base / "yellow.jsonl"
+        _write_transcript(tp_yellow, pad_bytes=620 * 1024)
+        p_inv1 = {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-y",
+            "invocationNum": 1,
+            "initialNumSteps": 10,
+            "transcriptPath": str(tp_yellow),
+            "artifactDirectoryPath": str(art),
+            "cwd": str(repo),
+        }
+        _, out = _run_hook(p_inv1, state_env)
+        _expect(out == {}, f"inv=1 should not inject, got {out}")
+
+        p_inv0 = {**p_inv1, "invocationNum": 0}
+        _, out1 = _run_hook(p_inv0, state_env)
+        _expect("YELLOW" in out1["injectSteps"][0]["systemMessage"]["systemMessage"], f"Expected yellow, got {out1}")
+        _, out2 = _run_hook(p_inv0, state_env)
+        _expect(out2 == {}, f"Second inv=0 should be deduped, got {out2}")
+
+        # 2. Red brake on 1 compaction + UTF-8 BOM transcript (P1-03) + bypass + whitelist
+        tp_comp = base / "comp1_bom.jsonl"
+        _write_transcript(tp_comp, compactions=1, encoding="utf-8-sig")
+        _, out_red = _run_hook(
+            _delegate_payload(cwd=repo, art=art, tp=tp_comp, conv="conv-r1", tool_id="r1"), state_env
+        )
+        _expect(
+            out_red.get("decision") == "deny" and "CONTEXT_HANDOFF_REQUIRED" in out_red.get("reason", ""),
+            f"BOM compaction transcript must deny, got {out_red}",
+        )
+        _, out_byp = _run_hook(
+            _delegate_payload(cwd=repo, art=art, tp=tp_comp, conv="conv-r1", tool_id="r2", role="research", isolation=None),
+            {**state_env, "RUNTIME_GUARD_HANDOFF_BYPASS": "1"},
+        )
+        _expect(out_byp.get("decision") == "allow", f"Bypass env must allow, got {out_byp}")
+
+        # 3. Worktree enforcement: local write needs worktree, remote write points to t3_thread_launch, review allowed
+        tp_small = base / "small.jsonl"
+        _write_transcript(tp_small, delegates=1)
+        _, out_nowt = _run_hook(
+            _delegate_payload(cwd=repo, art=art, tp=tp_small, conv="conv-wt", tool_id="wt1", isolation="shared"),
+            state_env,
+        )
+        _expect(
+            out_nowt.get("decision") == "deny" and "WORKTREE_REQUIRED" in out_nowt.get("reason", ""),
+            f"Local write without worktree must deny, got {out_nowt}",
+        )
+        _, out_rem = _run_hook(
+            _delegate_payload(
+                cwd=repo, art=art, tp=tp_small, conv="conv-wt", tool_id="wt_rem", environment_id="gpu01", isolation="worktree"
+            ),
+            state_env,
+        )
+        _expect(
+            out_rem.get("decision") == "deny" and "t3_thread_launch" in out_rem.get("reason", ""),
+            f"Remote write delegate_task must direct to t3_thread_launch, got {out_rem}",
+        )
+        _, out_ro = _run_hook(
+            _delegate_payload(
+                cwd=repo, art=art, tp=tp_small, conv="conv-wt", tool_id="wt2", role="review", environment_id="gpu01", isolation=None
+            ),
+            state_env,
+        )
+        _expect(out_ro.get("decision") == "allow", f"Remote review must allow, got {out_ro}")
+
+        # 4. Single-writer lock + P0-03 (failed/unrelated task_cancel), P0-04 (wait timeout & stale history), P0-05 (lock busy -> exit 0 deny)
+        _, out_w1 = _run_hook(
+            _delegate_payload(
+                cwd=repo, art=art, tp=tp_small, conv="conv-sw", tool_id="w1", title="A", project_id="p-lock", step_idx=7, client_req_id="req-1"
+            ),
+            state_env,
+        )
+        _expect(out_w1.get("decision") == "allow", f"1st writer must allow, got {out_w1}")
+
+        # P0-03 & R2: failed OR unrelated successful task_cancel (incl. req-1 vs req-10 prefix trap) must NOT release lock
+        _run_hook(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "conv-sw",
+                "error": "task not found",
+                "toolCall": {
+                    "id": "cancel-fail",
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": "t3-code", "ToolName": "task_cancel", "Arguments": {"taskId": "other"}},
+                },
+            },
+            state_env,
+        )
+        _run_hook(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "conv-sw",
+                "toolCall": {
+                    "id": "cancel-unrelated",
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": "t3-code", "ToolName": "task_cancel", "Arguments": {"taskId": "node:delegate-task:req-10"}},
+                },
+            },
+            state_env,
+        )
+        _, out_w2 = _run_hook(
+            _delegate_payload(cwd=repo, art=art, tp=tp_small, conv="conv-sw", tool_id="w2", title="B", project_id="p-lock", step_idx=8),
+            state_env,
+        )
+        _expect(
+            out_w2.get("decision") == "deny" and "SINGLE_WRITER_LOCK" in out_w2.get("reason", ""),
+            f"P0-03/R2: failed or unrelated/prefix task_cancel must keep lock, got {out_w2}",
+        )
+
+        # P0-04a & R2: mode=wait with timedOut=True or status='queued' must NOT release lock
+        w_env = {"RUNTIME_GUARD_STATE_DIR": str(base / "state_wait")}
+        _, out_wt1 = _run_hook(
+            _delegate_payload(cwd=repo, art=art, tp=tp_small, conv="conv-w", tool_id="ww1", mode="wait", project_id="p-wait"),
+            w_env,
+        )
+        _expect(out_wt1.get("decision") == "allow", f"wait writer 1 should allow, got {out_wt1}")
+        for non_term in [{"status": "running", "timedOut": True}, {"status": "queued"}]:
+            _run_hook(
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "conv-w",
+                    "result": non_term,
+                    "toolCall": {
+                        "id": "ww1",
+                        "name": "call_mcp_tool",
+                        "args": {"ServerName": "t3-code", "ToolName": "delegate_task", "Arguments": {"mode": "wait"}},
+                    },
+                },
+                w_env,
+            )
+            _, out_wt2 = _run_hook(
+                _delegate_payload(cwd=repo, art=art, tp=tp_small, conv="conv-w", tool_id="ww2", project_id="p-wait"),
+                w_env,
+            )
+            _expect(
+                out_wt2.get("decision") == "deny" and "SINGLE_WRITER_LOCK" in out_wt2.get("reason", ""),
+                f"P0-04a/R2: non-terminal wait ({non_term}) must keep lock, got {out_wt2}",
+            )
+
+        # P0-04b & R2/R3: stale completion at step 1, replayed lastUserInput (even when changed since lock!), and untitled completion must NOT release titled lock at step 7
+        tp_hist = base / "hist.jsonl"
+        _write_transcript(tp_hist, completed_events=[(1, "A"), (9, "")])
+        h_env = {"RUNTIME_GUARD_STATE_DIR": str(base / "state_hist")}
+        p_h1 = _delegate_payload(cwd=repo, art=art, tp=tp_hist, conv="conv-h", tool_id="h1", title="A", project_id="p-hist", step_idx=7)
+        p_h1["lastUserInput"] = "start A"
+        _, out_h1 = _run_hook(p_h1, h_env)
+        _expect(out_h1.get("decision") == "allow", f"h1 should allow, got {out_h1}")
+        p_h2 = _delegate_payload(cwd=repo, art=art, tp=tp_hist, conv="conv-h", tool_id="h2", title="B", project_id="p-hist", step_idx=8)
+        p_h2["lastUserInput"] = "Delegated task node:t1 (A) [completed]: done"
+        _, out_h2 = _run_hook(p_h2, h_env)
+        _expect(
+            out_h2.get("decision") == "deny" and "SINGLE_WRITER_LOCK" in out_h2.get("reason", ""),
+            f"P0-04b/R3: replayed lastUserInput or untitled completion must NOT release lock, got {out_h2}",
+        )
+
+        # Newer completion at step_index=10 DOES release lock
+        _write_transcript(tp_hist, completed_events=[(1, "A"), (10, "A")])
+        _, out_h3 = _run_hook(
+            _delegate_payload(cwd=repo, art=art, tp=tp_hist, conv="conv-h", tool_id="h3", title="A", project_id="p-hist", step_idx=11),
+            h_env,
+        )
+        _expect(out_h3.get("decision") == "allow", f"Newer completion at step 10 must release lock, got {out_h3}")
+
+        # P0-05: Lock file contention on Windows returns exit 0 + deny (never fail-open!)
+        if os.name == "nt":
+            lock_path = base / "state" / ".writer_locks.lock"
+            with lock_path.open("r+b") as fh:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                try:
+                    rc_busy, out_busy = _run_hook(
+                        _delegate_payload(cwd=repo, art=art, tp=tp_small, conv="conv-sw", tool_id="w_busy", project_id="p-lock"),
+                        state_env,
+                    )
+                finally:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            _expect(
+                rc_busy == 0 and out_busy.get("decision") == "deny" and "SINGLE_WRITER_LOCK_BUSY" in out_busy.get("reason", ""),
+                f"P0-05: lock contention must exit 0 + deny, got rc={rc_busy}, out={out_busy}",
+            )
+
+        # 5. P0-02 & P1-03: git main protection bypasses (cmd /c, git -c, git push origin HEAD, args.Cwd, BOM stdin)
+        def _cmd(cmdline: str, cwd_p: Path, extra_args: dict | None = None, enc: str = "utf-8") -> dict:
+            targs = {"CommandLine": cmdline, **(extra_args or {})}
+            _, res = _run_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-git",
+                    "cwd": str(cwd_p),
+                    "toolCall": {"id": "g1", "name": "run_command", "args": targs},
+                },
+                state_env,
+                encoding=enc,
+            )
+            return res
+
+        for bad_git in [
+            'git commit -m "x"',
+            "cmd /c git commit -m x",
+            'cmd /c "echo OK & git commit -m x"',
+            "git -c core.autocrlf=false commit -m x",
+            "git push origin HEAD",
+            "git push origin +main",
+            "git push origin main",
+        ]:
+            r = _cmd(bad_git, repo)
+            _expect(
+                r.get("decision") == "deny" and "MAIN_BRANCH_PROTECTED" in r.get("reason", ""),
+                f"P0-02 failed for `{bad_git}`: got {r}",
+            )
+        # BOM stdin must still deny
+        r_bom = _cmd("git commit -m x", repo, enc="utf-8-sig")
+        _expect(r_bom.get("decision") == "deny", f"P1-03 BOM stdin must deny, got {r_bom}")
+        # args.Cwd pointing to main repo while outer cwd is parent
+        r_acwd = _cmd("git commit -m x", base, extra_args={"Cwd": str(repo)})
+        _expect(r_acwd.get("decision") == "deny", f"P0-02 args.Cwd main commit must deny, got {r_acwd}")
+        # Feature branch commit allowed
+        _expect(_cmd("git commit -m ok", feat_repo).get("decision") == "allow", "feat commit must allow")
+
+        # 6. P0-01: contract.json tamper protection (chained commands, Clear-Content, json.tool allow)
+        c_locked = feat_repo / "contract.json"
+        c_locked.write_text(json.dumps({"locked": True, "core_e2e_goal": "e2e"}), encoding="utf-8")
+        for bad_c in [
+            "Set-Content contract.json x",
+            "Get-Content contract.json; Set-Content contract.json x",
+            "Clear-Content contract.json",
+            "Rename-Item contract.json old.json",
+            "python -m json.tool input.json contract.json",
+            "echo {} > contract.json",
+        ]:
+            r = _cmd(bad_c, feat_repo)
+            _expect(
+                r.get("decision") == "deny" and "CONTRACT_LOCKED" in r.get("reason", ""),
+                f"P0-01 failed for `{bad_c}`: got {r}",
+            )
+        for good_c in ["Get-Content contract.json", "python -m json.tool contract.json"]:
+            r = _cmd(good_c, feat_repo)
+            _expect(r.get("decision") == "allow", f"Read-only `{good_c}` must allow, got {r}")
+
+        # 7. DoD-1 unit sanity for tool_call wrapper
+        en, ea = rg._extract_tool(
+            "call_mcp_tool",
+            {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": {"name": "delegate_task", "arguments": {"role": "review"}}},
+        )
+        _expect(en == "delegate_task" and ea.get("role") == "review", f"_extract_tool failed: {en}, {ea}")
+
+    print("ALL RUNTIME_GUARD DoD-1 & DoD-2 TESTS PASSED (including P0-01..P0-05 & P1-03 red-team probes)!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

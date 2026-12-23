@@ -1,0 +1,44 @@
+[project]
+name = "expkit"
+version = "0.1.0"
+description = "Reproducible experiment runner, trunk-anchored contract/hook gatekeeper, and empirical anti-falsification checks"
+readme = "README.md"
+authors = [
+    { name = "anti-drift-harness contributors" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mlflow-skinny==3.18.*",
+]
+
+[project.scripts]
+expkit = "expkit.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.10.10,<0.11.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+    "torch",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+extend-select = ["BLE001", "E722", "E501", "S110", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"numpy.nan_to_num" = { msg = "Use explicit finite-value handling." }
+"torch.nan_to_num" = { msg = "Use explicit finite-value handling." }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

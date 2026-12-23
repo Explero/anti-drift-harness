@@ -1,0 +1,13 @@
+primary_metric = ""
+require_audit = true
+higher_is_better = true
+delta = 0.5
+baseline_runs = []
+test_markers = []
+data_source_id = ""
+lineage_root = ""
+eval_version = "v1"
+
+[simplicity]
+max_added_lines = 50
+max_peak_mem_increase = 0.05

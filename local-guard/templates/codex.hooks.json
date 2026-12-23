@@ -1,0 +1,57 @@
+{
+  "description": "project-handoff: trigger handoff reminder on compaction #1 or transcript >= 1.5MB (600KB yellow advisory); deduplicated per stage/cooldown.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(startup|resume|clear|compact)$",
+        "hooks": [
+          {
+            "type": "command",
+            "additionalContextLimit": 1000,
+            "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/skills/codex/project-handoff/scripts/compaction_reminder.py --state-dir <STATE_DIR>/project-handoff",
+            "commandWindows": "& \"<PYTHON_EXE>\" -X utf8 \"<INSTALL_DIR>/skills/codex/project-handoff/scripts/compaction_reminder.py\" --state-dir \"<STATE_DIR>/project-handoff\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "additionalContextLimit": 1000,
+            "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/skills/codex/project-handoff/scripts/compaction_reminder.py --state-dir <STATE_DIR>/project-handoff",
+            "commandWindows": "& \"<PYTHON_EXE>\" -X utf8 \"<INSTALL_DIR>/skills/codex/project-handoff/scripts/compaction_reminder.py\" --state-dir \"<STATE_DIR>/project-handoff\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "matcher": "^auto$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/skills/codex/project-handoff/scripts/compaction_reminder.py --state-dir <STATE_DIR>/project-handoff",
+            "commandWindows": "& \"<PYTHON_EXE>\" -X utf8 \"<INSTALL_DIR>/skills/codex/project-handoff/scripts/compaction_reminder.py\" --state-dir \"<STATE_DIR>/project-handoff\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/skills/codex/project-handoff/scripts/compaction_reminder.py --state-dir <STATE_DIR>/project-handoff",
+            "commandWindows": "& \"<PYTHON_EXE>\" -X utf8 \"<INSTALL_DIR>/skills/codex/project-handoff/scripts/compaction_reminder.py\" --state-dir \"<STATE_DIR>/project-handoff\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
