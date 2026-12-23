@@ -221,7 +221,14 @@ def _write_json_atomic(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    for attempt in range(4):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.02)
 
 
 def _state_dir(payload: dict) -> Path:
@@ -512,12 +519,21 @@ def _split_shell_segments(cmd: str, *, split_pipe: bool = True) -> list[str]:
             continue
         if cmd[i : i + 2] == "<#":
             end_blk = cmd.find("#>", i + 2)
+            cur.append(" ")
             if end_blk == -1:
-                cur.append(cmd[i:])
                 break
-            cur.append(cmd[i : end_blk + 2])
             i = end_blk + 2
             continue
+        if ch in {"`", "\\"}:
+            k = i + 1
+            while k < n and cmd[k] in {" ", "\t"}:
+                k += 1
+            if k < n and cmd[k] == "\r":
+                k += 1
+            if k < n and cmd[k] == "\n":
+                cur.append(" ")
+                i = k + 1
+                continue
         if ch in {'"', "'"}:
             quote = ch
             cur.append(ch)
