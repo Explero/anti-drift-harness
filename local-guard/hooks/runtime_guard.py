@@ -87,7 +87,84 @@ DANGEROUS_REMOTE_CONFIG_RE = re.compile(
     r"^remote\.[^=\s]+\.(?:fetch|push|tagopt|prune|prunetags|mirror)(?:=|\s|$)",
     re.IGNORECASE,
 )
-DANGEROUS_CONFIG_SECTIONS = frozenset({"alias", "filter", "include", "includeif", "core", "fetch", "gpg", "baseline", "tag"})
+GIT_CONFIG_VALUE_OPTS = frozenset({"-f", "--file", "--blob", "--type", "--default", "--comment", "--value"})
+GIT_CONFIG_RO_FLAGS = frozenset({"-l", "--list", "--get", "--get-all", "--get-regexp", "--get-urlmatch"})
+GIT_CONFIG_MUT_SUBCMDS = frozenset({"set", "unset", "rename-section", "remove-section", "edit"})
+
+
+def _parse_git_config_action(rest: list[str]) -> tuple[bool, bool, bool, list[str]]:
+    """Return (is_readonly, has_sec_mut, has_edit, positional_args) without being tricked by option values."""
+    has_ro_flag = False
+    has_mut_flag = False
+    has_sec_mut = False
+    has_edit = False
+    ro_subcmd = False
+    seen_subcmd = False
+    pos: list[str] = []
+    after_dd = False
+    j = 0
+    while j < len(rest):
+        t = rest[j]
+        low = t.lower()
+        if after_dd:
+            pos.append(t)
+            j += 1
+            continue
+        if t == "--":
+            after_dd = True
+            j += 1
+            continue
+        if not t.startswith("-"):
+            if not seen_subcmd and not pos and not has_ro_flag and not has_mut_flag:
+                if low in {"get", "list"}:
+                    ro_subcmd = True
+                    seen_subcmd = True
+                    j += 1
+                    continue
+                if low in GIT_CONFIG_MUT_SUBCMDS:
+                    has_mut_flag = True
+                    seen_subcmd = True
+                    if low in {"remove-section", "rename-section"}:
+                        has_sec_mut = True
+                    elif low == "edit":
+                        has_edit = True
+                    j += 1
+                    continue
+            pos.append(t)
+            j += 1
+            continue
+        opt_name = low.split("=", 1)[0]
+        if (
+            opt_name in GIT_CONFIG_VALUE_OPTS
+            or _matches_git_long_opt(t, "--comment", "--co")
+            or _matches_git_long_opt(t, "--file", "--fil")
+            or _matches_git_long_opt(t, "--value", "--val")
+        ):
+            if _matches_git_long_opt(t, "--comment", "--co"):
+                has_mut_flag = True
+            if "=" not in t and j + 1 < len(rest):
+                j += 2
+            else:
+                j += 1
+            continue
+        if _matches_git_long_opt(t, "--remove-section", "--rem") or _matches_git_long_opt(t, "--rename-section", "--ren"):
+            has_mut_flag = True
+            has_sec_mut = True
+        elif t == "-e" or _matches_git_long_opt(t, "--edit", "--e"):
+            has_mut_flag = True
+            has_edit = True
+        elif (
+            _matches_git_long_opt(t, "--add", "--ad")
+            or _matches_git_long_opt(t, "--replace-all", "--rep")
+            or _matches_git_long_opt(t, "--unset-all", "--unset-")
+            or _matches_git_long_opt(t, "--unset", "--un")
+        ):
+            has_mut_flag = True
+        elif opt_name in GIT_CONFIG_RO_FLAGS and not pos and not has_mut_flag:
+            has_ro_flag = True
+        j += 1
+    is_ro = (ro_subcmd or has_ro_flag) and not has_mut_flag
+    return is_ro, has_sec_mut, has_edit, pos
 GIT_CONFIG_ENV_VARS = (
     "git_config_parameters",
     "git_config_count",
@@ -548,6 +625,9 @@ def _is_baseline_ref(ref: str) -> bool:
     return False
 
 
+DANGEROUS_CONFIG_SECTIONS = frozenset({"alias", "filter", "include", "includeif", "core", "fetch", "gpg", "baseline", "tag"})
+
+
 def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
     if os.environ.get("HUMAN_REANCHOR") == "1":
         return None
@@ -578,26 +658,14 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
         }:
             blocked = True
         elif sub == "config":
-            is_ro = (bool(low_rest) and low_rest[0] in {"get", "list"}) or any(
-                t in {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"} for t in low_rest
-            )
-            has_sec_mut = any(
-                t in {"remove-section", "rename-section"}
-                or _matches_git_long_opt(t, "--remove-section", "--rem")
-                or _matches_git_long_opt(t, "--rename-section", "--ren")
-                for t in low_rest
-            )
-            has_edit = any(t in {"edit", "-e"} or _matches_git_long_opt(t, "--edit", "--e") for t in rest)
+            is_ro, has_sec_mut, has_edit, cfg_pos = _parse_git_config_action(rest)
+            low_pos = [t.lower() for t in cfg_pos]
             if not is_ro and (
                 has_edit
-                or any(_is_dangerous_git_config_key(t) for t in low_rest)
+                or any(_is_dangerous_git_config_key(t) for t in low_pos)
                 or (
                     has_sec_mut
-                    and any(
-                        t in DANGEROUS_CONFIG_SECTIONS or t.startswith("remote.")
-                        for t in low_rest
-                        if not t.startswith("-") and t not in {"remove-section", "rename-section"}
-                    )
+                    and any(t in DANGEROUS_CONFIG_SECTIONS or t.startswith("remote.") for t in low_pos)
                 )
             ):
                 blocked = True
