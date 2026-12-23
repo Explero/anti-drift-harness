@@ -57,6 +57,11 @@ CONTRACT_MUTATE_RE = re.compile(
     r"(?:>>?|\b(?:set-content|sc|out-file|add-content|ac|clear-content|clc|new-item|ni|remove-item|ri|rename-item|rni|ren|set-item|si|del|erase|rm|mv|move|move-item|mi|cp|copy|copy-item|cpi|sed|tee|truncate|python|python3|py|pwsh|powershell|node|jq)\b)",
     re.IGNORECASE,
 )
+CONTRACT_GIT_MUTATE_SUBCMDS = frozenset({"checkout", "restore", "apply", "stash"})
+SINGLE_PIPE_RE = re.compile(r"(?<!\|)\|(?!\|)")
+GIT_TAG_VALUE_OPTS = frozenset(
+    {"-m", "--message", "-F", "--file", "-u", "--local-user", "--sort", "--format", "--color", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
+)
 TERMINAL_WAIT_STATUSES = frozenset({"completed", "failed", "cancelled", "canceled", "error", "done", "succeeded"})
 
 
@@ -325,6 +330,94 @@ def _expand_segments(cmd: str) -> list[str]:
     return out
 
 
+def _parse_git_subcommand(tokens: list[str], cur_dir: Path) -> tuple[Path, str, list[str]] | None:
+    if not tokens or Path(tokens[0]).name.lower() not in {"git", "git.exe"}:
+        return None
+    git_dir = cur_dir
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        low_tok = tok.lower()
+        if tok == "-C" and i + 1 < len(tokens):
+            p = Path(tokens[i + 1])
+            git_dir = p if p.is_absolute() else (cur_dir / p)
+            i += 2
+        elif low_tok in GIT_VALUE_OPTS and i + 1 < len(tokens):
+            i += 2
+        elif tok.startswith("-"):
+            i += 1
+        else:
+            return git_dir, low_tok, tokens[i + 1 :]
+    return None
+
+
+def _is_baseline_ref(ref: str) -> bool:
+    norm = ref.strip().lstrip("+").removeprefix(":").removeprefix("+").lower()
+    if ":" in norm:
+        norm = norm.split(":", 1)[1].lstrip("+")
+    return norm.removeprefix("refs/tags/").startswith("baseline/")
+
+
+def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
+    if os.environ.get("HUMAN_REANCHOR") == "1":
+        return None
+    cur_dir = cwd
+    for raw_seg in _expand_segments(cmd):
+        tokens = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
+        if not tokens:
+            continue
+        if tokens[0].lower() in {"cd", "set-location", "sl"} and len(tokens) >= 2:
+            dest = next((t for t in tokens[1:] if not t.startswith("-")), None)
+            if dest:
+                p = Path(dest)
+                cur_dir = p if p.is_absolute() else (cur_dir / p)
+            continue
+        parsed = _parse_git_subcommand(tokens, cur_dir)
+        if not parsed:
+            continue
+        git_dir, sub, rest = parsed
+        blocked = False
+        if sub == "tag":
+            del_or_force = False
+            pos: list[str] = []
+            j = 0
+            after_dd = False
+            while j < len(rest):
+                t = rest[j]
+                if after_dd:
+                    pos.append(t)
+                elif t == "--":
+                    after_dd = True
+                elif t in GIT_TAG_VALUE_OPTS and j + 1 < len(rest):
+                    j += 1
+                elif t.lower() in {"--delete", "--force"} or re.fullmatch(r"-[a-su-z]*[df][a-su-z]*", t):
+                    del_or_force = True
+                elif not t.startswith("-"):
+                    pos.append(t)
+                j += 1
+            blocked = del_or_force and any(_is_baseline_ref(r) for r in pos)
+        elif sub == "update-ref":
+            blocked = any("refs/tags/baseline/" in t.lower() for t in rest)
+        elif sub == "push":
+            has_df = any(
+                t.lower() in {"-d", "--delete", "-f", "--force", "--force-with-lease"}
+                or t.lower().startswith("--force-with-lease=")
+                for t in rest
+            )
+            pos = [t for t in rest if not t.startswith("-")]
+            refs = pos[1:] if len(pos) >= 2 else pos
+            for r in refs:
+                if _is_baseline_ref(r) and (has_df or r.startswith((":", "+")) or ":+" in r):
+                    blocked = True
+                    break
+        if blocked:
+            return (
+                f"BASELINE_TAG_PROTECTED: Refusing to delete/force-move immutable baseline/* tag in {git_dir}. "
+                "Fix: create a new versioned tag (e.g. baseline/<name>/v2) or set HUMAN_REANCHOR=1."
+            )
+    return None
+
+
 def _check_git_main_command(cmd: str, cwd: Path) -> str | None:
     if os.environ.get("HUMAN_MAIN_OVERRIDE") == "1":
         return None
@@ -339,26 +432,10 @@ def _check_git_main_command(cmd: str, cwd: Path) -> str | None:
                 p = Path(dest)
                 cur_dir = p if p.is_absolute() else (cur_dir / p)
             continue
-        if Path(tokens[0]).name.lower() not in {"git", "git.exe"}:
+        parsed = _parse_git_subcommand(tokens, cur_dir)
+        if not parsed:
             continue
-        git_dir = cur_dir
-        i = 1
-        while i < len(tokens):
-            tok = tokens[i]
-            low_tok = tok.lower()
-            if tok == "-C" and i + 1 < len(tokens):
-                p = Path(tokens[i + 1])
-                git_dir = p if p.is_absolute() else (cur_dir / p)
-                i += 2
-            elif low_tok in GIT_VALUE_OPTS and i + 1 < len(tokens):
-                i += 2
-            elif tok.startswith("-"):
-                i += 1
-            else:
-                break
-        if i >= len(tokens):
-            continue
-        sub, rest = tokens[i].lower(), tokens[i + 1 :]
+        git_dir, sub, rest = parsed
         branch = _git_branch(git_dir)
         if sub == "commit" and branch in MAIN_BRANCHES:
             return (
@@ -383,20 +460,40 @@ def _check_git_main_command(cmd: str, cwd: Path) -> str | None:
     return None
 
 
-def _is_safe_contract_segment(seg: str) -> bool:
+def _is_python_updater_call(tokens: list[str]) -> bool:
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in {"-x", "-w", "--check-hash-based-pycs"}:
+            i += 2
+            continue
+        if low in {"-c", "-m", "--", "-"} or low.startswith(("-c", "-m")):
+            return False
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return Path(tok.replace("\\", "/")).name.lower() == "update_contract_status.py"
+    return False
+
+
+def _is_safe_contract_segment(seg: str, *, in_pipeline: bool = False) -> bool:
     tokens = _unwrap_shell_tokens(_tokenize_segment(seg))
     if not tokens:
         return True
-    if any(op in seg for op in (">", ">>")):
+    if any(op in seg for op in (">", ">>", "|")):
         return False
     head = Path(tokens[0]).name.lower()
     if head in CONTRACT_READONLY_CMDS or head in {"pytest", "ruff", "expkit"}:
         return True
-    if head in {"git", "git.exe"} and len(tokens) >= 2 and tokens[1].lower() in {"status", "diff", "show", "log"}:
+    parsed_git = _parse_git_subcommand(tokens, Path("."))
+    if parsed_git and parsed_git[1] in {"status", "diff", "show", "log"}:
         return True
     if head in {"python", "python.exe", "python3", "py"}:
         low_seg = seg.lower()
-        if " -m pytest" in low_seg or "update_contract_status.py" in low_seg:
+        if " -m pytest" in low_seg:
+            return True
+        if not in_pipeline and _is_python_updater_call(tokens):
             return True
         # `python -m json.tool [infile]` is read-only ONLY when no 2nd output-file positional arg is given!
         for idx in range(len(tokens) - 1):
@@ -409,9 +506,10 @@ def _is_safe_contract_segment(seg: str) -> bool:
 def _check_contract_command(cmd: str, cwd: Path) -> str | None:
     if os.environ.get("HUMAN_CONTRACT_UNLOCK") == "1" or "contract.json" not in cmd.lower():
         return None
+    piped_stmts = [s for s in re.split(r"&&|\|\||;|\r?\n", cmd) if SINGLE_PIPE_RE.search(s)]
     cur_dir = cwd
     for seg in _expand_segments(cmd):
-        toks = _tokenize_segment(seg)
+        toks = _unwrap_shell_tokens(_tokenize_segment(seg))
         if toks and toks[0].lower() in {"cd", "set-location", "sl"} and len(toks) >= 2:
             dest = next((t for t in toks[1:] if not t.startswith("-")), None)
             if dest:
@@ -420,10 +518,17 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
             continue
         if "contract.json" not in seg.lower():
             continue
-        if _is_safe_contract_segment(seg) or not CONTRACT_MUTATE_RE.search(seg):
+        in_pipeline = any(seg in stmt for stmt in piped_stmts)
+        parsed_git = _parse_git_subcommand(toks, cur_dir)
+        is_git_mut = bool(parsed_git and parsed_git[1] in CONTRACT_GIT_MUTATE_SUBCMDS)
+        if _is_safe_contract_segment(seg, in_pipeline=in_pipeline) or (
+            not is_git_mut and not CONTRACT_MUTATE_RE.search(seg)
+        ):
             continue
         candidates = [cur_dir / "contract.json", cwd / "contract.json"]
-        root = _find_git_root(cur_dir)
+        if parsed_git:
+            candidates.append(parsed_git[0] / "contract.json")
+        root = _find_git_root(parsed_git[0] if parsed_git else cur_dir)
         if root:
             candidates.append(root / "contract.json")
         for m in re.finditer(r"[^\s\"'`;|&<>]*contract\.json", seg, re.IGNORECASE):
@@ -567,7 +672,11 @@ def _handle_pre_tool_use(payload: dict) -> dict:
 
     if tool_name == "run_command":
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-        reason = _check_contract_command(cmd, base_cwd) or _check_git_main_command(cmd, base_cwd)
+        reason = (
+            _check_contract_command(cmd, base_cwd)
+            or _check_baseline_tag_command(cmd, base_cwd)
+            or _check_git_main_command(cmd, base_cwd)
+        )
         return {"decision": "deny", "reason": reason} if reason else {"decision": "allow"}
 
     if eff_name == "delegate_task":

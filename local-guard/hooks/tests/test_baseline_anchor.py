@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""DoD-1 & DoD-2 tests for baseline_anchor.py and extract_handoff_state.py baseline integration."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HOOK_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
+ANCHOR_SCRIPT = HOOK_DIR / "baseline_anchor.py"
+HANDOFF_SCRIPT = REPO_ROOT / "skills" / "gemini" / "handoff" / "scripts" / "extract_handoff_state.py"
+sys.path.insert(0, str(HOOK_DIR))
+
+import baseline_anchor as ba
+
+
+def _expect(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test User",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test User",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    proc = subprocess.run(
+        ["git", *args], cwd=repo, text=True, capture_output=True, encoding="utf-8", errors="replace", env=env, check=False
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {args} failed: rc={proc.returncode}, stderr={proc.stderr}")
+    return proc.stdout.strip()
+
+
+def _init_git_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "feat/demo")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+
+
+def _run_cli(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    return subprocess.run(
+        [sys.executable, "-B", "-O", str(script), *args],
+        text=True,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        check=False,
+    )
+
+
+def _base_contract(smoke_cmd: str) -> dict:
+    return {
+        "claim_id": "CLM-1",
+        "core_e2e_goal": "Preserve e2e F1 >= 0.80 on locked split",
+        "domain_redlines": ["no target leakage", "fixed denominator"],
+        "min_clusters": 3,
+        "alpha": 0.05,
+        "frozen_paths": ["contract.json", "locked/eval.py"],
+        "smoke_cmd": smoke_cmd,
+        "passes": False,
+        "locked": True,
+    }
+
+
+def _seed_anchored_repo(repo: Path, smoke_cmd: str) -> str:
+    _init_git_repo(repo)
+    (repo / "locked").mkdir(parents=True, exist_ok=True)
+    (repo / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+    (repo / "src.py").write_text("VAL = 1\n", encoding="utf-8")
+    (repo / "contract.json").write_text(json.dumps(_base_contract(smoke_cmd), indent=2) + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial anchored state")
+    _git(repo, "tag", "-a", "baseline/demo/v1", "-m", "anchor v1")
+    return _git(repo, "rev-parse", "baseline/demo/v1^{commit}")
+
+
+def main() -> int:
+    pass_cmd = f'"{sys.executable}" -c "print(\'smoke_ok\')"'
+    fail_cmd = f'"{sys.executable}" -c "import sys; print(\'boom\', file=sys.stderr); sys.exit(2)"'
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+
+        # 1. Exploration mode: git repo without baseline/* tags -> exit 0, EXPLORATION
+        r_exp = base / "exp"
+        _init_git_repo(r_exp)
+        (r_exp / "README.md").write_text("hi\n", encoding="utf-8")
+        _git(r_exp, "add", ".")
+        _git(r_exp, "commit", "-m", "init")
+        res_exp = ba.verify_baseline_anchor(r_exp)
+        _expect(
+            res_exp["ok"] and res_exp["status"] == "EXPLORATION" and res_exp["anchor_line"] == "Anchor: NONE (exploration)",
+            f"Expected exploration mode, got {res_exp}",
+        )
+        cli_exp = _run_cli(ANCHOR_SCRIPT, "--repo", str(r_exp))
+        _expect(cli_exp.returncode == 0 and "Anchor: NONE (exploration)" in cli_exp.stdout, f"CLI exp failed: {cli_exp}")
+
+        # 2. Clean tag + flipping passes: true + editing non-frozen file + --no-smoke -> ALLOWED
+        r_ok = base / "ok"
+        sha = _seed_anchored_repo(r_ok, pass_cmd)
+        c_ok = json.loads((r_ok / "contract.json").read_text(encoding="utf-8"))
+        c_ok["passes"] = True
+        (r_ok / "contract.json").write_text(json.dumps(c_ok, indent=2) + "\n", encoding="utf-8")
+        (r_ok / "src.py").write_text("VAL = 2\n", encoding="utf-8")
+        _git(r_ok, "add", "contract.json", "src.py")
+        _git(r_ok, "commit", "-m", "advance progress")
+        res_ok = ba.verify_baseline_anchor(r_ok, run_smoke=True)
+        _expect(
+            res_ok["ok"] and res_ok["status"] == "PASS" and res_ok["commit"] == sha and res_ok["probe"] == "pass",
+            f"Expected PASS with peeled sha and smoke pass, got {res_ok}",
+        )
+        _expect("frozen=ok | probe=pass" in res_ok["anchor_line"], f"Bad anchor_line: {res_ok}")
+        cli_nosmoke = _run_cli(ANCHOR_SCRIPT, "--repo", str(r_ok), "--no-smoke", "--json")
+        nosmoke_obj = json.loads(cli_nosmoke.stdout)
+        _expect(
+            cli_nosmoke.returncode == 0 and nosmoke_obj["probe"] == "skip(no-smoke)",
+            f"--no-smoke failed: {cli_nosmoke.stdout} {cli_nosmoke.stderr}",
+        )
+
+        # 3. Editing a frozen path (both uncommitted and committed) -> BASELINE_DRIFT
+        (r_ok / "locked" / "eval.py").write_text("SCORE = 999.0\n", encoding="utf-8")
+        cli_drift = _run_cli(ANCHOR_SCRIPT, "--repo", str(r_ok))
+        _expect(
+            cli_drift.returncode == 1 and "BASELINE_DRIFT" in cli_drift.stderr and "locked/eval.py" in cli_drift.stderr,
+            f"Expected BASELINE_DRIFT (uncommitted), got rc={cli_drift.returncode}, err={cli_drift.stderr!r}",
+        )
+        _git(r_ok, "add", "locked/eval.py")
+        _git(r_ok, "commit", "-m", "tamper locked eval")
+        res_drift_c = ba.verify_baseline_anchor(r_ok)
+        _expect(
+            not res_drift_c["ok"] and res_drift_c["status"] == "BASELINE_DRIFT",
+            f"Expected BASELINE_DRIFT (committed), got {res_drift_c}",
+        )
+
+        # 4. Shrinking frozen_paths in working-tree contract.json -> BASELINE_CONTRACT_DRIFT
+        r_shrink = base / "shrink"
+        _seed_anchored_repo(r_shrink, pass_cmd)
+        c_sh = json.loads((r_shrink / "contract.json").read_text(encoding="utf-8"))
+        c_sh["frozen_paths"] = ["contract.json"]
+        (r_shrink / "contract.json").write_text(json.dumps(c_sh, indent=2) + "\n", encoding="utf-8")
+        cli_sh = _run_cli(ANCHOR_SCRIPT, "--repo", str(r_shrink))
+        _expect(
+            cli_sh.returncode == 1 and "BASELINE_CONTRACT_DRIFT" in cli_sh.stderr,
+            f"Shrinking frozen_paths must fail, got rc={cli_sh.returncode}, err={cli_sh.stderr!r}",
+        )
+
+        # Missing working-tree contract.json -> BASELINE_CONTRACT_DRIFT
+        (r_shrink / "contract.json").unlink()
+        res_miss = ba.verify_baseline_anchor(r_shrink)
+        _expect(res_miss["status"] == "BASELINE_CONTRACT_DRIFT", f"Missing contract must fail, got {res_miss}")
+
+        # 5. Forked history (HEAD does not descend from tag) -> BASELINE_FORKED
+        r_fork = base / "fork"
+        _seed_anchored_repo(r_fork, pass_cmd)
+        _git(r_fork, "checkout", "--orphan", "other-history")
+        _git(r_fork, "commit", "-m", "forked root")
+        cli_fork = _run_cli(ANCHOR_SCRIPT, "--repo", str(r_fork), "--tag", "baseline/demo/v1")
+        _expect(
+            cli_fork.returncode == 1 and "BASELINE_FORKED" in cli_fork.stderr,
+            f"Forked history must fail, got rc={cli_fork.returncode}, err={cli_fork.stderr!r}",
+        )
+
+        # 6. Failing smoke_cmd -> BASELINE_PROBE_FAILED
+        r_probe = base / "probe"
+        _seed_anchored_repo(r_probe, fail_cmd)
+        cli_probe = _run_cli(ANCHOR_SCRIPT, "--repo", str(r_probe))
+        _expect(
+            cli_probe.returncode == 1 and "BASELINE_PROBE_FAILED" in cli_probe.stderr and "boom" in cli_probe.stderr,
+            f"Failing smoke_cmd must fail, got rc={cli_probe.returncode}, err={cli_probe.stderr!r}",
+        )
+
+        # 7. extract_handoff_state.py --boot prints immutable core_e2e_goal & domain_redlines from tag
+        r_ho = base / "handoff"
+        _init_git_repo(r_ho)
+        init_res = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--init", "Demo", "--gpu01-info", "N/A-local-only")
+        _expect(init_res.returncode == 0, f"handoff init failed: {init_res.stderr}")
+        (r_ho / "locked").mkdir()
+        (r_ho / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        (r_ho / "contract.json").write_text(json.dumps(_base_contract(pass_cmd), indent=2) + "\n", encoding="utf-8")
+        _git(r_ho, "add", ".")
+        _git(r_ho, "commit", "-m", "anchored handoff repo")
+        _git(r_ho, "tag", "-a", "baseline/demo/v1", "-m", "anchor v1")
+        # Refresh AUTO block after committing so HEAD matches live git state
+        wa = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--write-auto", "--gpu01-info", "N/A-local-only")
+        _expect(wa.returncode == 0, f"write-auto failed: {wa.stderr}")
+        lint_ok = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--lint")
+        _expect(lint_ok.returncode == 0 and "Anchor: baseline/demo/v1@" in lint_ok.stdout, f"lint failed: {lint_ok.stdout} {lint_ok.stderr}")
+        boot_ok = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--boot", "--baseline-tag", "baseline/demo/v1", "--no-smoke")
+        _expect(
+            boot_ok.returncode == 0
+            and "COLD_BOOT_VERIFIED" in boot_ok.stdout
+            and "CORE_E2E_GOAL (baseline/demo/v1): Preserve e2e F1 >= 0.80 on locked split" in boot_ok.stdout
+            and "DOMAIN_REDLINES (baseline/demo/v1): no target leakage; fixed denominator" in boot_ok.stdout
+            and "probe=skip(no-smoke)" in boot_ok.stdout,
+            f"boot output mismatch: rc={boot_ok.returncode}, out={boot_ok.stdout!r}, err={boot_ok.stderr!r}",
+        )
+        # Tampering frozen path fails --boot
+        (r_ho / "locked" / "eval.py").write_text("SCORE = 0.0\n", encoding="utf-8")
+        boot_bad = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--boot", "--no-smoke")
+        _expect(
+            boot_bad.returncode == 1 and "BASELINE_DRIFT" in boot_bad.stderr,
+            f"tampered --boot must fail with BASELINE_DRIFT, got rc={boot_bad.returncode}, err={boot_bad.stderr!r}",
+        )
+
+    print("ALL BASELINE_ANCHOR DoD-1 & DoD-2 TESTS PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import importlib.util
 import re
 import subprocess
 import sys
@@ -609,6 +610,32 @@ def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info:
     write_auto_in_place(root, gpu01_info=gpu01_info, mode="NORMAL")
 
 
+def _load_baseline_anchor():
+    here = Path(__file__).resolve()
+    candidates = [here.parent / "baseline_anchor.py"]
+    if len(here.parents) >= 5:
+        candidates.append(here.parents[4] / "local-guard" / "hooks" / "baseline_anchor.py")
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("baseline_anchor", cand)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
+def _check_baseline_anchor(root: Path, baseline_tag: str | None, run_smoke: bool) -> dict | None:
+    if not baseline_tag:
+        rc, inside = _git(root, "rev-parse", "--is-inside-work-tree")
+        if rc != 0 or inside != "true":
+            return None
+    mod = _load_baseline_anchor()
+    if mod is None:
+        return None
+    return mod.verify_baseline_anchor(root, tag=baseline_tag, run_smoke=run_smoke)
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -623,6 +650,8 @@ def main() -> int:
     )
     parser.add_argument("--mode", choices=["NORMAL", "STUCK"], default="NORMAL")
     parser.add_argument("--max-lines", type=int, default=50)
+    parser.add_argument("--baseline-tag", default=None, help="Explicit baseline/* Git tag to anchor against")
+    parser.add_argument("--no-smoke", action="store_true", help="Skip baseline smoke_cmd execution")
     parser.add_argument("--init", metavar="PROJECT_NAME", help="Scaffold standard 3-file coordinator folder")
     parser.add_argument("--write-auto", action="store_true", help="Refresh ONLY <!-- AUTO --> block in place")
     parser.add_argument("--lint", action="store_true", help="Outgoing pre-handoff anti-poisoning & plan-sync check")
@@ -664,6 +693,12 @@ def main() -> int:
     if args.lint or args.boot:
         rc, errors, gpu01_cell = lint_or_boot(root, max_lines=args.max_lines)
         plan = inspect_plan(root)
+        anchor = _check_baseline_anchor(
+            root.resolve(), baseline_tag=args.baseline_tag, run_smoke=not args.no_smoke
+        )
+        if anchor and not anchor.get("ok"):
+            errors.append(anchor["error"])
+            rc = 1
         if errors:
             for err in errors:
                 print(err, file=sys.stderr)
@@ -672,6 +707,15 @@ def main() -> int:
         print(
             f"{tag}: plan=v{plan['plan_version']} | computed_next='{plan['computed_now']}' | gpu01_expect='{gpu01_cell}'"
         )
+        if anchor and anchor.get("anchor_line"):
+            print(anchor["anchor_line"])
+        if args.boot and anchor and anchor.get("status") == "PASS":
+            if anchor.get("core_e2e_goal") is not None:
+                print(f"CORE_E2E_GOAL ({anchor['tag']}): {anchor['core_e2e_goal']}")
+            redlines = anchor.get("domain_redlines")
+            if redlines is not None:
+                disp = "; ".join(str(x) for x in redlines) if isinstance(redlines, list) else str(redlines)
+                print(f"DOMAIN_REDLINES ({anchor['tag']}): {disp}")
         return 0
 
     if not GPU01_INFO_RE.fullmatch(args.gpu01_info):

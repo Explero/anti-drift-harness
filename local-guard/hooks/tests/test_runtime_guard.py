@@ -346,7 +346,13 @@ def main() -> int:
             )
 
         # 5. P0-02 & P1-03: git main protection bypasses (cmd /c, git -c, git push origin HEAD, args.Cwd, BOM stdin)
-        def _cmd(cmdline: str, cwd_p: Path, extra_args: dict | None = None, enc: str = "utf-8") -> dict:
+        def _cmd(
+            cmdline: str,
+            cwd_p: Path,
+            extra_args: dict | None = None,
+            enc: str = "utf-8",
+            extra_env: dict[str, str] | None = None,
+        ) -> dict:
             targs = {"CommandLine": cmdline, **(extra_args or {})}
             _, res = _run_hook(
                 {
@@ -355,7 +361,7 @@ def main() -> int:
                     "cwd": str(cwd_p),
                     "toolCall": {"id": "g1", "name": "run_command", "args": targs},
                 },
-                state_env,
+                {**state_env, **(extra_env or {})},
                 encoding=enc,
             )
             return res
@@ -399,9 +405,72 @@ def main() -> int:
                 r.get("decision") == "deny" and "CONTRACT_LOCKED" in r.get("reason", ""),
                 f"P0-01 failed for `{bad_c}`: got {r}",
             )
-        for good_c in ["Get-Content contract.json", "python -m json.tool contract.json"]:
+        for good_c in [
+            "Get-Content contract.json",
+            "python -m json.tool contract.json",
+            "python scripts/update_contract_status.py --contract contract.json --status pass",
+        ]:
             r = _cmd(good_c, feat_repo)
-            _expect(r.get("decision") == "allow", f"Read-only `{good_c}` must allow, got {r}")
+            _expect(r.get("decision") == "allow", f"Allowed `{good_c}` must allow, got {r}")
+
+        # 6b. Hardened contract bypass probes: unsafe updater substring, git revert/restore/apply/stash
+        for bad_bypass in [
+            "python evil.py # update_contract_status.py contract.json",
+            'python -c "open(\'contract.json\',\'w\').write(\'{}\')" # update_contract_status.py',
+            "python -m http.server # update_contract_status.py contract.json",
+            "python evil.py update_contract_status.py contract.json",
+            "echo bad | python scripts/update_contract_status.py contract.json",
+            "python scripts/update_contract_status.py contract.json > contract.json",
+            "git checkout HEAD -- contract.json",
+            "git restore contract.json",
+            "git apply --include=contract.json fix.patch",
+            "git stash push -- contract.json",
+            f"git -C {feat_repo} checkout -- contract.json",
+        ]:
+            r = _cmd(bad_bypass, feat_repo)
+            _expect(
+                r.get("decision") == "deny" and "CONTRACT_LOCKED" in r.get("reason", ""),
+                f"Contract bypass failed for `{bad_bypass}`: got {r}",
+            )
+
+        # 6c. Immutable baseline/* Git tag protection + HUMAN_REANCHOR=1 override
+        for bad_tag in [
+            "git tag -d baseline/demo/v1",
+            "git tag -f baseline/demo/v1 HEAD",
+            "git tag --delete baseline/demo/v1",
+            "git tag --force baseline/demo/v1",
+            "git tag -fd baseline/demo/v1",
+            "git update-ref -d refs/tags/baseline/demo/v1",
+            "git update-ref refs/tags/baseline/demo/v1 HEAD",
+            "git push origin --delete baseline/demo/v1",
+            "git push origin :refs/tags/baseline/demo/v1",
+            "git push origin +refs/tags/baseline/demo/v1",
+            "git push origin HEAD:+refs/tags/baseline/demo/v1",
+        ]:
+            r = _cmd(bad_tag, feat_repo)
+            _expect(
+                r.get("decision") == "deny" and "BASELINE_TAG_PROTECTED" in r.get("reason", ""),
+                f"Baseline tag guard failed for `{bad_tag}`: got {r}",
+            )
+            # HUMAN_MAIN_OVERRIDE=1 must NOT bypass BASELINE_TAG_PROTECTED
+            r_wrong_env = _cmd(bad_tag, feat_repo, extra_env={"HUMAN_MAIN_OVERRIDE": "1"})
+            _expect(
+                r_wrong_env.get("decision") == "deny" and "BASELINE_TAG_PROTECTED" in r_wrong_env.get("reason", ""),
+                f"HUMAN_MAIN_OVERRIDE must not bypass baseline tag guard for `{bad_tag}`: got {r_wrong_env}",
+            )
+        # Creating/pushing a new non-forced baseline/* tag is allowed
+        for good_tag in [
+            'git tag -a baseline/demo/v1 -m "anchor"',
+            "git push origin baseline/demo/v1",
+            "git tag -d v0.1-scratch",
+        ]:
+            r = _cmd(good_tag, feat_repo)
+            _expect(r.get("decision") == "allow", f"Allowed tag cmd `{good_tag}` must allow, got {r}")
+        # HUMAN_REANCHOR=1 overrides BASELINE_TAG_PROTECTED
+        _expect(
+            _cmd("git tag -d baseline/demo/v1", feat_repo, extra_env={"HUMAN_REANCHOR": "1"}).get("decision") == "allow",
+            "HUMAN_REANCHOR=1 must allow deleting baseline/* tag",
+        )
 
         # 7. DoD-1 unit sanity for tool_call wrapper
         en, ea = rg._extract_tool(
