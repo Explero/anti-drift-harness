@@ -631,15 +631,20 @@ def _check_baseline_anchor(
 ) -> dict | None:
     rc_in, inside = _git(root, "rev-parse", "--is-inside-work-tree")
     in_git = rc_in == 0 and inside == "true"
-    if not baseline_tag and not require_signed and not in_git:
+    if not in_git:
+        if baseline_tag or require_signed:
+            return {
+                "ok": False,
+                "status": "BASELINE_TAG_MISSING",
+                "error": f"BASELINE_TAG_MISSING: {root} is not a git repository",
+            }
         return None
     mod = _load_baseline_anchor()
     if mod is None:
-        has_tags = False
-        if in_git:
-            rc_t, out_t = _git(root, "tag", "--list", "baseline/*")
-            has_tags = rc_t == 0 and bool(out_t.strip())
-        if baseline_tag or require_signed or has_tags:
+        rc_t, out_t = _git(root, "for-each-ref", "--format=%(refname:short)", "refs/tags/baseline")
+        rc_s, out_s = _git(root, "config", "--bool", "baseline.requireSigned")
+        has_tags_or_err = rc_t != 0 or bool(out_t.strip()) or (rc_s == 0 and out_s == "true")
+        if baseline_tag or require_signed or has_tags_or_err:
             return {
                 "ok": False,
                 "status": "BASELINE_VERIFIER_MISSING",

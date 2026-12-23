@@ -328,10 +328,129 @@ def main() -> int:
         (r_p15 / "locked" / "conftest.py").write_text("# override\n", encoding="utf-8")
         _expect(ba.verify_baseline_anchor(r_p15)["status"] == "BASELINE_DRIFT", "P1-5b untracked file in frozen dir must fail")
         (r_p15 / "locked" / "conftest.py").unlink()
-        # (c) skip-worktree / assume-unchanged hides edit
+        # (c) skip-worktree / assume-unchanged (including combined lowercase 's') hides edit -> BASELINE_DRIFT
         _git(r_p15, "update-index", "--skip-worktree", "locked/eval.py")
         (r_p15 / "locked" / "eval.py").write_text("SCORE = 0.0\n", encoding="utf-8")
         _expect(ba.verify_baseline_anchor(r_p15)["status"] == "BASELINE_DRIFT", "P1-5c skip-worktree must fail")
+        _git(r_p15, "update-index", "--assume-unchanged", "locked/eval.py")
+        _expect(ba.verify_baseline_anchor(r_p15)["status"] == "BASELINE_DRIFT", "R2 P0-1 combined assume-unchanged+skip-worktree ('s') must fail")
+        _git(r_p15, "update-index", "--no-assume-unchanged", "locked/eval.py")
+        _git(r_p15, "update-index", "--no-skip-worktree", "locked/eval.py")
+        (r_p15 / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        _expect(ba.verify_baseline_anchor(r_p15)["ok"], "Restored p15 repo should PASS")
+
+        # (d) R2 P1-B: .gitignore / .git/info/exclude hiding new file in frozen dir -> BASELINE_DRIFT
+        (r_p15 / ".git" / "info" / "exclude").write_text("locked/conftest.py\n", encoding="utf-8")
+        (r_p15 / "locked" / "conftest.py").write_text("# ignored override\n", encoding="utf-8")
+        _expect(ba.verify_baseline_anchor(r_p15)["status"] == "BASELINE_DRIFT", "R2 P1-B ignored file in frozen dir must fail")
+        (r_p15 / "locked" / "conftest.py").unlink()
+        (r_p15 / ".git" / "info" / "exclude").write_text("", encoding="utf-8")
+
+        # (e) R2 P1-B: git clean filter disguising modified frozen file -> BASELINE_DRIFT (direct blob compare!)
+        orig_copy = base / "orig_eval.py"
+        orig_copy.write_text("SCORE = 1.0\n", encoding="utf-8")
+        _git(r_p15, "config", "filter.hide.clean", f'"{sys.executable}" -c "import pathlib,sys; sys.stdout.write(pathlib.Path(sys.argv[1]).read_text())" "{orig_copy}"')
+        (r_p15 / ".git" / "info" / "attributes").write_text("locked/eval.py filter=hide\n", encoding="utf-8")
+        (r_p15 / "locked" / "eval.py").write_text("SCORE = 999.0\n", encoding="utf-8")
+        _expect(ba.verify_baseline_anchor(r_p15)["status"] == "BASELINE_DRIFT", "R2 P1-B clean filter bypass must fail via direct blob compare")
+
+        # 6k. R2 P0-2, P0-A, P1-E, P1-locked, P2-grafts, P2-non-ascii:
+        # (1) Broken tag.sort cannot cause fail-open on signing ratchet or missing verifier
+        _git(r_ratchet, "config", "tag.sort", "not-a-key")
+        res_bad_sort = ba.verify_baseline_anchor(r_ratchet, tag="baseline/demo/v2")
+        _expect(
+            not res_bad_sort["ok"] and res_bad_sort["status"] == "BASELINE_TAG_UNSIGNED",
+            f"R2 P0-2 broken tag.sort must not bypass ratchet, got {res_bad_sort}",
+        )
+
+        # (2) --require-signed / baseline.requireSigned=true with 0 tags (and non-git dir) -> BASELINE_TAG_MISSING
+        res_req0 = ba.verify_baseline_anchor(r_exp, require_signed=True)
+        _expect(res_req0["status"] == "BASELINE_TAG_MISSING", f"R2 P0-A require_signed with 0 tags must fail, got {res_req0}")
+        _git(r_exp, "config", "baseline.requireSigned", "true")
+        res_cfg0 = ba.verify_baseline_anchor(r_exp)
+        _expect(res_cfg0["status"] == "BASELINE_TAG_MISSING", f"R2 P0-A baseline.requireSigned with 0 tags must fail, got {res_cfg0}")
+        nongit = base / "not_a_repo"
+        nongit.mkdir()
+        _expect(
+            ba.verify_baseline_anchor(nongit, require_signed=True)["status"] == "BASELINE_TAG_MISSING",
+            "R2 P0-A non-git + require_signed must fail with BASELINE_TAG_MISSING",
+        )
+        _run_cli(HANDOFF_SCRIPT, "--project-dir", str(nongit), "--init", "NoGit", "--gpu01-info", "N/A-local-only")
+        ng_boot = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(nongit), "--boot", "--require-signed")
+        _expect(
+            ng_boot.returncode == 1 and "BASELINE_TAG_MISSING" in ng_boot.stderr,
+            f"R2 P0-A handoff --boot --require-signed outside git must fail, got rc={ng_boot.returncode}, err={ng_boot.stderr!r}",
+        )
+
+        # (3) Flipping locked: true -> false in working-tree contract.json -> BASELINE_CONTRACT_DRIFT
+        r_lck = base / "locked_flip"
+        _seed_anchored_repo(r_lck, pass_cmd)
+        c_lck = json.loads((r_lck / "contract.json").read_text(encoding="utf-8"))
+        c_lck["locked"] = False
+        (r_lck / "contract.json").write_text(json.dumps(c_lck, indent=2) + "\n", encoding="utf-8")
+        _expect(
+            ba.verify_baseline_anchor(r_lck)["status"] == "BASELINE_CONTRACT_DRIFT",
+            "R2 P1 flipping locked:false must fail with BASELINE_CONTRACT_DRIFT",
+        )
+
+        # (4) R2 P1-E: Rollback to older v0 while newer signed-policy v1 exists -> BASELINE_ROLLBACK
+        r_rb = base / "rollback"
+        _init_git_repo(r_rb)
+        (r_rb / "locked").mkdir()
+        (r_rb / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        c_v0 = _base_contract(pass_cmd)
+        (r_rb / "contract.json").write_text(json.dumps(c_v0, indent=2) + "\n", encoding="utf-8")
+        _git(r_rb, "add", ".")
+        _git(r_rb, "commit", "-m", "v0 unsigned")
+        _git(r_rb, "tag", "-a", "baseline/demo/v0", "-m", "v0")
+        c_v1_sig = _base_contract(pass_cmd)
+        c_v1_sig["require_signed_tag"] = True
+        (r_rb / "contract.json").write_text(json.dumps(c_v1_sig, indent=2) + "\n", encoding="utf-8")
+        _git(r_rb, "add", "contract.json")
+        _git(r_rb, "commit", "-m", "v1 signed policy")
+        _git(r_rb, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+        _git(r_rb, "checkout", "-b", "try-rollback", "baseline/demo/v0")
+        res_rb = ba.verify_baseline_anchor(r_rb)
+        _expect(
+            not res_rb["ok"] and res_rb["status"] == "BASELINE_ROLLBACK",
+            f"R2 P1-E rollback to v0 while v1 requires signing must fail with BASELINE_ROLLBACK, got {res_rb}",
+        )
+
+        # (5) R2 P2: .git/info/grafts rejected -> BASELINE_GRAFT_REF
+        r_gr = base / "grafts"
+        g_sha = _seed_anchored_repo(r_gr, pass_cmd)
+        (r_gr / ".git" / "info" / "grafts").write_text(f"{g_sha}\n", encoding="utf-8")
+        _expect(
+            ba.verify_baseline_anchor(r_gr)["status"] == "BASELINE_GRAFT_REF",
+            "R2 P2 non-empty .git/info/grafts must fail with BASELINE_GRAFT_REF",
+        )
+
+        # (6) R2 P2: Non-ASCII core_paths + merge commit -> accurate effort share (no false warning)
+        r_u = base / "unicode_effort"
+        _init_git_repo(r_u)
+        (r_u / "locked").mkdir()
+        (r_u / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        (r_u / "核心").mkdir()
+        (r_u / "核心" / "主流程.py").write_text("A = 1\n", encoding="utf-8")
+        (r_u / "side.py").write_text("B = 1\n", encoding="utf-8")
+        u_c = _base_contract(pass_cmd)
+        u_c["core_paths"] = ["核心/"]
+        (r_u / "contract.json").write_text(json.dumps(u_c, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _git(r_u, "add", ".")
+        _git(r_u, "commit", "-m", "init unicode")
+        _git(r_u, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+        for idx in range(2):
+            (r_u / "核心" / "主流程.py").write_text(f"A = {idx + 2}\n", encoding="utf-8")
+            _git(r_u, "add", ".")
+            _git(r_u, "commit", "-m", f"core {idx}")
+        (r_u / "side.py").write_text("B = 2\n", encoding="utf-8")
+        _git(r_u, "add", "side.py")
+        _git(r_u, "commit", "-m", "side 1")
+        res_u = ba.verify_baseline_anchor(r_u, run_smoke=False)
+        _expect(
+            res_u["ok"] and res_u["effort_warning"] is None,
+            f"R2 P2 non-ASCII core_paths must not false-warn, got {res_u}",
+        )
 
         # 6j. P0-4: missing baseline_anchor.py fails closed (BASELINE_VERIFIER_MISSING) when tags or flags exist
         standalone = base / "isolated_skill" / "extract_handoff_state.py"

@@ -12,8 +12,8 @@ import sys
 from pathlib import Path
 
 PROTECTED_KEYS = (
-    "claim_id", "core_e2e_goal", "domain_redlines", "min_clusters",
-    "alpha", "frozen_paths", "core_paths", "smoke_cmd", "require_signed_tag",
+    "claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha",
+    "locked", "frozen_paths", "core_paths", "smoke_cmd", "require_signed_tag",
 )
 BASELINE_TAG_RE = re.compile(r"^baseline/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
@@ -25,6 +25,12 @@ def _git(repo: Path, *args: str) -> tuple[int, str, str]:
         cwd=repo, text=True, capture_output=True, encoding="utf-8", errors="replace", env=env, check=False,
     )
     return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def _git_bytes(repo: Path, *args: str) -> tuple[int, bytes, bytes]:
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    p = subprocess.run(["git", "--no-replace-objects", *args], cwd=repo, capture_output=True, env=env, check=False)
+    return p.returncode, p.stdout, p.stderr
 
 
 def _fail(code: str, msg: str, tag: str | None = None, commit: str | None = None, **extra) -> dict:
@@ -69,36 +75,104 @@ def _safe_rel_paths(items: object, field: str) -> tuple[list[str], str | None]:
     return cleaned, None
 
 
-def _merged_baseline_tags(repo: Path) -> list[str]:
-    rc, out, _ = _git(repo, "tag", "--merged", "HEAD", "--list", "baseline/*", "--sort=-creatordate")
-    if rc != 0 or not out:
-        return []
-    return [ln.strip() for ln in out.splitlines() if _valid_tag_name(ln.strip())]
+def _list_baseline_tags(repo: Path, *, merged_head: bool = False) -> tuple[list[str], str | None]:
+    args = ["for-each-ref", "--sort=-creatordate", "--sort=-version:refname", "--format=%(refname:short)"]
+    if merged_head:
+        args.extend(["--merged", "HEAD"])
+    args.append("refs/tags/baseline")
+    rc, out, err = _git(repo, *args)
+    if rc != 0:
+        return [], err or f"git for-each-ref failed (rc={rc})"
+    return [ln.strip() for ln in out.splitlines() if _valid_tag_name(ln.strip())], None
 
 
-def _discover_latest_tag(repo: Path) -> str | None:
-    tags = _merged_baseline_tags(repo)
-    for name in tags:
-        if _git(repo, "cat-file", "-t", f"refs/tags/{name}")[:2] == (0, "tag"):
-            return name
-    return tags[0] if tags else None
+def _tag_prefix(tag: str) -> str:
+    parts = tag.split("/")
+    return "/".join(parts[:-1]) if len(parts) >= 3 else parts[0]
 
 
-def _ancestor_requires_signing(repo: Path, tags: list[str]) -> bool:
-    for name in tags:
-        rc, raw, _ = _git(repo, "show", f"refs/tags/{name}:contract.json")
-        if rc != 0:
-            continue
-        obj, err = _parse_json_obj(raw, f"refs/tags/{name}:contract.json")
-        if not err and obj and obj.get("require_signed_tag") is True:
-            return True
+def _tag_requires_signing(repo: Path, tag: str) -> bool:
+    rc, raw, _ = _git(repo, "show", f"refs/tags/{tag}:contract.json")
+    if rc != 0:
+        return False
+    obj, err = _parse_json_obj(raw, f"refs/tags/{tag}:contract.json")
+    return not err and bool(obj) and (obj.get("require_signed_tag") is True)
+
+
+def _blobs_match(disk_bytes: bytes, blob_bytes: bytes, autocrlf: bool) -> bool:
+    if disk_bytes == blob_bytes:
+        return True
+    if autocrlf and b"\x00" not in blob_bytes and b"\r" not in blob_bytes:
+        return disk_bytes.replace(b"\r\n", b"\n") == blob_bytes
     return False
+
+
+def _verify_frozen_paths(repo: Path, sha: str, non_contract: list[str]) -> str | None:
+    rc_idx, idx_out, err_idx = _git(repo, "ls-files", "-v", "--", *non_contract)
+    if rc_idx != 0:
+        return f"git ls-files -v failed: {err_idx}"
+    abnormal = [ln for ln in idx_out.splitlines() if ln and ln[0] != "H"]
+    if abnormal:
+        return f"abnormal git index flag (assume-unchanged/skip-worktree) on frozen_paths: {abnormal[:5]}"
+
+    rc_tree, raw_tree, err_tree = _git_bytes(repo, "ls-tree", "-r", "-z", sha, "--", *non_contract)
+    if rc_tree != 0:
+        return f"git ls-tree failed: {err_tree.decode('utf-8', 'replace')}"
+    expected: dict[str, str] = {}
+    for entry in raw_tree.split(b"\x00"):
+        if not entry:
+            continue
+        meta_b, path_b = entry.split(b"\t", 1)
+        blob_sha = meta_b.decode("ascii").split()[2]
+        expected[path_b.decode("utf-8", "surrogateescape")] = blob_sha
+
+    for p in non_contract:
+        px = p.rstrip("/")
+        if not any(rel == px or rel.startswith(px + "/") for rel in expected):
+            return f"frozen_path '{p}' does not exist in baseline tag tree"
+
+    actual: set[str] = set()
+    for p in non_contract:
+        target = repo / p
+        if target.is_file():
+            actual.add(target.relative_to(repo).as_posix())
+        elif target.is_dir():
+            for f in target.rglob("*"):
+                if f.is_file() and f.suffix.lower() not in {".pyc", ".pyo"}:
+                    actual.add(f.relative_to(repo).as_posix())
+
+    missing = sorted(set(expected) - actual)
+    extra = sorted(actual - set(expected))
+    if missing:
+        return f"frozen files missing from working tree: {missing[:5]}"
+    if extra:
+        return f"unexpected/ignored files added inside frozen_paths: {extra[:5]}"
+
+    autocrlf = _git(repo, "config", "--get", "core.autocrlf")[:2] == (0, "true")
+    for rel, blob_sha in sorted(expected.items()):
+        brc, blob_bytes, berr = _git_bytes(repo, "cat-file", "blob", blob_sha)
+        if brc != 0:
+            return f"failed to read baseline blob for {rel}: {berr.decode('utf-8', 'replace')}"
+        try:
+            disk_bytes = (repo / rel).read_bytes()
+        except OSError as exc:
+            return f"cannot read frozen file {rel}: {exc}"
+        if not _blobs_match(disk_bytes, blob_bytes, autocrlf):
+            return f"frozen file modified vs baseline blob: {rel}"
+
+    rc_d, _, _ = _git(repo, "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--exit-code", sha, "--", *non_contract)
+    if rc_d != 0:
+        _, stat_out, _ = _git(repo, "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--stat", sha, "--", *non_contract)
+        return f"frozen_paths modified vs baseline:\n{stat_out}"
+    return None
 
 
 def _core_effort_warning(repo: Path, base_sha: str, tag: str, core_paths: list[str]) -> str | None:
     if not core_paths:
         return None
-    rc, out, _ = _git(repo, "log", "--no-merges", f"{base_sha}..HEAD", "-n", "10", "--name-only", "--pretty=format:@@@%H")
+    rc, out, _ = _git(
+        repo, "-c", "core.quotePath=false", "log", "--no-merges", f"{base_sha}..HEAD", "-n", "10", "--name-only", "--pretty=format:@@@%H"
+    )
     if rc != 0 or not out:
         return None
     blocks = [[ln.strip().replace("\\", "/") for ln in b.splitlines()[1:] if ln.strip()] for b in out.split("@@@")[1:]]
@@ -131,29 +205,64 @@ def verify_baseline_anchor(
     repo_dir: str | Path, tag: str | None = None, run_smoke: bool = True, require_signed: bool = False
 ) -> dict:
     repo = Path(repo_dir).resolve()
-    rep_rc, rep_out, _ = _git(repo, "for-each-ref", "refs/replace/")
-    if rep_rc == 0 and rep_out:
+    if _git(repo, "rev-parse", "--is-inside-work-tree")[:2] != (0, "true"):
+        if require_signed or tag:
+            return _fail("BASELINE_TAG_MISSING", f"not a git repository: {repo}", tag)
+        return _fail("BASELINE_GIT_ERROR", f"not a git repository: {repo}")
+    rep_rc, rep_out, rep_err = _git(repo, "for-each-ref", "refs/replace/")
+    if rep_rc != 0:
+        return _fail("BASELINE_GIT_ERROR", f"failed checking refs/replace/: {rep_err}")
+    if rep_out:
         return _fail("BASELINE_REPLACE_REF", f"git replace refs detected in repo:\n{rep_out}")
+    gr_rc, gr_rel, _ = _git(repo, "rev-parse", "--git-path", "info/grafts")
+    if gr_rc == 0 and gr_rel:
+        gr_path = Path(gr_rel) if Path(gr_rel).is_absolute() else (repo / gr_rel)
+        if gr_path.is_file() and any(ln.strip() and not ln.strip().startswith("#") for ln in gr_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+            return _fail("BASELINE_GRAFT_REF", f"git grafts file detected at {gr_path}")
     if tag is not None and not _valid_tag_name(tag):
         return _fail("BASELINE_TAG_INVALID", f"tag '{tag}' must match baseline/<project>/<version>", tag)
-    merged_tags = _merged_baseline_tags(repo)
-    active_tag = tag or _discover_latest_tag(repo)
+
+    all_tags, all_err = _list_baseline_tags(repo, merged_head=False)
+    if all_err:
+        return _fail("BASELINE_GIT_ERROR", all_err, tag)
+    merged_tags, mer_err = _list_baseline_tags(repo, merged_head=True)
+    if mer_err:
+        return _fail("BASELINE_GIT_ERROR", mer_err, tag)
+    cfg_sig = _git(repo, "config", "--bool", "baseline.requireSigned")[:2] == (0, "true")
+
+    active_tag = tag
     if not active_tag:
-        any_rc, any_out, _ = _git(repo, "tag", "--list", "baseline/*")
-        if any_rc == 0 and any_out.strip():
-            first = any_out.splitlines()[0].strip()
-            return _fail("BASELINE_FORKED", f"HEAD does not descend from any baseline/* tag (found {first})", first)
+        for name in merged_tags:
+            if _git(repo, "cat-file", "-t", f"refs/tags/{name}")[:2] == (0, "tag"):
+                active_tag = name
+                break
+        if not active_tag and merged_tags:
+            active_tag = merged_tags[0]
+
+    if not active_tag:
+        if all_tags:
+            return _fail("BASELINE_FORKED", f"HEAD does not descend from any baseline/* tag (found {all_tags[0]})", all_tags[0])
+        if require_signed or cfg_sig:
+            return _fail("BASELINE_TAG_MISSING", "signing required but no baseline/* tag exists in repo")
         return {
             "ok": True, "status": "EXPLORATION", "tag": None, "commit": None,
             "anchor_line": "Anchor: NONE (exploration)", "core_e2e_goal": None, "domain_redlines": None,
             "frozen_paths": [], "core_paths": [], "effort_warning": None, "probe": "none", "error": None,
         }
+
     full_ref = f"refs/tags/{active_tag}"
     rc, sha, err = _git(repo, "rev-parse", "--verify", f"{full_ref}^{{commit}}")
     if rc != 0 or not sha:
         return _fail("BASELINE_TAG_MISSING", f"cannot peel {full_ref}^{{commit}}: {err or 'not found'}", active_tag)
     if _git(repo, "merge-base", "--is-ancestor", sha, "HEAD")[0] != 0:
         return _fail("BASELINE_FORKED", f"HEAD does not descend from {active_tag}@{sha[:7]}", active_tag, sha)
+
+    # Anti-rollback: if a newer tag under the same prefix exists and is NOT merged into HEAD, reject rollback.
+    prefix = _tag_prefix(active_tag)
+    unmerged_same = [t for t in all_tags if _tag_prefix(t) == prefix and t not in merged_tags]
+    if unmerged_same and any(_tag_requires_signing(repo, t) for t in unmerged_same):
+        return _fail("BASELINE_ROLLBACK", f"newer signed-policy tag {unmerged_same[0]} exists outside HEAD history", active_tag, sha)
+
     show_rc, raw_tag, show_err = _git(repo, "show", f"{full_ref}:contract.json")
     if show_rc != 0:
         return _fail("BASELINE_CONTRACT_DRIFT", f"missing {full_ref}:contract.json: {show_err}", active_tag, sha)
@@ -162,12 +271,14 @@ def verify_baseline_anchor(
         return _fail("BASELINE_CONTRACT_DRIFT", terr or "invalid tag contract", active_tag, sha)
     if "require_signed_tag" in tag_c and not isinstance(tag_c["require_signed_tag"], bool):
         return _fail("BASELINE_CONTRACT_DRIFT", "require_signed_tag must be boolean", active_tag, sha)
-    cfg_sig = _git(repo, "config", "--bool", "baseline.requireSigned")[:2] == (0, "true")
-    must_sign = require_signed or cfg_sig or (tag_c.get("require_signed_tag") is True) or _ancestor_requires_signing(repo, merged_tags)
+
+    ratchet_sig = any(_tag_requires_signing(repo, t) for t in all_tags if _tag_prefix(t) == prefix)
+    must_sign = require_signed or cfg_sig or (tag_c.get("require_signed_tag") is True) or ratchet_sig
     if must_sign:
         vrc, _, verr = _git(repo, "verify-tag", full_ref)
         if vrc != 0:
             return _fail("BASELINE_TAG_UNSIGNED", f"signature verification failed for {full_ref}: {verr or 'unsigned'}", active_tag, sha)
+
     wt_path = repo / "contract.json"
     if not wt_path.is_file():
         return _fail("BASELINE_CONTRACT_DRIFT", "working-tree contract.json is missing", active_tag, sha)
@@ -182,22 +293,17 @@ def verify_baseline_anchor(
     drifted = [k for k in PROTECTED_KEYS if tag_c.get(k) != wt_c.get(k)]
     if drifted:
         return _fail("BASELINE_CONTRACT_DRIFT", f"protected keys changed vs {active_tag}: {drifted}", active_tag, sha)
+
     frozen, ferr = _safe_rel_paths(tag_c.get("frozen_paths"), "frozen_paths")
     core_paths, cerr = _safe_rel_paths(tag_c.get("core_paths"), "core_paths")
     if ferr or cerr:
         return _fail("BASELINE_CONTRACT_DRIFT", ferr or cerr or "invalid paths", active_tag, sha)
     non_contract = [p for p in frozen if p.lower() != "contract.json"]
     if non_contract:
-        _, idx_out, _ = _git(repo, "ls-files", "-v", "--", *non_contract)
-        hidden = [ln for ln in idx_out.splitlines() if ln and ln[0] in ("h", "S")]
-        if hidden:
-            return _fail("BASELINE_DRIFT", f"hidden skip-worktree/assume-unchanged flag on frozen_paths: {hidden[:5]}", active_tag, sha)
-        _, untracked, _ = _git(repo, "ls-files", "--others", "--exclude-standard", "--", *non_contract)
-        if untracked:
-            return _fail("BASELINE_DRIFT", f"untracked files added inside frozen_paths:\n{untracked}", active_tag, sha)
-        if _git(repo, "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--exit-code", sha, "--", *non_contract)[0] != 0:
-            _, stat_out, _ = _git(repo, "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--stat", sha, "--", *non_contract)
-            return _fail("BASELINE_DRIFT", f"frozen_paths modified vs {active_tag}:\n{stat_out}", active_tag, sha)
+        drift_err = _verify_frozen_paths(repo, sha, non_contract)
+        if drift_err:
+            return _fail("BASELINE_DRIFT", drift_err, active_tag, sha)
+
     meta = {
         "core_e2e_goal": tag_c.get("core_e2e_goal"), "domain_redlines": tag_c.get("domain_redlines"),
         "frozen_paths": frozen, "core_paths": core_paths,

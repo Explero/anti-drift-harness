@@ -405,31 +405,38 @@ def main() -> int:
                 r.get("decision") == "deny" and "CONTRACT_LOCKED" in r.get("reason", ""),
                 f"P0-01 failed for `{bad_c}`: got {r}",
             )
+        trusted_updater = HOOK_DIR / "update_contract_status.py"
         for good_c in [
             "Get-Content contract.json",
             "python -m json.tool contract.json",
-            "python scripts/update_contract_status.py --contract contract.json --status pass",
+            f'python "{trusted_updater}" --contract contract.json --status pass',
         ]:
             r = _cmd(good_c, feat_repo)
             _expect(r.get("decision") == "allow", f"Allowed `{good_c}` must allow, got {r}")
 
-        # 6b. Hardened contract bypass probes (P1-7: whole-tree git, output flags, untrusted updater path, substring)
+        # 6b. Hardened contract bypass probes (R1+R2: whole-tree git, output flags, planted updater, globs)
         for bad_bypass in [
             "python evil.py # update_contract_status.py contract.json",
             'python -c "open(\'contract.json\',\'w\').write(\'{}\')" # update_contract_status.py',
             'python -c "open(\'contract.json\',\'w\').write(\'{}\')" # -m pytest',
             "python -m http.server # update_contract_status.py contract.json",
             "python evil.py update_contract_status.py contract.json",
+            "python scripts/update_contract_status.py --contract contract.json --status pass",
+            "cd scratch; python scripts/update_contract_status.py ../contract.json",
             "python scratch/update_contract_status.py contract.json",
-            "echo bad | python scripts/update_contract_status.py contract.json",
-            "python scripts/update_contract_status.py contract.json > contract.json",
+            f'echo bad | python "{trusted_updater}" contract.json',
+            f'python "{trusted_updater}" contract.json > contract.json',
             "python -m pytest --junitxml=contract.json",
+            "python -B -O -m pytest --junit-xml=contract.json",
             "git diff --output=contract.json",
             "ruff check --output-file contract.json .",
             "git checkout HEAD -- contract.json",
+            "git checkout HEAD~1 .",
+            'git checkout HEAD~1 -- "*.json"',
             "git checkout -- .",
             "git reset --hard HEAD~1",
             "git restore contract.json",
+            'git restore --source HEAD~1 "*.json"',
             "git restore --source=HEAD~1 .",
             "git apply --include=contract.json fix.patch",
             "git apply evil.patch",
@@ -443,20 +450,53 @@ def main() -> int:
                 r.get("decision") == "deny" and "CONTRACT_LOCKED" in r.get("reason", ""),
                 f"Contract bypass failed for `{bad_bypass}`: got {r}",
             )
+        # Writing update_contract_status.py inside a repo with locked contract.json must be denied
+        _, r_upd_write = _run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-upd-write",
+                "cwd": str(feat_repo),
+                "artifactDirectoryPath": str(art),
+                "transcriptPath": str(tp_small),
+                "toolCall": {
+                    "id": "w_upd",
+                    "name": "write_file",
+                    "args": {"Path": str(feat_repo / "scripts" / "update_contract_status.py")},
+                },
+            },
+            state_env,
+        )
+        _expect(
+            r_upd_write.get("decision") == "deny" and "CONTRACT_LOCKED" in r_upd_write.get("reason", ""),
+            f"Expected CONTRACT_LOCKED for writing update_contract_status.py, got {r_upd_write}",
+        )
 
-        # 6c. Immutable baseline/* Git tag, replace, alias, fetch, push, and .git/ write protection (P0-1..P0-3, P1-8)
+        # 6c. Immutable baseline/* Git tag, replace, config, fetch, push, and .git/ write protection (R1+R2)
         for bad_tag in [
             'git tag -a baseline/demo/v2 -m "agent-forged"',
             "git tag baseline/demo/v2",
             "git tag --color baseline/demo/v9 HEAD",
             "git -c alias.mk=tag mk baseline/demo/v8",
+            'git config alias.t "tag -f -a -m x"',
+            'git config filter.hide.clean "cat orig"',
+            "git config tag.sort bad",
+            "git config baseline.requireSigned false",
+            "git config gpg.program /bin/true",
+            "git -c include.path=x status",
+            "$env:GIT_CONFIG_PARAMETERS=\"'alias.t=tag'\"; git t baseline/demo/v9",
             "git fetch . HEAD:refs/tags/baseline/demo/v7",
+            "git fetch origin --tags --force",
+            "git fetch origin -tf",
+            "git fetch origin +refs/tags/*:refs/tags/*",
             "git replace HEAD~1 HEAD",
             "git update-ref --stdin",
             "git update-ref refs/baseline/demo/v1 HEAD",
             "git push origin baseline/demo/v2",
             "git push --mirror origin",
+            "git push origin --tags",
+            "git push origin --follow-tags feat/demo",
             "git push origin --tags --force",
+            "git push -f origin refs/tags/base*:refs/tags/base*",
             "git push --prune origin +refs/tags/*:refs/tags/*",
             "git tag -d baseline/demo/v1",
             "git tag -f baseline/demo/v1 HEAD",
@@ -481,32 +521,51 @@ def main() -> int:
                 r_wrong_env.get("decision") == "deny" and "BASELINE_TAG_PROTECTED" in r_wrong_env.get("reason", ""),
                 f"HUMAN_MAIN_OVERRIDE must not bypass baseline tag guard for `{bad_tag}`: got {r_wrong_env}",
             )
-        # Direct write_file/edit_file into .git/ internals must be denied
-        _, r_git_write = _run_hook(
-            {
-                "hookEventName": "PreToolUse",
-                "conversationId": "conv-git-int",
-                "cwd": str(feat_repo),
-                "artifactDirectoryPath": str(art),
-                "transcriptPath": str(tp_small),
-                "toolCall": {
-                    "id": "w_git",
-                    "name": "write_file",
-                    "args": {"Path": str(feat_repo / ".git" / "refs" / "tags" / "baseline" / "demo" / "v9")},
+        # Direct shell or file-tool mutations inside .git/ internals (incl. Windows trailing dot) must be denied
+        for bad_git_int in [
+            r"Remove-Item -Recurse -Force .git\refs\tags\baseline",
+            "Remove-Item .git -Recurse -Force",
+            r"Copy-Item a .git\refs\tags\baseline\p\v1 -Force",
+            "git diff --output=.git/qa-output",
+            "echo x > .git/info/grafts",
+        ]:
+            r_gi = _cmd(bad_git_int, feat_repo)
+            _expect(
+                r_gi.get("decision") == "deny" and "GIT_INTERNAL_PROTECTED" in r_gi.get("reason", ""),
+                f"Expected GIT_INTERNAL_PROTECTED for `{bad_git_int}`, got {r_gi}",
+            )
+        for bad_git_path in [
+            str(feat_repo / ".git" / "refs" / "tags" / "baseline" / "demo" / "v9"),
+            str(feat_repo) + r"\.git.\info\exclude",
+        ]:
+            _, r_git_write = _run_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-git-int",
+                    "cwd": str(feat_repo),
+                    "artifactDirectoryPath": str(art),
+                    "transcriptPath": str(tp_small),
+                    "toolCall": {
+                        "id": "w_git",
+                        "name": "write_file",
+                        "args": {"Path": bad_git_path},
+                    },
                 },
-            },
-            state_env,
-        )
-        _expect(
-            r_git_write.get("decision") == "deny" and "GIT_INTERNAL_PROTECTED" in r_git_write.get("reason", ""),
-            f"Expected GIT_INTERNAL_PROTECTED for .git/ write, got {r_git_write}",
-        )
+                state_env,
+            )
+            _expect(
+                r_git_write.get("decision") == "deny" and "GIT_INTERNAL_PROTECTED" in r_git_write.get("reason", ""),
+                f"Expected GIT_INTERNAL_PROTECTED for {bad_git_path}, got {r_git_write}",
+            )
         # Read-only baseline/* queries, non-baseline tags, and normal dev commands remain allowed (zero false positives)
         for good_tag in [
             "git tag -l baseline/*",
             "git tag -n5 baseline/*",
             "git tag -v baseline/demo/v1",
             "git tag -d v0.1-scratch",
+            "git show-ref --verify refs/tags/baseline/demo/v1",
+            "git stash list",
+            "git stash show -p",
             "git replace -l",
             "git checkout feat-branch",
             "git restore src.py",
