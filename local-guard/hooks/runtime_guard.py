@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sys
 import time
 from contextlib import contextmanager
@@ -60,8 +59,8 @@ CONTRACT_MUTATE_RE = re.compile(
 CONTRACT_GIT_MUTATE_SUBCMDS = frozenset(
     {"checkout", "restore", "apply", "am", "stash", "checkout-index", "read-tree", "reset"}
 )
-CONTRACT_OUTPUT_FLAGS = frozenset(
-    {"-o", "--output", "--output-file", "--junitxml", "--junit-xml", "--report-log", "--log-file"}
+CONTRACT_OUTPUT_LONG_FLAGS = frozenset(
+    {"--output", "--output-file", "--junitxml", "--junit-xml", "--report-log", "--log-file"}
 )
 GIT_INTERNAL_RE = re.compile(r"(?:^|[\s\"'=/\\])\.git\.?(?=[\\/\s\"']|$)", re.IGNORECASE)
 GIT_INTERNAL_INDIRECT_RE = re.compile(
@@ -78,6 +77,7 @@ DANGEROUS_GIT_CONFIG_PREFIXES = (
     "core.excludesfile",
     "core.attributesfile",
     "core.fsmonitor",
+    "fetch.prune",
     "gpg.",
     "baseline.",
     "tag.sort",
@@ -292,11 +292,47 @@ def _is_locked_contract(path: Path) -> bool:
 
 
 def _tokenize_segment(seg: str) -> list[str]:
-    try:
-        tokens = shlex.split(seg, posix=(os.name != "nt"))
-    except ValueError:
-        tokens = seg.split()
-    return [t.strip("\"'") for t in tokens if t]
+    """Tokenize a shell command segment while preserving Windows backslashes and mid-token quotes."""
+    tokens: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            elif os.name != "nt" and ch == "\\" and quote == '"' and i + 1 < n and seg[i + 1] in {'"', "\\", "$", "`"}:
+                i += 1
+                cur.append(seg[i])
+            else:
+                cur.append(ch)
+        elif ch in {'"', "'"}:
+            quote = ch
+        elif ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def _is_output_flag(tok: str) -> bool:
+    return tok == "-o" or tok.lower() in CONTRACT_OUTPUT_LONG_FLAGS
+
+
+def _output_flag_attached_value(tok: str) -> str | None:
+    if "=" in tok:
+        flag, val = tok.split("=", 1)
+        return val if _is_output_flag(flag) else None
+    if tok.startswith("-o") and len(tok) > 2:
+        return tok[2:]
+    return None
 
 
 def _unwrap_shell_tokens(tokens: list[str]) -> list[str]:
@@ -434,16 +470,11 @@ def _check_git_internals_command(cmd: str) -> str | None:
         head = Path(toks[0]).name.lower()
         writes_out = any(
             (
-                t.lower().split("=", 1)[0] in CONTRACT_OUTPUT_FLAGS
-                and (GIT_INTERNAL_RE.search(t) or GIT_INTERNAL_INDIRECT_RE.search(t))
+                (att := _output_flag_attached_value(t)) is not None
+                and (GIT_INTERNAL_RE.search(att) or GIT_INTERNAL_INDIRECT_RE.search(att))
             )
             or (
-                t.lower().startswith("-o")
-                and len(t) > 2
-                and (GIT_INTERNAL_RE.search(t[2:]) or GIT_INTERNAL_INDIRECT_RE.search(t[2:]))
-            )
-            or (
-                t.lower() in CONTRACT_OUTPUT_FLAGS
+                _is_output_flag(t)
                 and i + 1 < len(toks)
                 and (GIT_INTERNAL_RE.search(toks[i + 1]) or GIT_INTERNAL_INDIRECT_RE.search(toks[i + 1]))
             )
@@ -505,12 +536,18 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
             is_ro = any(t in {"--get", "--get-all", "--get-regexp", "-l", "--list"} for t in low_rest)
             if not is_ro and any(_is_dangerous_git_config_key(t) for t in low_rest):
                 blocked = True
-        elif sub == "fetch":
-            has_tags = any(t in {"-t", "--tags"} or (t.startswith("-") and not t.startswith("--") and "t" in t[1:]) for t in low_rest)
-            has_force = any(t in {"-f", "--force"} or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]) for t in low_rest)
+        elif sub in {"fetch", "pull"}:
+            has_tags = any(t in {"-t", "--tags"} or (t.startswith("-") and not t.startswith("--") and "t" in t[1:]) for t in rest)
+            has_force = any(t in {"-f", "--force"} or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]) for t in rest)
+            has_prune_tags = any(
+                t == "--prune-tags"
+                or t.startswith("--prune-tags=")
+                or (t.startswith("-") and not t.startswith("--") and "P" in t[1:])
+                for t in rest
+            )
             has_tag_glob = any(("refs/tags/" in t or "tags/" in t) and any(ch in t for ch in "*?[") for t in low_rest)
             has_base_ref = any(_is_baseline_ref(r) for r in rest if not r.startswith("-"))
-            blocked = (has_tags and has_force) or has_tag_glob or has_base_ref
+            blocked = (has_tags and has_force) or has_prune_tags or has_tag_glob or has_base_ref
         elif sub == "replace":
             readonly_rep = any(t in {"-l", "--list"} for t in low_rest) and not any(
                 t in {"-d", "--delete", "-f", "--force", "--edit", "--graft"} for t in low_rest
@@ -633,15 +670,10 @@ def _is_python_updater_call(tokens: list[str], cur_dir: Path) -> bool:
 def _writes_contract_via_output_flag(tokens: list[str]) -> bool:
     targets = ("contract.json", "update_contract_status.py")
     for idx, tok in enumerate(tokens):
-        low = tok.lower()
-        if "=" in low:
-            flag, val = low.split("=", 1)
-            if flag in CONTRACT_OUTPUT_FLAGS and any(k in val for k in targets):
-                return True
-        elif (
-            (low.startswith("-o") and len(low) > 2 and any(k in low[2:] for k in targets))
-            or (low in CONTRACT_OUTPUT_FLAGS and idx + 1 < len(tokens) and any(k in tokens[idx + 1].lower() for k in targets))
-        ):
+        att = _output_flag_attached_value(tok)
+        if att is not None and any(k in att.lower() for k in targets):
+            return True
+        if _is_output_flag(tok) and idx + 1 < len(tokens) and any(k in tokens[idx + 1].lower() for k in targets):
             return True
     return False
 
@@ -659,8 +691,17 @@ def _has_broad_or_contract_pathspec(items: list[str], cur_dir: Path | None = Non
         t = raw.strip("\"'")
         if not t:
             continue
+        if t == ":" or t.startswith((":!", ":^")):
+            return True
         check = t
         if check.startswith(":(") and ")" in check:
+            magic = check[2 : check.index(")")].lower()
+            magic_parts = {p.strip() for p in magic.split(",") if p.strip()}
+            if (
+                any(m in {"exclude", "!", "^"} or m.startswith("attr") for m in magic_parts)
+                or "exclude" in magic
+            ):
+                return True
             check = check.split(")", 1)[1]
             if not check:
                 return True
@@ -669,7 +710,7 @@ def _has_broad_or_contract_pathspec(items: list[str], cur_dir: Path | None = Non
             if not check:
                 return True
         norm = check.replace("\\", "/")
-        if norm in {".", "./", "..", "../", "/"} or any(ch in norm for ch in "*?[") or "contract.json" in norm.lower():
+        if norm in {":", ".", "./", "..", "../", "/"} or any(ch in norm for ch in "*?[") or "contract.json" in norm.lower():
             return True
         if cur_dir is not None:
             try:
@@ -695,6 +736,8 @@ def _is_git_broad_contract_mutator(sub: str, rest: list[str], git_dir: Path | No
     if sub == "reset":
         return any(t in {"--hard", "--merge", "--keep"} for t in low_rest)
     if sub == "restore":
+        if any(t == "--pathspec-from-file" or t.startswith("--pathspec-from-file=") for t in low_rest):
+            return True
         pos = []
         j = 0
         while j < len(rest):
@@ -710,6 +753,8 @@ def _is_git_broad_contract_mutator(sub: str, rest: list[str], git_dir: Path | No
             j += 1
         return (not pos) or _has_broad_or_contract_pathspec(pos, git_dir)
     if sub == "checkout":
+        if any(t == "--pathspec-from-file" or t.startswith("--pathspec-from-file=") for t in low_rest):
+            return True
         if "--" in rest:
             after = rest[rest.index("--") + 1 :]
             return (not after) or _has_broad_or_contract_pathspec(after, git_dir)
@@ -834,10 +879,11 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
                 if "contract.json" not in tok.lower():
                     continue
                 raw_vals = [tok]
-                if "=" in tok:
+                att = _output_flag_attached_value(tok)
+                if att is not None:
+                    raw_vals.append(att)
+                elif "=" in tok:
                     raw_vals.append(tok.split("=", 1)[1])
-                if tok.lower().startswith("-o") and len(tok) > 2:
-                    raw_vals.append(tok[2:])
                 for rv in raw_vals:
                     val = rv.strip("\"'")
                     if val:

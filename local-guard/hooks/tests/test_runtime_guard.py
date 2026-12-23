@@ -411,11 +411,14 @@ def main() -> int:
             "python -m json.tool contract.json",
             f'python "{trusted_updater}" --contract contract.json --status pass',
             f'python "{trusted_updater}" --status pass',
+            f'python -O "{trusted_updater}" --status pass',
+            f'python -B -O "{trusted_updater}" --status pass',
+            f'python -O -B "{trusted_updater}" --status pass',
         ]:
             r = _cmd(good_c, feat_repo)
             _expect(r.get("decision") == "allow", f"Allowed `{good_c}` must allow, got {r}")
 
-        # 6b. Hardened contract bypass probes (R1+R2+R3: whole-tree git, output flags, planted updater, globs, magic pathspecs)
+        # 6b. Hardened contract bypass probes (R1+R2+R3+R4: whole-tree git, output flags, planted updater, globs, magic pathspecs)
         for bad_bypass in [
             "python evil.py # update_contract_status.py contract.json",
             'python -c "open(\'contract.json\',\'w\').write(\'{}\')" # update_contract_status.py',
@@ -437,13 +440,21 @@ def main() -> int:
             "ruff check --output-file contract.json .",
             "git checkout HEAD -- contract.json",
             "git checkout HEAD~1 .",
+            "git checkout HEAD~1 -- :",
             "git checkout HEAD~1 -- :(top)",
             "git checkout HEAD~1 -- :/.",
+            "git checkout HEAD~1 -- :!src/app.py",
+            "git checkout HEAD~1 -- :(exclude)src/app.py",
+            "git checkout HEAD~1 --pathspec-from-file paths.txt",
             f'git checkout HEAD~1 -- "{feat_repo}"',
             'git checkout HEAD~1 -- "*.json"',
             "git checkout -- .",
             "git reset --hard HEAD~1",
             "git restore contract.json",
+            "git restore -s HEAD~1 -- :",
+            "git restore -s HEAD~1 -- :(exclude)src/app.py",
+            "git restore -s HEAD~1 -- :^src/app.py",
+            "git restore -s HEAD~1 --pathspec-from-file=paths.txt",
             "git restore -s HEAD~1 :(top)",
             'git restore --source HEAD~1 "*.json"',
             "git restore --source=HEAD~1 .",
@@ -459,9 +470,15 @@ def main() -> int:
                 r.get("decision") == "deny" and "CONTRACT_LOCKED" in r.get("reason", ""),
                 f"Contract bypass failed for `{bad_bypass}`: got {r}",
             )
-        # R3 P1: cross-directory output flags from parent folder targeting sub-repo locked contract.json
+        # R3+R4 P1: cross-directory output flags (incl. spaces in path) from parent folder targeting sub-repo locked contract.json
+        space_repo = base / "repo space"
+        _make_git_repo(space_repo, branch="feat/space")
+        (space_repo / "contract.json").write_text(json.dumps({"locked": True, "core_e2e_goal": "e2e"}), encoding="utf-8")
         for bad_cross in [
             f"git diff --output={feat_repo.name}/contract.json",
+            f'git diff --output="{space_repo.name}/contract.json"',
+            f'git diff -o"{space_repo.name}/contract.json"',
+            f'python -B -O -m pytest --junit-xml="{space_repo.name}/contract.json"',
             f"python -B -O -m pytest --junit-xml={feat_repo.name}/contract.json",
             f"git diff -o{feat_repo.name}/contract.json",
             f"python -B -O {feat_repo.name}/update_contract_status.py",
@@ -507,12 +524,19 @@ def main() -> int:
             "git config baseline.requireSigned false",
             "git config gpg.program /bin/true",
             "git config remote.origin.fetch +refs/tags/*:refs/tags/*",
+            "git config fetch.pruneTags true",
+            "git -c fetch.pruneTags=true fetch --prune origin",
             "git -c include.path=x status",
             "$env:GIT_CONFIG_PARAMETERS=\"'alias.t=tag'\"; git t baseline/demo/v9",
             "$env:GIT_CONFIG_COUNT='1'; $env:GIT_CONFIG_KEY_0='gpg.program'; git verify-tag baseline/demo/v1",
             "git fetch . HEAD:refs/tags/baseline/demo/v7",
             "git fetch . +refs/tags/decoy:tags/baseline/demo/v0",
             "git fetch -f origin tag baseline/demo/v0",
+            "git fetch --prune --prune-tags origin",
+            "git fetch -pP origin",
+            "git fetch -P origin",
+            "git pull --prune-tags origin",
+            "git pull -P origin",
             "git fetch origin --tags --force",
             "git fetch origin -tf",
             "git fetch origin +refs/tags/*:refs/tags/*",
@@ -598,6 +622,8 @@ def main() -> int:
             "git tag -v baseline/demo/v1",
             "git tag -d v0.1-scratch",
             "git fetch origin",
+            "git fetch --prune origin",
+            "git fetch -p origin",
             "git fetch origin feat/baseline-anchored-handoff",
             "git push origin feat/baseline-anchored-handoff",
             "git push origin release/v2.1-final",
@@ -611,6 +637,7 @@ def main() -> int:
             "git checkout HEAD~1 -- src/app.py",
             "git checkout HEAD~1 -- :(top)src/app.py",
             "git restore src.py",
+            "git restore -s HEAD~1 -- :(top)src/app.py",
             "python -B -O -m pytest tests/test_contract.py",
             "python -m json.tool contract.json | findstr locked",
         ]:
