@@ -374,9 +374,10 @@ def _is_locked_contract(path: Path) -> bool:
 
 
 def _tokenize_segment(seg: str) -> list[str]:
-    """Tokenize a shell command segment while preserving Windows backslashes and mid-token quotes."""
+    """Tokenize a shell command segment while preserving Windows backslashes, mid-token quotes, and empty quoted args."""
     tokens: list[str] = []
     cur: list[str] = []
+    in_token = False
     quote: str | None = None
     i = 0
     n = len(seg)
@@ -392,14 +393,17 @@ def _tokenize_segment(seg: str) -> list[str]:
                 cur.append(ch)
         elif ch in {'"', "'"}:
             quote = ch
+            in_token = True
         elif ch.isspace():
-            if cur:
+            if in_token:
                 tokens.append("".join(cur))
                 cur = []
+                in_token = False
         else:
             cur.append(ch)
+            in_token = True
         i += 1
-    if cur:
+    if in_token:
         tokens.append("".join(cur))
     return tokens
 
@@ -505,7 +509,11 @@ def _parse_git_subcommand(tokens: list[str], cur_dir: Path) -> tuple[Path, str, 
             p = Path(tok[2:])
             git_dir = p if p.is_absolute() else (cur_dir / p)
             i += 1
-        elif (low_tok in GIT_VALUE_OPTS or _matches_git_long_opt(tok, "--config-env", "--con")) and i + 1 < len(tokens):
+        elif (
+            "=" not in tok
+            and (low_tok in GIT_VALUE_OPTS or _matches_git_long_opt(tok, "--config-env", "--con"))
+            and i + 1 < len(tokens)
+        ):
             i += 2
         elif tok.startswith("-"):
             i += 1
@@ -877,7 +885,7 @@ def _has_broad_or_contract_pathspec(items: list[str], cur_dir: Path | None = Non
     for raw in items:
         t = raw.strip("\"'")
         if not t:
-            continue
+            return True
         check = t
         if check.startswith(":("):
             if ")" not in check:
