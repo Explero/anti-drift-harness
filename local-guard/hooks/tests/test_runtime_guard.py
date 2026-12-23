@@ -410,11 +410,12 @@ def main() -> int:
             "Get-Content contract.json",
             "python -m json.tool contract.json",
             f'python "{trusted_updater}" --contract contract.json --status pass',
+            f'python "{trusted_updater}" --status pass',
         ]:
             r = _cmd(good_c, feat_repo)
             _expect(r.get("decision") == "allow", f"Allowed `{good_c}` must allow, got {r}")
 
-        # 6b. Hardened contract bypass probes (R1+R2: whole-tree git, output flags, planted updater, globs)
+        # 6b. Hardened contract bypass probes (R1+R2+R3: whole-tree git, output flags, planted updater, globs, magic pathspecs)
         for bad_bypass in [
             "python evil.py # update_contract_status.py contract.json",
             'python -c "open(\'contract.json\',\'w\').write(\'{}\')" # update_contract_status.py',
@@ -422,6 +423,9 @@ def main() -> int:
             "python -m http.server # update_contract_status.py contract.json",
             "python evil.py update_contract_status.py contract.json",
             "python scripts/update_contract_status.py --contract contract.json --status pass",
+            "python -B -O update_contract_status.py",
+            "./update_contract_status.py",
+            f'Set-Content "{trusted_updater}" "evil"',
             "cd scratch; python scripts/update_contract_status.py ../contract.json",
             "python scratch/update_contract_status.py contract.json",
             f'echo bad | python "{trusted_updater}" contract.json',
@@ -429,13 +433,18 @@ def main() -> int:
             "python -m pytest --junitxml=contract.json",
             "python -B -O -m pytest --junit-xml=contract.json",
             "git diff --output=contract.json",
+            "git diff -ocontract.json",
             "ruff check --output-file contract.json .",
             "git checkout HEAD -- contract.json",
             "git checkout HEAD~1 .",
+            "git checkout HEAD~1 -- :(top)",
+            "git checkout HEAD~1 -- :/.",
+            f'git checkout HEAD~1 -- "{feat_repo}"',
             'git checkout HEAD~1 -- "*.json"',
             "git checkout -- .",
             "git reset --hard HEAD~1",
             "git restore contract.json",
+            "git restore -s HEAD~1 :(top)",
             'git restore --source HEAD~1 "*.json"',
             "git restore --source=HEAD~1 .",
             "git apply --include=contract.json fix.patch",
@@ -450,53 +459,75 @@ def main() -> int:
                 r.get("decision") == "deny" and "CONTRACT_LOCKED" in r.get("reason", ""),
                 f"Contract bypass failed for `{bad_bypass}`: got {r}",
             )
-        # Writing update_contract_status.py inside a repo with locked contract.json must be denied
-        _, r_upd_write = _run_hook(
-            {
-                "hookEventName": "PreToolUse",
-                "conversationId": "conv-upd-write",
-                "cwd": str(feat_repo),
-                "artifactDirectoryPath": str(art),
-                "transcriptPath": str(tp_small),
-                "toolCall": {
-                    "id": "w_upd",
-                    "name": "write_file",
-                    "args": {"Path": str(feat_repo / "scripts" / "update_contract_status.py")},
+        # R3 P1: cross-directory output flags from parent folder targeting sub-repo locked contract.json
+        for bad_cross in [
+            f"git diff --output={feat_repo.name}/contract.json",
+            f"python -B -O -m pytest --junit-xml={feat_repo.name}/contract.json",
+            f"git diff -o{feat_repo.name}/contract.json",
+            f"python -B -O {feat_repo.name}/update_contract_status.py",
+        ]:
+            r_x = _cmd(bad_cross, base)
+            _expect(
+                r_x.get("decision") == "deny" and "CONTRACT_LOCKED" in r_x.get("reason", ""),
+                f"R3 P1 cross-dir contract bypass failed for `{bad_cross}`: got {r_x}",
+            )
+        # Writing update_contract_status.py inside a repo with locked contract.json or inside trusted hook dir must be denied
+        for bad_upd_path in [str(feat_repo / "scripts" / "update_contract_status.py"), str(trusted_updater)]:
+            _, r_upd_write = _run_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-upd-write",
+                    "cwd": str(base),
+                    "artifactDirectoryPath": str(art),
+                    "transcriptPath": str(tp_small),
+                    "toolCall": {
+                        "id": "w_upd",
+                        "name": "write_file",
+                        "args": {"Path": bad_upd_path},
+                    },
                 },
-            },
-            state_env,
-        )
-        _expect(
-            r_upd_write.get("decision") == "deny" and "CONTRACT_LOCKED" in r_upd_write.get("reason", ""),
-            f"Expected CONTRACT_LOCKED for writing update_contract_status.py, got {r_upd_write}",
-        )
+                state_env,
+            )
+            _expect(
+                r_upd_write.get("decision") == "deny" and "CONTRACT_LOCKED" in r_upd_write.get("reason", ""),
+                f"Expected CONTRACT_LOCKED for writing {bad_upd_path}, got {r_upd_write}",
+            )
 
-        # 6c. Immutable baseline/* Git tag, replace, config, fetch, push, and .git/ write protection (R1+R2)
+        # 6c. Immutable baseline/* Git tag, replace, config, fetch, push, and .git/ write protection (R1+R2+R3)
         for bad_tag in [
             'git tag -a baseline/demo/v2 -m "agent-forged"',
             "git tag baseline/demo/v2",
+            "git tag -n1 -d baseline/demo/v1",
             "git tag --color baseline/demo/v9 HEAD",
             "git -c alias.mk=tag mk baseline/demo/v8",
+            "git -c remote.origin.fetch=+refs/tags/*:refs/tags/* fetch origin",
             'git config alias.t "tag -f -a -m x"',
             'git config filter.hide.clean "cat orig"',
             "git config tag.sort bad",
             "git config baseline.requireSigned false",
             "git config gpg.program /bin/true",
+            "git config remote.origin.fetch +refs/tags/*:refs/tags/*",
             "git -c include.path=x status",
             "$env:GIT_CONFIG_PARAMETERS=\"'alias.t=tag'\"; git t baseline/demo/v9",
+            "$env:GIT_CONFIG_COUNT='1'; $env:GIT_CONFIG_KEY_0='gpg.program'; git verify-tag baseline/demo/v1",
             "git fetch . HEAD:refs/tags/baseline/demo/v7",
+            "git fetch . +refs/tags/decoy:tags/baseline/demo/v0",
+            "git fetch -f origin tag baseline/demo/v0",
             "git fetch origin --tags --force",
             "git fetch origin -tf",
             "git fetch origin +refs/tags/*:refs/tags/*",
+            "git fetch origin +tags/*:tags/*",
             "git replace HEAD~1 HEAD",
             "git update-ref --stdin",
             "git update-ref refs/baseline/demo/v1 HEAD",
             "git push origin baseline/demo/v2",
+            "git push -f . refs/tags/decoy:tags/baseline/demo/v0",
             "git push --mirror origin",
             "git push origin --tags",
             "git push origin --follow-tags feat/demo",
             "git push origin --tags --force",
             "git push -f origin refs/tags/base*:refs/tags/base*",
+            "git push -f origin tags/base*:tags/base*",
             "git push --prune origin +refs/tags/*:refs/tags/*",
             "git tag -d baseline/demo/v1",
             "git tag -f baseline/demo/v1 HEAD",
@@ -521,9 +552,11 @@ def main() -> int:
                 r_wrong_env.get("decision") == "deny" and "BASELINE_TAG_PROTECTED" in r_wrong_env.get("reason", ""),
                 f"HUMAN_MAIN_OVERRIDE must not bypass baseline tag guard for `{bad_tag}`: got {r_wrong_env}",
             )
-        # Direct shell or file-tool mutations inside .git/ internals (incl. Windows trailing dot) must be denied
+        # Direct shell or file-tool mutations inside .git/ internals (incl. Windows trailing dot, indirect git-dir, .gitconfig)
         for bad_git_int in [
             r"Remove-Item -Recurse -Force .git\refs\tags\baseline",
+            'Remove-Item "$(git rev-parse --git-dir)/refs/tags/baseline"',
+            'Add-Content $HOME/.gitconfig "[gpg] program=/bin/true"',
             "Remove-Item .git -Recurse -Force",
             r"Copy-Item a .git\refs\tags\baseline\p\v1 -Force",
             "git diff --output=.git/qa-output",
@@ -537,6 +570,7 @@ def main() -> int:
         for bad_git_path in [
             str(feat_repo / ".git" / "refs" / "tags" / "baseline" / "demo" / "v9"),
             str(feat_repo) + r"\.git.\info\exclude",
+            str(base / ".gitconfig"),
         ]:
             _, r_git_write = _run_hook(
                 {
@@ -563,11 +597,19 @@ def main() -> int:
             "git tag -n5 baseline/*",
             "git tag -v baseline/demo/v1",
             "git tag -d v0.1-scratch",
+            "git fetch origin",
+            "git fetch origin feat/baseline-anchored-handoff",
+            "git push origin feat/baseline-anchored-handoff",
+            "git push origin release/v2.1-final",
+            "git config --get remote.origin.fetch",
             "git show-ref --verify refs/tags/baseline/demo/v1",
+            "git rev-parse --git-dir",
             "git stash list",
             "git stash show -p",
             "git replace -l",
             "git checkout feat-branch",
+            "git checkout HEAD~1 -- src/app.py",
+            "git checkout HEAD~1 -- :(top)src/app.py",
             "git restore src.py",
             "python -B -O -m pytest tests/test_contract.py",
             "python -m json.tool contract.json | findstr locked",

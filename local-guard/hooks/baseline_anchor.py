@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PROTECTED_KEYS = (
@@ -75,15 +76,32 @@ def _safe_rel_paths(items: object, field: str) -> tuple[list[str], str | None]:
     return cleaned, None
 
 
+def _strict_json_equal(a: object, b: object) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
 def _list_baseline_tags(repo: Path, *, merged_head: bool = False) -> tuple[list[str], str | None]:
-    args = ["for-each-ref", "--sort=-creatordate", "--sort=-version:refname", "--format=%(refname:short)"]
+    args = ["for-each-ref", "--sort=-creatordate", "--sort=-version:refname", "--format=%(refname)"]
     if merged_head:
         args.extend(["--merged", "HEAD"])
     args.append("refs/tags/baseline")
     rc, out, err = _git(repo, *args)
     if rc != 0:
         return [], err or f"git for-each-ref failed (rc={rc})"
-    return [ln.strip() for ln in out.splitlines() if _valid_tag_name(ln.strip())], None
+    tags: list[str] = []
+    for ln in out.splitlines():
+        ref = ln.strip()
+        if ref.startswith("refs/tags/"):
+            name = ref[len("refs/tags/") :]
+            if _valid_tag_name(name):
+                tags.append(name)
+    return tags, None
 
 
 def _tag_prefix(tag: str) -> str:
@@ -138,7 +156,7 @@ def _verify_frozen_paths(repo: Path, sha: str, non_contract: list[str]) -> str |
             actual.add(target.relative_to(repo).as_posix())
         elif target.is_dir():
             for f in target.rglob("*"):
-                if f.is_file() and f.suffix.lower() not in {".pyc", ".pyo"}:
+                if f.is_file():
                     actual.add(f.relative_to(repo).as_posix())
 
     missing = sorted(set(expected) - actual)
@@ -147,6 +165,24 @@ def _verify_frozen_paths(repo: Path, sha: str, non_contract: list[str]) -> str |
         return f"frozen files missing from working tree: {missing[:5]}"
     if extra:
         return f"unexpected/ignored files added inside frozen_paths: {extra[:5]}"
+
+    for rel in sorted(expected):
+        if not rel.lower().endswith(".py"):
+            continue
+        mod_path = repo / rel
+        stem = mod_path.stem
+        for direct_pyc in (mod_path.with_suffix(".pyc"), mod_path.with_suffix(".pyo")):
+            if direct_pyc.is_file() and direct_pyc.relative_to(repo).as_posix() not in expected:
+                return f"unexpected bytecode cache for frozen python file: {direct_pyc.relative_to(repo).as_posix()}"
+        pycache = mod_path.parent / "__pycache__"
+        if pycache.is_dir():
+            for cached in pycache.iterdir():
+                if cached.is_file() and cached.suffix.lower() in {".pyc", ".pyo"} and (
+                    cached.stem == stem or cached.stem.startswith(stem + ".")
+                ):
+                    rel_c = cached.relative_to(repo).as_posix()
+                    if rel_c not in expected:
+                        return f"unexpected bytecode cache for frozen python file: {rel_c}"
 
     autocrlf = _git(repo, "config", "--get", "core.autocrlf")[:2] == (0, "true")
     for rel, blob_sha in sorted(expected.items()):
@@ -187,16 +223,21 @@ def _core_effort_warning(repo: Path, base_sha: str, tag: str, core_paths: list[s
 
 
 def _run_smoke_cmd(cmd: str, cwd: Path, timeout: int = 15) -> tuple[int, str]:
-    proc = subprocess.Popen(cmd, cwd=cwd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False)
-        else:
-            proc.kill()
-        proc.communicate()
-        return -1, f"smoke_cmd timed out ({timeout}s): {cmd}"
+    with tempfile.TemporaryDirectory(prefix="anchor_pycache_") as cache_dir:
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": cache_dir}
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", env=env,
+        )
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False)
+            else:
+                proc.kill()
+            proc.communicate()
+            return -1, f"smoke_cmd timed out ({timeout}s): {cmd}"
     msg = (err.strip() or out.strip() or f"exit={proc.returncode}").splitlines()[-1][:160]
     return proc.returncode, msg
 
@@ -290,7 +331,10 @@ def verify_baseline_anchor(
         return _fail("BASELINE_CONTRACT_DRIFT", werr or "invalid working-tree contract", active_tag, sha)
     if "passes" in wt_c and not isinstance(wt_c["passes"], bool):
         return _fail("BASELINE_CONTRACT_DRIFT", "working-tree passes must be boolean", active_tag, sha)
-    drifted = [k for k in PROTECTED_KEYS if tag_c.get(k) != wt_c.get(k)]
+    drifted = [
+        k for k in PROTECTED_KEYS
+        if (k in tag_c) != (k in wt_c) or (k in tag_c and not _strict_json_equal(tag_c[k], wt_c[k]))
+    ]
     if drifted:
         return _fail("BASELINE_CONTRACT_DRIFT", f"protected keys changed vs {active_tag}: {drifted}", active_tag, sha)
 

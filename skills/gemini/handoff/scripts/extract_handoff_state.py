@@ -641,7 +641,7 @@ def _check_baseline_anchor(
         return None
     mod = _load_baseline_anchor()
     if mod is None:
-        rc_t, out_t = _git(root, "for-each-ref", "--format=%(refname:short)", "refs/tags/baseline")
+        rc_t, out_t = _git(root, "for-each-ref", "--format=%(refname)", "refs/tags/baseline")
         rc_s, out_s = _git(root, "config", "--bool", "baseline.requireSigned")
         has_tags_or_err = rc_t != 0 or bool(out_t.strip()) or (rc_s == 0 and out_s == "true")
         if baseline_tag or require_signed or has_tags_or_err:

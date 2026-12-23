@@ -64,6 +64,11 @@ CONTRACT_OUTPUT_FLAGS = frozenset(
     {"-o", "--output", "--output-file", "--junitxml", "--junit-xml", "--report-log", "--log-file"}
 )
 GIT_INTERNAL_RE = re.compile(r"(?:^|[\s\"'=/\\])\.git\.?(?=[\\/\s\"']|$)", re.IGNORECASE)
+GIT_INTERNAL_INDIRECT_RE = re.compile(
+    r"(?:--git-dir|--git-common-dir|--git-path|refs/tags/baseline|refs/replace|info/grafts|packed-refs"
+    r"|(?:^|[\s\"'=/\\$])\.gitconfig(?=[\\/\s\"']|$)|\.config[\\/]git[\\/]config(?=[\\/\s\"']|$))",
+    re.IGNORECASE,
+)
 DANGEROUS_GIT_CONFIG_PREFIXES = (
     "alias.",
     "filter.",
@@ -76,6 +81,14 @@ DANGEROUS_GIT_CONFIG_PREFIXES = (
     "gpg.",
     "baseline.",
     "tag.sort",
+)
+DANGEROUS_REMOTE_CONFIG_RE = re.compile(r"^remote\.[^=\s]+\.(?:fetch|push|tagopt)(?:=|$)", re.IGNORECASE)
+GIT_CONFIG_ENV_VARS = (
+    "git_config_parameters",
+    "git_config_count",
+    "git_config_key_",
+    "git_config_global",
+    "git_config_system",
 )
 SINGLE_PIPE_RE = re.compile(r"(?<!\|)\|(?!\|)")
 GIT_TAG_VALUE_OPTS = frozenset(
@@ -370,23 +383,36 @@ def _parse_git_subcommand(tokens: list[str], cur_dir: Path) -> tuple[Path, str, 
     return None
 
 
+def _is_dangerous_git_config_key(val: str) -> bool:
+    low = val.strip().lower()
+    return any(low.startswith(p) for p in DANGEROUS_GIT_CONFIG_PREFIXES) or bool(DANGEROUS_REMOTE_CONFIG_RE.match(low))
+
+
 def _has_dangerous_git_inline_config(tokens: list[str]) -> bool:
     for idx, tok in enumerate(tokens):
         low = tok.lower()
-        if low in {"-c", "--config-env"} and idx + 1 < len(tokens):
-            val = tokens[idx + 1].lower()
-            if any(p in val for p in DANGEROUS_GIT_CONFIG_PREFIXES):
-                return True
-        if low.startswith(("-c", "--config-env=")) and any(p in low for p in DANGEROUS_GIT_CONFIG_PREFIXES):
+        if low in {"-c", "--config-env"} and idx + 1 < len(tokens) and _is_dangerous_git_config_key(tokens[idx + 1]):
+            return True
+        if low.startswith("-c") and len(low) > 2 and _is_dangerous_git_config_key(low[2:]):
+            return True
+        if low.startswith("--config-env=") and _is_dangerous_git_config_key(low.split("=", 1)[1]):
             return True
     return False
 
 
 def _is_git_internal_path(p: Path) -> bool:
-    if any(part.rstrip(". ").lower() == ".git" for part in p.parts):
+    def _matches(path_obj: Path) -> bool:
+        parts = [part.rstrip(". ").lower() for part in path_obj.parts]
+        if ".git" in parts:
+            return True
+        if path_obj.name.rstrip(". ").lower() == ".gitconfig":
+            return True
+        return len(parts) >= 3 and tuple(parts[-3:]) == (".config", "git", "config")
+
+    if _matches(p):
         return True
     try:
-        return any(part.rstrip(". ").lower() == ".git" for part in p.resolve().parts)
+        return _matches(p.resolve())
     except OSError:
         return False
 
@@ -394,35 +420,56 @@ def _is_git_internal_path(p: Path) -> bool:
 def _check_git_internals_command(cmd: str) -> str | None:
     if os.environ.get("HUMAN_REANCHOR") == "1":
         return None
-    if "git_config_parameters" in cmd.lower():
-        return "BASELINE_TAG_PROTECTED: Refusing GIT_CONFIG_PARAMETERS override. Fix: run plain git commands or set HUMAN_REANCHOR=1."
+    low_cmd = cmd.lower()
+    if any(k in low_cmd for k in GIT_CONFIG_ENV_VARS):
+        return "BASELINE_TAG_PROTECTED: Refusing GIT_CONFIG_* environment override. Fix: run plain git commands or set HUMAN_REANCHOR=1."
     for raw_seg in _expand_segments(cmd):
-        if not GIT_INTERNAL_RE.search(raw_seg):
+        has_direct = bool(GIT_INTERNAL_RE.search(raw_seg))
+        has_indirect = bool(GIT_INTERNAL_INDIRECT_RE.search(raw_seg))
+        if not has_direct and not has_indirect:
             continue
         toks = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
         if not toks:
             continue
         head = Path(toks[0]).name.lower()
         writes_out = any(
-            (t.lower().split("=", 1)[0] in CONTRACT_OUTPUT_FLAGS and GIT_INTERNAL_RE.search(t))
-            or (t.lower() in CONTRACT_OUTPUT_FLAGS and i + 1 < len(toks) and GIT_INTERNAL_RE.search(toks[i + 1]))
+            (
+                t.lower().split("=", 1)[0] in CONTRACT_OUTPUT_FLAGS
+                and (GIT_INTERNAL_RE.search(t) or GIT_INTERNAL_INDIRECT_RE.search(t))
+            )
+            or (
+                t.lower().startswith("-o")
+                and len(t) > 2
+                and (GIT_INTERNAL_RE.search(t[2:]) or GIT_INTERNAL_INDIRECT_RE.search(t[2:]))
+            )
+            or (
+                t.lower() in CONTRACT_OUTPUT_FLAGS
+                and i + 1 < len(toks)
+                and (GIT_INTERNAL_RE.search(toks[i + 1]) or GIT_INTERNAL_INDIRECT_RE.search(toks[i + 1]))
+            )
             for i, t in enumerate(toks)
         )
         if head in CONTRACT_READONLY_CMDS and not any(op in raw_seg for op in (">", ">>")) and not writes_out:
             continue
         if writes_out or CONTRACT_MUTATE_RE.search(raw_seg):
             return (
-                "GIT_INTERNAL_PROTECTED: Refusing shell write/delete targeting .git/ internals. "
+                "GIT_INTERNAL_PROTECTED: Refusing shell write/delete targeting .git/ internals or git config files. "
                 "Fix: use sanctioned git commands or ask a human with HUMAN_REANCHOR=1."
             )
     return None
 
 
 def _is_baseline_ref(ref: str) -> bool:
-    norm = ref.strip().lstrip("+").removeprefix(":").removeprefix("+").lower()
-    if ":" in norm:
-        norm = norm.split(":", 1)[1].lstrip("+")
-    return norm.removeprefix("refs/tags/").startswith("baseline/") or norm.startswith("refs/baseline/")
+    raw = ref.strip().lstrip("+").lower()
+    parts = [raw]
+    if ":" in raw:
+        src, dst = raw.split(":", 1)
+        parts.extend([src.lstrip("+"), dst.lstrip("+")])
+    for p in parts:
+        clean = p.removeprefix("refs/tags/").removeprefix("tags/").removeprefix("refs/")
+        if clean.startswith("baseline/") or clean == "baseline":
+            return True
+    return False
 
 
 def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
@@ -445,24 +492,25 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
         git_dir, sub, rest = parsed
         if _has_dangerous_git_inline_config(tokens):
             return (
-                f"BASELINE_TAG_PROTECTED: Refusing inline git config override (alias/filter/include/baseline) in {git_dir}. "
+                f"BASELINE_TAG_PROTECTED: Refusing inline git config override (alias/filter/include/baseline/remote) in {git_dir}. "
                 "Fix: run explicit git subcommands without inline config overrides."
             )
         low_rest = [t.lower() for t in rest]
         blocked = False
-        if any("refs/tags/baseline/" in t or "refs/baseline/" in t for t in low_rest) and sub not in {
+        if any("refs/tags/baseline/" in t or "refs/baseline/" in t or "tags/baseline/" in t for t in low_rest) and sub not in {
             "show", "show-ref", "log", "diff", "rev-parse", "verify-tag", "cat-file", "for-each-ref", "ls-remote", "merge-base"
         }:
             blocked = True
         elif sub == "config":
             is_ro = any(t in {"--get", "--get-all", "--get-regexp", "-l", "--list"} for t in low_rest)
-            if not is_ro and any(any(t.startswith(p) for p in DANGEROUS_GIT_CONFIG_PREFIXES) for t in low_rest):
+            if not is_ro and any(_is_dangerous_git_config_key(t) for t in low_rest):
                 blocked = True
         elif sub == "fetch":
             has_tags = any(t in {"-t", "--tags"} or (t.startswith("-") and not t.startswith("--") and "t" in t[1:]) for t in low_rest)
             has_force = any(t in {"-f", "--force"} or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]) for t in low_rest)
-            has_tag_glob = any("refs/tags/" in t and any(ch in t for ch in "*?[") for t in low_rest)
-            blocked = (has_tags and has_force) or has_tag_glob
+            has_tag_glob = any(("refs/tags/" in t or "tags/" in t) and any(ch in t for ch in "*?[") for t in low_rest)
+            has_base_ref = any(_is_baseline_ref(r) for r in rest if not r.startswith("-"))
+            blocked = (has_tags and has_force) or has_tag_glob or has_base_ref
         elif sub == "replace":
             readonly_rep = any(t in {"-l", "--list"} for t in low_rest) and not any(
                 t in {"-d", "--delete", "-f", "--force", "--edit", "--graft"} for t in low_rest
@@ -470,31 +518,41 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
             blocked = not readonly_rep
         elif sub == "tag":
             readonly_tag = False
+            mutating_tag = False
             pos: list[str] = []
             j = 0
             after_dd = False
             while j < len(rest):
                 t = rest[j]
+                low_t = t.lower()
                 if after_dd:
                     pos.append(t)
                 elif t == "--":
                     after_dd = True
                 elif t in GIT_TAG_VALUE_OPTS and j + 1 < len(rest):
+                    if t in {"-m", "--message", "-F", "--file", "-u", "--local-user"}:
+                        mutating_tag = True
                     j += 1
-                elif t.lower() in {"-l", "--list", "-v", "--verify"} or re.fullmatch(r"-(?:[lv]+|n\d*)", t):
+                elif low_t in {"-d", "--delete", "-f", "--force", "-a", "--annotate", "-s", "--sign"} or (
+                    t.startswith("-") and not t.startswith("--") and any(ch in t[1:] for ch in "dfasumF")
+                ):
+                    mutating_tag = True
+                elif low_t in {"-l", "--list", "-v", "--verify"} or re.fullmatch(r"-(?:[lv]+|n\d*)", t):
                     readonly_tag = True
                 elif not t.startswith("-"):
                     pos.append(t)
                 j += 1
-            blocked = (not readonly_tag) and any(_is_baseline_ref(r) for r in pos)
+            blocked = (mutating_tag or not readonly_tag) and any(_is_baseline_ref(r) for r in pos)
         elif sub == "update-ref":
-            blocked = ("--stdin" in low_rest) or any("refs/tags/baseline/" in t or "refs/baseline/" in t for t in low_rest)
+            blocked = ("--stdin" in low_rest) or any(
+                "refs/tags/baseline/" in t or "refs/baseline/" in t or "tags/baseline/" in t for t in low_rest
+            )
         elif sub == "push":
             pos = [t for t in rest if not t.startswith("-")]
             refs = pos[1:] if len(pos) >= 2 else pos
             has_bulk = any(t in {"--mirror", "--prune", "--tags", "--follow-tags"} for t in low_rest)
-            has_tag_glob = any("refs/tags/" in r.lower() and any(ch in r for ch in "*?[") for r in refs)
-            blocked = has_bulk or has_tag_glob or any(_is_baseline_ref(r) for r in refs)
+            has_tag_glob = any(("refs/tags/" in r.lower() or "tags/" in r.lower()) and any(ch in r for ch in "*?[") for r in refs)
+            blocked = has_bulk or has_tag_glob or any(_is_baseline_ref(r) for r in pos)
         if blocked:
             return (
                 f"BASELINE_TAG_PROTECTED: Refusing mutating operation on protected baseline/*, replace, or git-config rules in {git_dir}. "
@@ -545,11 +603,15 @@ def _check_git_main_command(cmd: str, cwd: Path) -> str | None:
     return None
 
 
-def _is_python_updater_call(tokens: list[str], cur_dir: Path) -> bool:
-    trusted_dirs = {
+def _trusted_hook_dirs() -> set[Path]:
+    return {
         Path(__file__).resolve().parent,
         (Path.home() / ".gemini" / "config" / "hooks").resolve(),
     }
+
+
+def _is_python_updater_call(tokens: list[str], cur_dir: Path) -> bool:
+    trusted_dirs = _trusted_hook_dirs()
     i = 1
     while i < len(tokens):
         tok = tokens[i]
@@ -569,26 +631,61 @@ def _is_python_updater_call(tokens: list[str], cur_dir: Path) -> bool:
 
 
 def _writes_contract_via_output_flag(tokens: list[str]) -> bool:
+    targets = ("contract.json", "update_contract_status.py")
     for idx, tok in enumerate(tokens):
         low = tok.lower()
         if "=" in low:
             flag, val = low.split("=", 1)
-            if flag in CONTRACT_OUTPUT_FLAGS and "contract.json" in val:
+            if flag in CONTRACT_OUTPUT_FLAGS and any(k in val for k in targets):
                 return True
-        elif low in CONTRACT_OUTPUT_FLAGS and idx + 1 < len(tokens) and "contract.json" in tokens[idx + 1].lower():
+        elif (
+            (low.startswith("-o") and len(low) > 2 and any(k in low[2:] for k in targets))
+            or (low in CONTRACT_OUTPUT_FLAGS and idx + 1 < len(tokens) and any(k in tokens[idx + 1].lower() for k in targets))
+        ):
             return True
     return False
 
 
-def _has_broad_or_contract_pathspec(items: list[str]) -> bool:
+def _has_broad_or_contract_pathspec(items: list[str], cur_dir: Path | None = None) -> bool:
+    contract_dirs: list[Path] = []
+    if cur_dir is not None:
+        for base in (cur_dir, _find_git_root(cur_dir)):
+            if base and _is_locked_contract(base / "contract.json"):
+                try:
+                    contract_dirs.append(base.resolve())
+                except OSError:
+                    pass
     for raw in items:
         t = raw.strip("\"'")
-        if t in {".", "./", ":/"} or any(ch in t for ch in "*?[") or "contract.json" in t.lower():
+        if not t:
+            continue
+        check = t
+        if check.startswith(":(") and ")" in check:
+            check = check.split(")", 1)[1]
+            if not check:
+                return True
+        elif check.startswith(":/"):
+            check = check[2:]
+            if not check:
+                return True
+        norm = check.replace("\\", "/")
+        if norm in {".", "./", "..", "../", "/"} or any(ch in norm for ch in "*?[") or "contract.json" in norm.lower():
             return True
+        if cur_dir is not None:
+            try:
+                p = Path(check)
+                resolved = (p if p.is_absolute() else (cur_dir / p)).resolve()
+                if resolved.is_dir() and (
+                    any(cd == resolved or resolved in cd.parents for cd in contract_dirs)
+                    or _is_locked_contract(resolved / "contract.json")
+                ):
+                    return True
+            except OSError:
+                pass
     return False
 
 
-def _is_git_broad_contract_mutator(sub: str, rest: list[str]) -> bool:
+def _is_git_broad_contract_mutator(sub: str, rest: list[str], git_dir: Path | None = None) -> bool:
     low_rest = [t.lower() for t in rest]
     if sub == "stash":
         first_pos = next((t.lower() for t in rest if not t.startswith("-")), "")
@@ -611,11 +708,11 @@ def _is_git_broad_contract_mutator(sub: str, rest: list[str]) -> bool:
             if not t.startswith("-"):
                 pos.append(t)
             j += 1
-        return (not pos) or _has_broad_or_contract_pathspec(pos)
+        return (not pos) or _has_broad_or_contract_pathspec(pos, git_dir)
     if sub == "checkout":
         if "--" in rest:
             after = rest[rest.index("--") + 1 :]
-            return (not after) or _has_broad_or_contract_pathspec(after)
+            return (not after) or _has_broad_or_contract_pathspec(after, git_dir)
         pos = []
         j = 0
         while j < len(rest):
@@ -627,7 +724,7 @@ def _is_git_broad_contract_mutator(sub: str, rest: list[str]) -> bool:
                 pos.append(t)
             j += 1
         # `git checkout <rev> <pathspec>` (without `--`) has >= 2 positional args; or explicit contract.json
-        return (len(pos) >= 2 and _has_broad_or_contract_pathspec(pos[1:])) or _has_broad_or_contract_pathspec(pos)
+        return (len(pos) >= 2 and _has_broad_or_contract_pathspec(pos[1:], git_dir)) or _has_broad_or_contract_pathspec(pos, git_dir)
     return False
 
 
@@ -698,27 +795,85 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
         is_git_mut = bool(
             parsed_git
             and parsed_git[1] in CONTRACT_GIT_MUTATE_SUBCMDS
-            and _is_git_broad_contract_mutator(parsed_git[1], parsed_git[2])
+            and _is_git_broad_contract_mutator(parsed_git[1], parsed_git[2], parsed_git[0])
         )
-        mentions_contract = "contract.json" in seg.lower()
-        if not mentions_contract and not is_git_mut:
+        low_seg = seg.lower()
+        mentions_contract = "contract.json" in low_seg
+        mentions_updater = "update_contract_status.py" in low_seg
+        if not mentions_contract and not mentions_updater and not is_git_mut:
             continue
         in_pipeline = any(seg in stmt for stmt in piped_stmts)
+        direct_exec_updater = bool(toks and Path(toks[0]).name.lower() == "update_contract_status.py")
         if not is_git_mut and (
             _is_safe_contract_segment(seg, cur_dir=cur_dir, in_pipeline=in_pipeline)
-            or (not CONTRACT_MUTATE_RE.search(seg) and not _writes_contract_via_output_flag(toks))
+            or (
+                not CONTRACT_MUTATE_RE.search(seg)
+                and not _writes_contract_via_output_flag(toks)
+                and not direct_exec_updater
+            )
         ):
             continue
         candidates = [cur_dir / "contract.json", cwd / "contract.json"]
         if parsed_git:
             candidates.append(parsed_git[0] / "contract.json")
+            if is_git_mut:
+                for t in parsed_git[2]:
+                    if not t.startswith("-"):
+                        p = Path(t.strip("\"'"))
+                        cand_dir = p if p.is_absolute() else (parsed_git[0] / p)
+                        if cand_dir.is_dir():
+                            candidates.append(cand_dir / "contract.json")
         root = _find_git_root(parsed_git[0] if parsed_git else cur_dir)
         if root:
             candidates.append(root / "contract.json")
         if mentions_contract:
-            for m in re.finditer(r"[^\s\"'`;|&<>]*contract\.json", seg, re.IGNORECASE):
+            for m in re.finditer(r"[^\s\"'`;|&<>=]*contract\.json", seg, re.IGNORECASE):
                 p = Path(m.group(0).strip("\"'"))
                 candidates.append(p if p.is_absolute() else (cur_dir / p))
+            for tok in toks:
+                if "contract.json" not in tok.lower():
+                    continue
+                raw_vals = [tok]
+                if "=" in tok:
+                    raw_vals.append(tok.split("=", 1)[1])
+                if tok.lower().startswith("-o") and len(tok) > 2:
+                    raw_vals.append(tok[2:])
+                for rv in raw_vals:
+                    val = rv.strip("\"'")
+                    if val:
+                        p = Path(val)
+                        candidates.append(p if p.is_absolute() else (cur_dir / p))
+                        if parsed_git:
+                            candidates.append(p if p.is_absolute() else (parsed_git[0] / p))
+        if mentions_updater:
+            trusted_dirs = _trusted_hook_dirs()
+            upd_paths: list[Path] = []
+            for m in re.finditer(r"[^\s\"'`;|&<>=]*update_contract_status\.py", seg, re.IGNORECASE):
+                p = Path(m.group(0).strip("\"'"))
+                upd_paths.append(p if p.is_absolute() else (cur_dir / p))
+            for tok in toks:
+                if "update_contract_status.py" not in tok.lower():
+                    continue
+                rv = tok.split("=", 1)[1] if "=" in tok else tok
+                val = rv.strip("\"'")
+                if val:
+                    p = Path(val)
+                    upd_paths.append(p if p.is_absolute() else (cur_dir / p))
+            for up in upd_paths:
+                norm_up = str(up).replace("\\", "/").lower()
+                try:
+                    resolved_up = up.expanduser().resolve()
+                except OSError:
+                    resolved_up = up
+                if resolved_up.parent in trusted_dirs or "/.gemini/config/hooks/" in norm_up:
+                    return (
+                        "CONTRACT_LOCKED: Refusing shell modification of trusted update_contract_status.py. "
+                        "Fix: ask the user to set HUMAN_CONTRACT_UNLOCK=1."
+                    )
+                candidates.append(resolved_up.parent / "contract.json")
+                up_root = _find_git_root(resolved_up.parent)
+                if up_root:
+                    candidates.append(up_root / "contract.json")
         if any(_is_locked_contract(c) for c in candidates):
             return (
                 "CONTRACT_LOCKED: Locked contract.json cannot be modified by shell commands. "
@@ -856,7 +1011,12 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                 _is_locked_contract(target_path)
                 or (
                     target_path.name.lower() == "update_contract_status.py"
-                    and _is_locked_contract((_find_git_root(target_path.parent) or base_cwd) / "contract.json")
+                    and (
+                        target_path.resolve().parent in _trusted_hook_dirs()
+                        or _is_locked_contract((_find_git_root(target_path.parent) or base_cwd) / "contract.json")
+                        or _is_locked_contract(target_path.parent / "contract.json")
+                        or _is_locked_contract(base_cwd / "contract.json")
+                    )
                 )
             ):
                 return {

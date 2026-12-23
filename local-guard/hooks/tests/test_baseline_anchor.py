@@ -10,10 +10,19 @@ import sys
 import tempfile
 from pathlib import Path
 
-HOOK_DIR = Path(__file__).resolve().parents[1]
-REPO_ROOT = Path(__file__).resolve().parents[3]
+_HERE = Path(__file__).resolve()
+HOOK_DIR = _HERE.parents[1]
 ANCHOR_SCRIPT = HOOK_DIR / "baseline_anchor.py"
-HANDOFF_SCRIPT = REPO_ROOT / "skills" / "gemini" / "handoff" / "scripts" / "extract_handoff_state.py"
+_REPO_HANDOFF = (
+    _HERE.parents[3] / "skills" / "gemini" / "handoff" / "scripts" / "extract_handoff_state.py"
+    if len(_HERE.parents) >= 4
+    else Path()
+)
+HANDOFF_SCRIPT = (
+    _REPO_HANDOFF
+    if _REPO_HANDOFF.is_file()
+    else (Path.home() / ".gemini" / "config" / "skills" / "handoff" / "scripts" / "extract_handoff_state.py")
+)
 sys.path.insert(0, str(HOOK_DIR))
 
 import baseline_anchor as ba
@@ -425,7 +434,7 @@ def main() -> int:
             "R2 P2 non-empty .git/info/grafts must fail with BASELINE_GRAFT_REF",
         )
 
-        # (6) R2 P2: Non-ASCII core_paths + merge commit -> accurate effort share (no false warning)
+        # (6) R2 P2: Non-ASCII core_paths + real 2-parent merge commit -> accurate effort share (no false warning)
         r_u = base / "unicode_effort"
         _init_git_repo(r_u)
         (r_u / "locked").mkdir()
@@ -439,17 +448,101 @@ def main() -> int:
         _git(r_u, "add", ".")
         _git(r_u, "commit", "-m", "init unicode")
         _git(r_u, "tag", "-a", "baseline/demo/v1", "-m", "v1")
-        for idx in range(2):
-            (r_u / "核心" / "主流程.py").write_text(f"A = {idx + 2}\n", encoding="utf-8")
-            _git(r_u, "add", ".")
-            _git(r_u, "commit", "-m", f"core {idx}")
+        _git(r_u, "checkout", "-b", "side-branch")
         (r_u / "side.py").write_text("B = 2\n", encoding="utf-8")
         _git(r_u, "add", "side.py")
         _git(r_u, "commit", "-m", "side 1")
+        _git(r_u, "checkout", "feat/demo")
+        (r_u / "核心" / "主流程.py").write_text("A = 2\n", encoding="utf-8")
+        _git(r_u, "add", ".")
+        _git(r_u, "commit", "-m", "core 1")
+        (r_u / "side_b.py").write_text("C = 1\n", encoding="utf-8")
+        _git(r_u, "add", "side_b.py")
+        _git(r_u, "commit", "-m", "side 2")
+        _git(r_u, "merge", "--no-ff", "side-branch", "-m", "merge side-branch")
+        # 1/3 (33%) non-merge commits touched core_paths (merge commit excluded from denominator) -> no warning
         res_u = ba.verify_baseline_anchor(r_u, run_smoke=False)
         _expect(
             res_u["ok"] and res_u["effort_warning"] is None,
-            f"R2 P2 non-ASCII core_paths must not false-warn, got {res_u}",
+            f"R2 P2 non-ASCII core_paths + real merge commit (1/3) must not false-warn, got {res_u}",
+        )
+        (r_u / "side_c.py").write_text("D = 1\n", encoding="utf-8")
+        _git(r_u, "add", "side_c.py")
+        _git(r_u, "commit", "-m", "side 3")
+        # 1/4 (25% < 30%) -> must emit CORE_EFFORT_LOW
+        res_u_low = ba.verify_baseline_anchor(r_u, run_smoke=False)
+        _expect(
+            res_u_low["ok"] and bool(res_u_low["effort_warning"]) and "1/4" in str(res_u_low["effort_warning"]),
+            f"R2 P2 non-ASCII core_paths (1/4) must warn, got {res_u_low}",
+        )
+
+        # 6l. R3 dual-model findings: same-named branch, poisoned .pyc, strict JSON bool/int equality
+        # (1) P0: branch with identical name to baseline tag must NOT hide tag or bypass drift/rollback
+        r_same = base / "same_name_branch"
+        _seed_anchored_repo(r_same, pass_cmd)
+        _git(r_same, "branch", "baseline/demo/v1")
+        res_same_ok = ba.verify_baseline_anchor(r_same, run_smoke=False)
+        _expect(
+            res_same_ok["ok"] and res_same_ok["status"] == "PASS" and res_same_ok["tag"] == "baseline/demo/v1",
+            f"R3 P0 same-named branch must still resolve tag, got {res_same_ok}",
+        )
+        (r_same / "locked" / "eval.py").write_text("SCORE = 0.0\n", encoding="utf-8")
+        res_same_drift = ba.verify_baseline_anchor(r_same, run_smoke=False)
+        _expect(
+            not res_same_drift["ok"] and res_same_drift["status"] == "BASELINE_DRIFT",
+            f"R3 P0 same-named branch must still catch BASELINE_DRIFT, got {res_same_drift}",
+        )
+        # Same-named branch on newer signed v1 during rollback must still report BASELINE_ROLLBACK
+        _git(r_rb, "branch", "baseline/demo/v1", "baseline/demo/v0")
+        res_rb_same = ba.verify_baseline_anchor(r_rb, run_smoke=False)
+        _expect(
+            not res_rb_same["ok"] and res_rb_same["status"] == "BASELINE_ROLLBACK",
+            f"R3 P0 same-named branch must not bypass BASELINE_ROLLBACK, got {res_rb_same}",
+        )
+
+        # (2) P1: poisoned .pyc inside frozen_paths (both single-file and dir frozen paths) -> BASELINE_DRIFT
+        r_pyc = base / "pyc_poison"
+        _seed_anchored_repo(r_pyc, pass_cmd)
+        _expect(ba.verify_baseline_anchor(r_pyc, run_smoke=False)["ok"], "Clean pyc repo should PASS")
+        pyc_dir = r_pyc / "locked" / "__pycache__"
+        pyc_dir.mkdir(parents=True, exist_ok=True)
+        (pyc_dir / "eval.cpython-314.pyc").write_bytes(b"\x00\x00poisoned")
+        res_pyc = ba.verify_baseline_anchor(r_pyc, run_smoke=False)
+        _expect(
+            not res_pyc["ok"] and res_pyc["status"] == "BASELINE_DRIFT",
+            f"R3 P1 poisoned .pyc next to frozen .py file must fail with BASELINE_DRIFT, got {res_pyc}",
+        )
+        (pyc_dir / "eval.cpython-314.pyc").unlink()
+        _expect(ba.verify_baseline_anchor(r_pyc, run_smoke=False)["ok"], "Removing poisoned .pyc must restore PASS")
+        # Also test directory frozen_paths catching __pycache__/*.pyc
+        r_pyc_dir = base / "pyc_dir_poison"
+        _init_git_repo(r_pyc_dir)
+        (r_pyc_dir / "pkg").mkdir()
+        (r_pyc_dir / "pkg" / "metric.py").write_text("VAL = 1\n", encoding="utf-8")
+        c_pycd = _base_contract(pass_cmd)
+        c_pycd["frozen_paths"] = ["contract.json", "pkg/"]
+        (r_pyc_dir / "contract.json").write_text(json.dumps(c_pycd, indent=2) + "\n", encoding="utf-8")
+        _git(r_pyc_dir, "add", ".")
+        _git(r_pyc_dir, "commit", "-m", "pkg init")
+        _git(r_pyc_dir, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+        (r_pyc_dir / "pkg" / "__pycache__").mkdir()
+        (r_pyc_dir / "pkg" / "__pycache__" / "metric.cpython-314.pyc").write_bytes(b"\x00poison")
+        res_pycd = ba.verify_baseline_anchor(r_pyc_dir, run_smoke=False)
+        _expect(
+            not res_pycd["ok"] and res_pycd["status"] == "BASELINE_DRIFT",
+            f"R3 P1 poisoned .pyc in frozen dir must fail with BASELINE_DRIFT, got {res_pycd}",
+        )
+
+        # (3) P2: strict JSON bool/int comparison (locked: true -> 1 must report BASELINE_CONTRACT_DRIFT)
+        r_type = base / "strict_json_type"
+        _seed_anchored_repo(r_type, pass_cmd)
+        c_type = json.loads((r_type / "contract.json").read_text(encoding="utf-8"))
+        c_type["locked"] = 1
+        (r_type / "contract.json").write_text(json.dumps(c_type, indent=2) + "\n", encoding="utf-8")
+        res_type = ba.verify_baseline_anchor(r_type, run_smoke=False)
+        _expect(
+            not res_type["ok"] and res_type["status"] == "BASELINE_CONTRACT_DRIFT",
+            f"R3 P2 locked: true -> 1 must fail with BASELINE_CONTRACT_DRIFT, got {res_type}",
         )
 
         # 6j. P0-4: missing baseline_anchor.py fails closed (BASELINE_VERIFIER_MISSING) when tags or flags exist
