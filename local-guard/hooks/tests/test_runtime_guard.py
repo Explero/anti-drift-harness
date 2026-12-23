@@ -399,6 +399,7 @@ def main() -> int:
             "Rename-Item contract.json old.json",
             "python -m json.tool input.json contract.json",
             "echo {} > contract.json",
+            "[IO.File]::WriteAllText('contract.json','{}')",
         ]:
             r = _cmd(bad_c, feat_repo)
             _expect(
@@ -657,7 +658,12 @@ def main() -> int:
         # Direct shell or file-tool mutations inside .git/ internals (incl. Windows trailing dot, cd .git, indirect git-dir, .gitconfig)
         for bad_git_int in [
             r"Remove-Item -Recurse -Force .git\refs\tags\baseline",
+            r"rd -r -fo .git\refs\tags\baseline",
+            r'cmd /c "rmdir /s /q .git\refs\tags\baseline"',
             r"cd .git; Remove-Item -Recurse -Force refs\tags\baseline",
+            "Push-Location .git; Remove-Item -Recurse -Force refs",
+            "chdir .git; del HEAD",
+            r"[IO.Directory]::Delete('.git\refs\tags\baseline', $true)",
             'Remove-Item "$(git rev-parse --git-dir)/refs/tags/baseline"',
             r'Remove-Item -Recurse -Force "$(git rev-parse --absolute-git-dir)\refs\tags\baseline"',
             'Add-Content $HOME/.gitconfig "[gpg] program=/bin/true"',

@@ -52,9 +52,10 @@ CONTRACT_READONLY_CMDS = frozenset(
     {"cat", "type", "head", "tail", "get-content", "gc", "select-string", "grep", "rg", "findstr", "less", "more"}
 )
 CONTRACT_MUTATE_RE = re.compile(
-    r"(?:>>?|\b(?:set-content|sc|out-file|add-content|ac|clear-content|clc|new-item|ni|remove-item|ri|rename-item|rni|ren|set-item|si|del|erase|rm|mv|move|move-item|mi|cp|copy|copy-item|cpi|sed|tee|truncate|python|python3|py|pwsh|powershell|node|jq)\b)",
+    r"(?:>>?|\b(?:set-content|sc|out-file|add-content|ac|clear-content|clc|new-item|ni|remove-item|ri|rename-item|rni|ren|set-item|si|del|erase|rd|rmdir|unlink|rm|mv|move|move-item|mi|cp|copy|copy-item|cpi|sed|tee|truncate|python|python3|py|pwsh|powershell|node|jq)\b|::\s*(?:write|append|delete|move|copy|replace|create))",
     re.IGNORECASE,
 )
+CHDIR_CMDS = frozenset({"cd", "chdir", "set-location", "sl", "pushd", "push-location"})
 CONTRACT_GIT_MUTATE_SUBCMDS = frozenset(
     {"checkout", "restore", "apply", "am", "stash", "checkout-index", "read-tree", "reset", "rm", "mv", "bundle", "archive"}
 )
@@ -708,7 +709,7 @@ def _check_git_internals_command(cmd: str, cwd: Path | None = None) -> str | Non
         toks = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
         if not toks:
             continue
-        if toks[0].lower() in {"cd", "set-location", "sl", "pushd"} and len(toks) >= 2:
+        if toks[0].lower() in CHDIR_CMDS and len(toks) >= 2:
             dest = next((t for t in toks[1:] if not t.startswith("-")), None)
             if dest:
                 p = Path(dest)
@@ -794,7 +795,7 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
         tokens = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
         if not tokens:
             continue
-        if tokens[0].lower() in {"cd", "set-location", "sl"} and len(tokens) >= 2:
+        if tokens[0].lower() in CHDIR_CMDS and len(tokens) >= 2:
             dest = next((t for t in tokens[1:] if not t.startswith("-")), None)
             if dest:
                 p = Path(dest)
@@ -951,7 +952,7 @@ def _check_git_main_command(cmd: str, cwd: Path) -> str | None:
         tokens = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
         if not tokens:
             continue
-        if tokens[0].lower() in {"cd", "set-location", "sl"} and len(tokens) >= 2:
+        if tokens[0].lower() in CHDIR_CMDS and len(tokens) >= 2:
             dest = next((t for t in tokens[1:] if not t.startswith("-")), None)
             if dest:
                 p = Path(dest)
@@ -1198,7 +1199,7 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
     cur_dir = cwd
     for seg in _expand_segments(cmd):
         toks = _unwrap_shell_tokens(_tokenize_segment(seg))
-        if toks and toks[0].lower() in {"cd", "set-location", "sl"} and len(toks) >= 2:
+        if toks and toks[0].lower() in CHDIR_CMDS and len(toks) >= 2:
             dest = next((t for t in toks[1:] if not t.startswith("-")), None)
             if dest:
                 p = Path(dest)
