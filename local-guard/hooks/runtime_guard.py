@@ -371,11 +371,12 @@ def _is_locked_contract(path: Path) -> bool:
     return data.get("locked") is True or bool(PROTECTED_CONTRACT_KEYS.intersection(data.keys()))
 
 
-def _tokenize_segment(seg: str) -> list[str]:
-    """Tokenize a shell command segment while preserving Windows backslashes, mid-token quotes, and empty quoted args."""
-    tokens: list[str] = []
+def _tokenize_segment_with_spans(seg: str) -> list[tuple[str, int, int]]:
+    """Tokenize a shell command segment with (text, start, end) spans, preserving backslashes, quotes, and empty args."""
+    tokens: list[tuple[str, int, int]] = []
     cur: list[str] = []
     in_token = False
+    tok_start = 0
     quote: str | None = None
     i = 0
     n = len(seg)
@@ -390,20 +391,28 @@ def _tokenize_segment(seg: str) -> list[str]:
             else:
                 cur.append(ch)
         elif ch in {'"', "'"}:
+            if not in_token:
+                tok_start = i
+                in_token = True
             quote = ch
-            in_token = True
         elif ch.isspace():
             if in_token:
-                tokens.append("".join(cur))
+                tokens.append(("".join(cur), tok_start, i))
                 cur = []
                 in_token = False
         else:
+            if not in_token:
+                tok_start = i
+                in_token = True
             cur.append(ch)
-            in_token = True
         i += 1
     if in_token:
-        tokens.append("".join(cur))
+        tokens.append(("".join(cur), tok_start, n))
     return tokens
+
+
+def _tokenize_segment(seg: str) -> list[str]:
+    return [t for t, _, _ in _tokenize_segment_with_spans(seg)]
 
 
 def _matches_git_long_opt(tok: str, full_opt: str, min_prefix: str) -> bool:
@@ -429,7 +438,8 @@ def _output_flag_attached_value(tok: str) -> str | None:
 
 
 def _unwrap_shell_tokens(tokens: list[str]) -> list[str]:
-    while tokens:
+    depth = 0
+    while tokens and depth < 16:
         idx = 0
         while idx < len(tokens) and (tokens[idx] == "&" or "=" in tokens[idx]):
             idx += 1
@@ -439,30 +449,50 @@ def _unwrap_shell_tokens(tokens: list[str]) -> list[str]:
         exe = Path(tokens[0]).name.lower()
         if exe not in SHELL_WRAPPERS:
             return tokens
+        depth += 1
         i = 1
+        unwrapped = False
         while i < len(tokens):
             flag = tokens[i].lower()
-            if flag in {"/c", "/k", "-c", "-command", "/d", "/v:off", "/v:on", "-noprofile", "-noninteractive"}:
+            if flag in {"/c", "/k", "-c", "-command"}:
                 i += 1
-                if flag in {"/c", "/k", "-c", "-command"}:
-                    return _tokenize_segment(" ".join(tokens[i:])) if i < len(tokens) else []
-            elif flag.startswith(("/", "-")):
+                if i >= len(tokens):
+                    return []
+                tokens = _tokenize_segment(tokens[i]) if len(tokens) == i + 1 else tokens[i:]
+                unwrapped = True
+                break
+            if flag.startswith(("/", "-")):
                 i += 1
             else:
-                return tokens[i:]
-        return []
-    return []
+                tokens = tokens[i:]
+                unwrapped = True
+                break
+        if not unwrapped:
+            return []
+    return tokens
 
 
 def _split_shell_segments(cmd: str, *, split_pipe: bool = True) -> list[str]:
-    """Split a shell command on unquoted control operators without breaking quoted semicolons/pipes."""
+    """Split a shell command on unquoted control operators without breaking quoted text or # comments."""
     segs: list[str] = []
     cur: list[str] = []
     quote: str | None = None
+    in_comment = False
     i = 0
     n = len(cmd)
     while i < n:
         ch = cmd[i]
+        if in_comment:
+            if ch in {"\r", "\n"}:
+                in_comment = False
+                seg = "".join(cur).strip()
+                if seg:
+                    segs.append(seg)
+                cur = []
+            else:
+                cur.append(ch)
+            i += 1
+            continue
         if quote is not None:
             if ch == quote:
                 quote = None
@@ -474,6 +504,19 @@ def _split_shell_segments(cmd: str, *, split_pipe: bool = True) -> list[str]:
                 continue
             cur.append(ch)
             i += 1
+            continue
+        if ch == "#" and (i == 0 or cmd[i - 1].isspace() or cmd[i - 1] in ";|&"):
+            in_comment = True
+            cur.append(ch)
+            i += 1
+            continue
+        if cmd[i : i + 2] == "<#":
+            end_blk = cmd.find("#>", i + 2)
+            if end_blk == -1:
+                cur.append(cmd[i:])
+                break
+            cur.append(cmd[i : end_blk + 2])
+            i = end_blk + 2
             continue
         if ch in {'"', "'"}:
             quote = ch
@@ -514,36 +557,37 @@ def _split_shell_segments(cmd: str, *, split_pipe: bool = True) -> list[str]:
 
 
 def _expand_segments(cmd: str) -> list[str]:
-    """Split a command into executable segments, recursively unwrapping shell wrappers like `cmd /c "..."`."""
+    """Split a command into all executable segments, recursively unwrapping shell wrappers without losing quotes."""
     out: list[str] = []
-    queue = _split_shell_segments(cmd, split_pipe=True)
-    seen = 0
-    while queue and seen < 64:
-        seen += 1
-        seg = queue.pop(0)
-        tokens = _tokenize_segment(seg)
+    queue: list[tuple[str, int]] = [(s, 0) for s in _split_shell_segments(cmd, split_pipe=True)]
+    while queue:
+        seg, depth = queue.pop(0)
+        spans = _tokenize_segment_with_spans(seg)
         idx = 0
-        while idx < len(tokens) and (tokens[idx] == "&" or "=" in tokens[idx]):
+        while idx < len(spans) and (spans[idx][0] == "&" or "=" in spans[idx][0]):
             idx += 1
-        tokens = tokens[idx:]
-        if not tokens:
+        spans = spans[idx:]
+        if not spans:
             continue
-        exe = Path(tokens[0]).name.lower()
-        if exe in SHELL_WRAPPERS:
+        exe = Path(spans[0][0]).name.lower()
+        if exe in SHELL_WRAPPERS and depth < 16:
             i = 1
             inner = ""
-            while i < len(tokens):
-                flag = tokens[i].lower()
+            while i < len(spans):
+                flag = spans[i][0].lower()
                 if flag in {"/c", "/k", "-c", "-command"}:
-                    inner = " ".join(tokens[i + 1 :])
+                    rest_spans = spans[i + 1 :]
+                    if rest_spans:
+                        inner = rest_spans[0][0] if len(rest_spans) == 1 else seg[rest_spans[0][1] :]
                     break
                 if flag.startswith(("/", "-")):
                     i += 1
                 else:
-                    inner = " ".join(tokens[i:])
+                    rest_spans = spans[i:]
+                    inner = rest_spans[0][0] if len(rest_spans) == 1 else seg[rest_spans[0][1] :]
                     break
             if inner:
-                sub_segs = _split_shell_segments(inner, split_pipe=True)
+                sub_segs = [(s, depth + 1) for s in _split_shell_segments(inner, split_pipe=True)]
                 queue = sub_segs + queue
             continue
         out.append(seg)

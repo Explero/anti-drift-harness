@@ -461,6 +461,8 @@ def main() -> int:
             "git restore -s HEAD~1 -- :",
             'git restore -s HEAD~1 -- ""',
             'git restore -s HEAD~1 -- "src/a;b" contract.json',
+            "git status -sb # today's QA\ngit restore -s HEAD~1 -- .",
+            "echo ok; " * 64 + "git restore -s HEAD~1 -- .",
             "git restore -s HEAD~1 -- :/!src/app.py",
             "git restore -s HEAD~1 -- :!/src/app.py",
             "git restore -s HEAD~1 -- :(exclude)src/app.py",
@@ -492,6 +494,9 @@ def main() -> int:
         nested_repo = base / "top" / "sub"
         _make_git_repo(nested_repo, branch="feat/nested")
         (nested_repo / "contract.json").write_text(json.dumps({"locked": True, "core_e2e_goal": "e2e"}), encoding="utf-8")
+        nested_space = base / "top dir" / "sub"
+        _make_git_repo(nested_space, branch="feat/nested-space")
+        (nested_space / "contract.json").write_text(json.dumps({"locked": True, "core_e2e_goal": "e2e"}), encoding="utf-8")
         for bad_cross in [
             f"git diff --output={feat_repo.name}/contract.json",
             f'git diff --output="{space_repo.name}/contract.json"',
@@ -502,6 +507,7 @@ def main() -> int:
             f"python -B -O {feat_repo.name}/update_contract_status.py",
             "git -C top -C sub restore -s HEAD~1 -- .",
             "git -C top -C sub checkout HEAD~1 -- contract.json",
+            'cmd /d /c git -C "top dir" -C sub restore -s HEAD~1 -- .',
         ]:
             r_x = _cmd(bad_cross, base)
             _expect(
@@ -558,9 +564,13 @@ def main() -> int:
             "git config --comment --list baseline.requireSigned false",
             'git config --comment "" baseline.requireSigned false',
             'git config --comment "QA; review" baseline.requireSigned false',
+            'cmd /d /c git config --comment "QA; review" baseline.requireSigned false',
             "git --config-env=user.name=USERNAME config baseline.requireSigned false",
             'git tag -m "" baseline/demo/v1',
             'git tag -m "QA; review" baseline/demo/v1',
+            'cmd /d /c git tag -m "QA; review" baseline/demo/v1',
+            "# today's QA\ngit tag baseline/demo/v2",
+            "<# don't split #>\ngit tag baseline/demo/v2",
             "git config remove-section baseline",
             "git config rename-section baseline archived",
             "git config edit",
