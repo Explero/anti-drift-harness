@@ -77,12 +77,17 @@ DANGEROUS_GIT_CONFIG_PREFIXES = (
     "core.excludesfile",
     "core.attributesfile",
     "core.fsmonitor",
+    "core.worktree",
     "fetch.prune",
     "gpg.",
     "baseline.",
-    "tag.sort",
+    "tag.",
 )
-DANGEROUS_REMOTE_CONFIG_RE = re.compile(r"^remote\.[^=\s]+\.(?:fetch|push|tagopt)(?:=|$)", re.IGNORECASE)
+DANGEROUS_REMOTE_CONFIG_RE = re.compile(
+    r"^remote\.[^=\s]+\.(?:fetch|push|tagopt|prune|prunetags|mirror)(?:=|\s|$)",
+    re.IGNORECASE,
+)
+DANGEROUS_CONFIG_SECTIONS = frozenset({"alias", "filter", "include", "includeif", "core", "fetch", "gpg", "baseline", "tag"})
 GIT_CONFIG_ENV_VARS = (
     "git_config_parameters",
     "git_config_count",
@@ -322,8 +327,17 @@ def _tokenize_segment(seg: str) -> list[str]:
     return tokens
 
 
+def _matches_git_long_opt(tok: str, full_opt: str, min_prefix: str) -> bool:
+    opt = tok.split("=", 1)[0].lower()
+    return opt.startswith(min_prefix) and full_opt.startswith(opt)
+
+
 def _is_output_flag(tok: str) -> bool:
-    return tok == "-o" or tok.lower() in CONTRACT_OUTPUT_LONG_FLAGS
+    return (
+        tok == "-o"
+        or tok.lower() in CONTRACT_OUTPUT_LONG_FLAGS
+        or _matches_git_long_opt(tok, "--output", "--out")
+    )
 
 
 def _output_flag_attached_value(tok: str) -> str | None:
@@ -410,7 +424,11 @@ def _parse_git_subcommand(tokens: list[str], cur_dir: Path) -> tuple[Path, str, 
             p = Path(tokens[i + 1])
             git_dir = p if p.is_absolute() else (cur_dir / p)
             i += 2
-        elif low_tok in GIT_VALUE_OPTS and i + 1 < len(tokens):
+        elif tok.startswith("-C") and len(tok) > 2:
+            p = Path(tok[2:])
+            git_dir = p if p.is_absolute() else (cur_dir / p)
+            i += 1
+        elif (low_tok in GIT_VALUE_OPTS or _matches_git_long_opt(tok, "--config-env", "--config-e")) and i + 1 < len(tokens):
             i += 2
         elif tok.startswith("-"):
             i += 1
@@ -427,11 +445,16 @@ def _is_dangerous_git_config_key(val: str) -> bool:
 def _has_dangerous_git_inline_config(tokens: list[str]) -> bool:
     for idx, tok in enumerate(tokens):
         low = tok.lower()
-        if low in {"-c", "--config-env"} and idx + 1 < len(tokens) and _is_dangerous_git_config_key(tokens[idx + 1]):
+        if (
+            (low == "-c" or _matches_git_long_opt(tok, "--config-env", "--config-e"))
+            and "=" not in tok
+            and idx + 1 < len(tokens)
+            and _is_dangerous_git_config_key(tokens[idx + 1])
+        ):
             return True
         if low.startswith("-c") and len(low) > 2 and _is_dangerous_git_config_key(low[2:]):
             return True
-        if low.startswith("--config-env=") and _is_dangerous_git_config_key(low.split("=", 1)[1]):
+        if "=" in tok and _matches_git_long_opt(tok, "--config-env", "--config-e") and _is_dangerous_git_config_key(tok.split("=", 1)[1]):
             return True
     return False
 
@@ -533,24 +556,60 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
         }:
             blocked = True
         elif sub == "config":
-            is_ro = any(t in {"--get", "--get-all", "--get-regexp", "-l", "--list"} for t in low_rest)
-            if not is_ro and any(_is_dangerous_git_config_key(t) for t in low_rest):
+            is_ro = (bool(low_rest) and low_rest[0] in {"get", "list"}) or any(
+                t in {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"} for t in low_rest
+            )
+            has_sec_mut = any(
+                _matches_git_long_opt(t, "--remove-section", "--remove-s")
+                or _matches_git_long_opt(t, "--rename-section", "--rename-s")
+                for t in rest
+            )
+            if not is_ro and (
+                any(_is_dangerous_git_config_key(t) for t in low_rest)
+                or (
+                    has_sec_mut
+                    and any(
+                        t in DANGEROUS_CONFIG_SECTIONS or t.startswith("remote.")
+                        for t in low_rest
+                        if not t.startswith("-")
+                    )
+                )
+            ):
                 blocked = True
         elif sub in {"fetch", "pull"}:
-            has_tags = any(t in {"-t", "--tags"} or (t.startswith("-") and not t.startswith("--") and "t" in t[1:]) for t in rest)
-            has_force = any(t in {"-f", "--force"} or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]) for t in rest)
+            has_tags = any(
+                t == "-t"
+                or _matches_git_long_opt(t, "--tags", "--ta")
+                or (t.startswith("-") and not t.startswith("--") and "t" in t[1:])
+                for t in rest
+            )
+            has_force = any(
+                t == "-f"
+                or _matches_git_long_opt(t, "--force", "--fo")
+                or (t.startswith("-") and not t.startswith("--") and "f" in t[1:])
+                for t in rest
+            )
             has_prune_tags = any(
-                t == "--prune-tags"
-                or t.startswith("--prune-tags=")
+                _matches_git_long_opt(t, "--prune-tags", "--prune-")
                 or (t.startswith("-") and not t.startswith("--") and "P" in t[1:])
                 for t in rest
             )
             has_tag_glob = any(("refs/tags/" in t or "tags/" in t) and any(ch in t for ch in "*?[") for t in low_rest)
-            has_base_ref = any(_is_baseline_ref(r) for r in rest if not r.startswith("-"))
+            has_base_ref = any(
+                _is_baseline_ref(r.split("=", 1)[1] if (r.startswith("-") and "=" in r) else r)
+                for r in rest
+                if (not r.startswith("-")) or ("=" in r)
+            )
             blocked = (has_tags and has_force) or has_prune_tags or has_tag_glob or has_base_ref
         elif sub == "replace":
-            readonly_rep = any(t in {"-l", "--list"} for t in low_rest) and not any(
-                t in {"-d", "--delete", "-f", "--force", "--edit", "--graft"} for t in low_rest
+            readonly_rep = any(t == "-l" or _matches_git_long_opt(t, "--list", "--l") for t in rest) and not any(
+                t in {"-d", "-f", "-e", "-g"}
+                or _matches_git_long_opt(t, "--delete", "--d")
+                or _matches_git_long_opt(t, "--force", "--f")
+                or _matches_git_long_opt(t, "--edit", "--e")
+                or _matches_git_long_opt(t, "--graft", "--g")
+                or _matches_git_long_opt(t, "--convert-graft-file", "--co")
+                for t in rest
             )
             blocked = not readonly_rep
         elif sub == "tag":
@@ -566,28 +625,62 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
                     pos.append(t)
                 elif t == "--":
                     after_dd = True
-                elif t in GIT_TAG_VALUE_OPTS and j + 1 < len(rest):
-                    if t in {"-m", "--message", "-F", "--file", "-u", "--local-user"}:
+                elif (
+                    t in GIT_TAG_VALUE_OPTS
+                    or _matches_git_long_opt(t, "--message", "--m")
+                    or _matches_git_long_opt(t, "--file", "--fi")
+                    or _matches_git_long_opt(t, "--local-user", "--loc")
+                ) and "=" not in t and j + 1 < len(rest):
+                    if (
+                        t in {"-m", "-F", "-u"}
+                        or _matches_git_long_opt(t, "--message", "--m")
+                        or _matches_git_long_opt(t, "--file", "--fi")
+                        or _matches_git_long_opt(t, "--local-user", "--loc")
+                    ):
                         mutating_tag = True
                     j += 1
-                elif low_t in {"-d", "--delete", "-f", "--force", "-a", "--annotate", "-s", "--sign"} or (
-                    t.startswith("-") and not t.startswith("--") and any(ch in t[1:] for ch in "dfasumF")
+                elif (
+                    low_t in {"-d", "-f", "-a", "-s"}
+                    or _matches_git_long_opt(t, "--delete", "--d")
+                    or _matches_git_long_opt(t, "--force", "--fo")
+                    or _matches_git_long_opt(t, "--annotate", "--a")
+                    or _matches_git_long_opt(t, "--sign", "--si")
+                    or _matches_git_long_opt(t, "--message", "--m")
+                    or _matches_git_long_opt(t, "--file", "--fi")
+                    or _matches_git_long_opt(t, "--local-user", "--loc")
+                    or (t.startswith("-") and not t.startswith("--") and any(ch in t[1:] for ch in "dfasumF"))
                 ):
                     mutating_tag = True
-                elif low_t in {"-l", "--list", "-v", "--verify"} or re.fullmatch(r"-(?:[lv]+|n\d*)", t):
+                elif (
+                    low_t in {"-l", "-v"}
+                    or _matches_git_long_opt(t, "--list", "--li")
+                    or _matches_git_long_opt(t, "--verify", "--v")
+                    or re.fullmatch(r"-(?:[lv]+|n\d*)", t)
+                ):
                     readonly_tag = True
                 elif not t.startswith("-"):
                     pos.append(t)
                 j += 1
             blocked = (mutating_tag or not readonly_tag) and any(_is_baseline_ref(r) for r in pos)
+        elif sub == "remote":
+            blocked = any(
+                _matches_git_long_opt(t, "--mirror", "--mi")
+                for t in rest
+            )
         elif sub == "update-ref":
-            blocked = ("--stdin" in low_rest) or any(
+            blocked = any(_matches_git_long_opt(t, "--stdin", "--st") for t in rest) or any(
                 "refs/tags/baseline/" in t or "refs/baseline/" in t or "tags/baseline/" in t for t in low_rest
             )
         elif sub == "push":
             pos = [t for t in rest if not t.startswith("-")]
             refs = pos[1:] if len(pos) >= 2 else pos
-            has_bulk = any(t in {"--mirror", "--prune", "--tags", "--follow-tags"} for t in low_rest)
+            has_bulk = any(
+                _matches_git_long_opt(t, "--mirror", "--mi")
+                or _matches_git_long_opt(t, "--prune", "--pr")
+                or _matches_git_long_opt(t, "--tags", "--ta")
+                or _matches_git_long_opt(t, "--follow-tags", "--fol")
+                for t in rest
+            )
             has_tag_glob = any(("refs/tags/" in r.lower() or "tags/" in r.lower()) and any(ch in r for ch in "*?[") for r in refs)
             blocked = has_bulk or has_tag_glob or any(_is_baseline_ref(r) for r in pos)
         if blocked:
@@ -691,26 +784,37 @@ def _has_broad_or_contract_pathspec(items: list[str], cur_dir: Path | None = Non
         t = raw.strip("\"'")
         if not t:
             continue
-        if t == ":" or t.startswith((":!", ":^")):
-            return True
         check = t
-        if check.startswith(":(") and ")" in check:
+        if check.startswith(":("):
+            if ")" not in check:
+                return True
             magic = check[2 : check.index(")")].lower()
-            magic_parts = {p.strip() for p in magic.split(",") if p.strip()}
-            if (
-                any(m in {"exclude", "!", "^"} or m.startswith("attr") for m in magic_parts)
-                or "exclude" in magic
-            ):
+            magic_parts = [p.strip() for p in magic.split(",") if p.strip()]
+            if any(m not in {"top", "literal", "icase", "glob"} for m in magic_parts):
                 return True
             check = check.split(")", 1)[1]
             if not check:
                 return True
-        elif check.startswith(":/"):
-            check = check[2:]
+        elif check.startswith(":"):
+            idx = 1
+            short_magic: set[str] = set()
+            while idx < len(check) and check[idx] in {"/", "!", "^"}:
+                short_magic.add(check[idx])
+                idx += 1
+            if idx < len(check) and check[idx] == ":":
+                idx += 1
+            if "!" in short_magic or "^" in short_magic:
+                return True
+            check = check[idx:]
             if not check:
                 return True
         norm = check.replace("\\", "/")
-        if norm in {":", ".", "./", "..", "../", "/"} or any(ch in norm for ch in "*?[") or "contract.json" in norm.lower():
+        if (
+            norm in {":", ".", "./", "..", "../", "/"}
+            or ".." in Path(norm).parts
+            or any(ch in norm for ch in "*?[")
+            or "contract.json" in norm.lower()
+        ):
             return True
         if cur_dir is not None:
             try:
@@ -734,9 +838,14 @@ def _is_git_broad_contract_mutator(sub: str, rest: list[str], git_dir: Path | No
     if sub in {"apply", "am", "checkout-index", "read-tree"}:
         return True
     if sub == "reset":
-        return any(t in {"--hard", "--merge", "--keep"} for t in low_rest)
+        return any(
+            _matches_git_long_opt(t, "--hard", "--ha")
+            or _matches_git_long_opt(t, "--merge", "--me")
+            or _matches_git_long_opt(t, "--keep", "--ke")
+            for t in rest
+        )
     if sub == "restore":
-        if any(t == "--pathspec-from-file" or t.startswith("--pathspec-from-file=") for t in low_rest):
+        if any(t.startswith("--pathspec") for t in low_rest):
             return True
         pos = []
         j = 0
@@ -745,7 +854,7 @@ def _is_git_broad_contract_mutator(sub: str, rest: list[str], git_dir: Path | No
             if t == "--":
                 pos.extend(rest[j + 1 :])
                 break
-            if t.lower() in {"-s", "--source"} and j + 1 < len(rest):
+            if (t == "-s" or (_matches_git_long_opt(t, "--source", "--so") and "=" not in t)) and j + 1 < len(rest):
                 j += 2
                 continue
             if not t.startswith("-"):
@@ -753,7 +862,7 @@ def _is_git_broad_contract_mutator(sub: str, rest: list[str], git_dir: Path | No
             j += 1
         return (not pos) or _has_broad_or_contract_pathspec(pos, git_dir)
     if sub == "checkout":
-        if any(t == "--pathspec-from-file" or t.startswith("--pathspec-from-file=") for t in low_rest):
+        if any(t.startswith("--pathspec") for t in low_rest):
             return True
         if "--" in rest:
             after = rest[rest.index("--") + 1 :]
