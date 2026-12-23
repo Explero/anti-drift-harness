@@ -14,7 +14,6 @@ Antigravity hooks.json contract:
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -429,7 +428,7 @@ def _parse_git_subcommand(tokens: list[str], cur_dir: Path) -> tuple[Path, str, 
             p = Path(tok[2:])
             git_dir = p if p.is_absolute() else (cur_dir / p)
             i += 1
-        elif (low_tok in GIT_VALUE_OPTS or _matches_git_long_opt(tok, "--config-env", "--config")) and i + 1 < len(tokens):
+        elif (low_tok in GIT_VALUE_OPTS or _matches_git_long_opt(tok, "--config-env", "--con")) and i + 1 < len(tokens):
             i += 2
         elif tok.startswith("-"):
             i += 1
@@ -447,7 +446,7 @@ def _has_dangerous_git_inline_config(tokens: list[str]) -> bool:
     for idx, tok in enumerate(tokens):
         low = tok.lower()
         if (
-            (low == "-c" or _matches_git_long_opt(tok, "--config-env", "--config"))
+            (low == "-c" or _matches_git_long_opt(tok, "--config-env", "--con"))
             and "=" not in tok
             and idx + 1 < len(tokens)
             and _is_dangerous_git_config_key(tokens[idx + 1])
@@ -455,7 +454,7 @@ def _has_dangerous_git_inline_config(tokens: list[str]) -> bool:
             return True
         if low.startswith("-c") and len(low) > 2 and _is_dangerous_git_config_key(low[2:]):
             return True
-        if "=" in tok and _matches_git_long_opt(tok, "--config-env", "--config") and _is_dangerous_git_config_key(tok.split("=", 1)[1]):
+        if "=" in tok and _matches_git_long_opt(tok, "--config-env", "--con") and _is_dangerous_git_config_key(tok.split("=", 1)[1]):
             return True
     return False
 
@@ -518,10 +517,12 @@ def _glob_matches_baseline_tag(pattern: str) -> bool:
     p = pattern.strip().lstrip("+").lower()
     if not p or p.startswith("^") or not any(ch in p for ch in "*?["):
         return False
-    if ("refs/tags/" in p or "tags/" in p) and any(ch in p for ch in "*?["):
-        return True
-    probes = ("refs/tags/baseline/p/v1", "tags/baseline/p/v1", "baseline/p/v1", "refs/tags/baseline", "tags/baseline")
-    return any(fnmatch.fnmatchcase(c, p) for c in probes)
+    first_wild = min(p.index(ch) for ch in "*?[" if ch in p)
+    lit_prefix = p[:first_wild]
+    return any(
+        ns.startswith(lit_prefix) or lit_prefix.startswith(ns)
+        for ns in ("refs/tags/baseline/", "tags/baseline/", "baseline/")
+    )
 
 
 def _refspec_touches_baseline_glob(refspec: str) -> bool:
@@ -582,8 +583,8 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
             )
             has_sec_mut = any(
                 t in {"remove-section", "rename-section"}
-                or _matches_git_long_opt(t, "--remove-section", "--remove")
-                or _matches_git_long_opt(t, "--rename-section", "--rename")
+                or _matches_git_long_opt(t, "--remove-section", "--rem")
+                or _matches_git_long_opt(t, "--rename-section", "--ren")
                 for t in low_rest
             )
             has_edit = any(t in {"edit", "-e"} or _matches_git_long_opt(t, "--edit", "--e") for t in rest)
