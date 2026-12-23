@@ -460,6 +460,7 @@ def main() -> int:
             "git restore contract.json",
             "git restore -s HEAD~1 -- :",
             'git restore -s HEAD~1 -- ""',
+            'git restore -s HEAD~1 -- "src/a;b" contract.json',
             "git restore -s HEAD~1 -- :/!src/app.py",
             "git restore -s HEAD~1 -- :!/src/app.py",
             "git restore -s HEAD~1 -- :(exclude)src/app.py",
@@ -484,10 +485,13 @@ def main() -> int:
                 r.get("decision") == "deny" and "CONTRACT_LOCKED" in r.get("reason", ""),
                 f"Contract bypass failed for `{bad_bypass}`: got {r}",
             )
-        # R3+R4 P1: cross-directory output flags (incl. spaces in path) from parent folder targeting sub-repo locked contract.json
+        # R3+R4+R10 P1: cross-directory output flags (incl. spaces in path) and chained `git -C` targeting sub-repo locked contract.json
         space_repo = base / "repo space"
         _make_git_repo(space_repo, branch="feat/space")
         (space_repo / "contract.json").write_text(json.dumps({"locked": True, "core_e2e_goal": "e2e"}), encoding="utf-8")
+        nested_repo = base / "top" / "sub"
+        _make_git_repo(nested_repo, branch="feat/nested")
+        (nested_repo / "contract.json").write_text(json.dumps({"locked": True, "core_e2e_goal": "e2e"}), encoding="utf-8")
         for bad_cross in [
             f"git diff --output={feat_repo.name}/contract.json",
             f'git diff --output="{space_repo.name}/contract.json"',
@@ -496,6 +500,8 @@ def main() -> int:
             f"python -B -O -m pytest --junit-xml={feat_repo.name}/contract.json",
             f"git diff -o{feat_repo.name}/contract.json",
             f"python -B -O {feat_repo.name}/update_contract_status.py",
+            "git -C top -C sub restore -s HEAD~1 -- .",
+            "git -C top -C sub checkout HEAD~1 -- contract.json",
         ]:
             r_x = _cmd(bad_cross, base)
             _expect(
@@ -551,8 +557,10 @@ def main() -> int:
             "git config -- baseline.qa --list",
             "git config --comment --list baseline.requireSigned false",
             'git config --comment "" baseline.requireSigned false',
+            'git config --comment "QA; review" baseline.requireSigned false',
             "git --config-env=user.name=USERNAME config baseline.requireSigned false",
             'git tag -m "" baseline/demo/v1',
+            'git tag -m "QA; review" baseline/demo/v1',
             "git config remove-section baseline",
             "git config rename-section baseline archived",
             "git config edit",

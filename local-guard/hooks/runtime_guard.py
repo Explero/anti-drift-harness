@@ -48,7 +48,6 @@ DELEGATE_DONE_RE = re.compile(
     r"Delegated task\s+\S+(?:\s+\(([^)\n]+)\))?\s+\[(completed|failed|cancelled|canceled|stopped|error)\]",
     re.IGNORECASE,
 )
-SEGMENT_SPLIT_RE = re.compile(r"(?:\s*(?:&&|\|\||;|\r?\n|\|)\s*|(?<![>0-9])\s+&\s+(?![>0-9]))")
 CONTRACT_READONLY_CMDS = frozenset(
     {"cat", "type", "head", "tail", "get-content", "gc", "select-string", "grep", "rg", "findstr", "less", "more"}
 )
@@ -172,7 +171,6 @@ GIT_CONFIG_ENV_VARS = (
     "git_config_global",
     "git_config_system",
 )
-SINGLE_PIPE_RE = re.compile(r"(?<!\|)\|(?!\|)")
 GIT_TAG_VALUE_OPTS = frozenset(
     {"-m", "--message", "-F", "--file", "-u", "--local-user", "--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
 )
@@ -456,10 +454,69 @@ def _unwrap_shell_tokens(tokens: list[str]) -> list[str]:
     return []
 
 
+def _split_shell_segments(cmd: str, *, split_pipe: bool = True) -> list[str]:
+    """Split a shell command on unquoted control operators without breaking quoted semicolons/pipes."""
+    segs: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            elif os.name != "nt" and ch == "\\" and quote == '"' and i + 1 < n and cmd[i + 1] in {'"', "\\", "$", "`"}:
+                cur.append(ch)
+                i += 1
+                cur.append(cmd[i])
+                i += 1
+                continue
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            cur.append(ch)
+            i += 1
+            continue
+        two = cmd[i : i + 2]
+        if two in {"&&", "||"}:
+            seg = "".join(cur).strip()
+            if seg:
+                segs.append(seg)
+            cur = []
+            i += 2
+            continue
+        if ch in {";", "\r", "\n"} or (split_pipe and ch == "|"):
+            seg = "".join(cur).strip()
+            if seg:
+                segs.append(seg)
+            cur = []
+            i += 1
+            continue
+        if ch == "&":
+            prev_ch = cmd[i - 1] if i > 0 else " "
+            next_ch = cmd[i + 1] if i + 1 < n else " "
+            if prev_ch.isspace() and next_ch.isspace():
+                seg = "".join(cur).strip()
+                if seg:
+                    segs.append(seg)
+                cur = []
+                i += 1
+                continue
+        cur.append(ch)
+        i += 1
+    seg = "".join(cur).strip()
+    if seg:
+        segs.append(seg)
+    return segs
+
+
 def _expand_segments(cmd: str) -> list[str]:
     """Split a command into executable segments, recursively unwrapping shell wrappers like `cmd /c "..."`."""
     out: list[str] = []
-    queue = [s.strip() for s in SEGMENT_SPLIT_RE.split(cmd) if s.strip()]
+    queue = _split_shell_segments(cmd, split_pipe=True)
     seen = 0
     while queue and seen < 64:
         seen += 1
@@ -486,7 +543,7 @@ def _expand_segments(cmd: str) -> list[str]:
                     inner = " ".join(tokens[i:])
                     break
             if inner:
-                sub_segs = [s.strip() for s in SEGMENT_SPLIT_RE.split(inner) if s.strip()]
+                sub_segs = _split_shell_segments(inner, split_pipe=True)
                 queue = sub_segs + queue
             continue
         out.append(seg)
@@ -503,11 +560,11 @@ def _parse_git_subcommand(tokens: list[str], cur_dir: Path) -> tuple[Path, str, 
         low_tok = tok.lower()
         if tok == "-C" and i + 1 < len(tokens):
             p = Path(tokens[i + 1])
-            git_dir = p if p.is_absolute() else (cur_dir / p)
+            git_dir = p if p.is_absolute() else (git_dir / p)
             i += 2
         elif tok.startswith("-C") and len(tok) > 2:
             p = Path(tok[2:])
-            git_dir = p if p.is_absolute() else (cur_dir / p)
+            git_dir = p if p.is_absolute() else (git_dir / p)
             i += 1
         elif (
             "=" not in tok
@@ -1037,7 +1094,7 @@ def _is_safe_contract_segment(seg: str, *, cur_dir: Path, in_pipeline: bool = Fa
 def _check_contract_command(cmd: str, cwd: Path) -> str | None:
     if os.environ.get("HUMAN_CONTRACT_UNLOCK") == "1":
         return None
-    piped_stmts = [s for s in re.split(r"&&|\|\||;|\r?\n", cmd) if SINGLE_PIPE_RE.search(s)]
+    piped_stmts = [s for s in _split_shell_segments(cmd, split_pipe=False) if len(_split_shell_segments(s, split_pipe=True)) > 1]
     cur_dir = cwd
     for seg in _expand_segments(cmd):
         toks = _unwrap_shell_tokens(_tokenize_segment(seg))
