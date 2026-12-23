@@ -479,8 +479,9 @@ def _unwrap_shell_tokens(tokens: list[str]) -> list[str]:
     return tokens
 
 
-def _split_shell_segments(cmd: str, *, split_pipe: bool = True) -> list[str]:
+def _split_shell_segments(cmd: str, *, split_pipe: bool = True, posix_bs: bool | None = None) -> list[str]:
     """Split a shell command on unquoted control operators without breaking quoted text or # comments."""
+    use_posix_bs = (os.name != "nt") if posix_bs is None else posix_bs
     segs: list[str] = []
     cur: list[str] = []
     quote: str | None = None
@@ -524,16 +525,22 @@ def _split_shell_segments(cmd: str, *, split_pipe: bool = True) -> list[str]:
                 break
             i = end_blk + 2
             continue
-        if ch in {"`", "\\"}:
-            k = i + 1
-            while k < n and cmd[k] in {" ", "\t"}:
-                k += 1
-            if k < n and cmd[k] == "\r":
-                k += 1
-            if k < n and cmd[k] == "\n":
-                cur.append(" ")
-                i = k + 1
-                continue
+        if ch == "`" or (use_posix_bs and ch == "\\"):
+            bs_count = 1
+            j = i - 1
+            while j >= 0 and cmd[j] == ch:
+                bs_count += 1
+                j -= 1
+            if bs_count % 2 == 1:
+                k = i + 1
+                while k < n and cmd[k] in {" ", "\t"}:
+                    k += 1
+                if k < n and cmd[k] == "\r":
+                    k += 1
+                if k < n and cmd[k] == "\n":
+                    cur.append(" ")
+                    i = k + 1
+                    continue
         if ch in {'"', "'"}:
             quote = ch
             cur.append(ch)
@@ -603,7 +610,8 @@ def _expand_segments(cmd: str) -> list[str]:
                     inner = rest_spans[0][0] if len(rest_spans) == 1 else seg[rest_spans[0][1] :]
                     break
             if inner:
-                sub_segs = [(s, depth + 1) for s in _split_shell_segments(inner, split_pipe=True)]
+                sub_posix = exe in {"sh", "bash"}
+                sub_segs = [(s, depth + 1) for s in _split_shell_segments(inner, split_pipe=True, posix_bs=sub_posix)]
                 queue = sub_segs + queue
             continue
         out.append(seg)
