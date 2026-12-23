@@ -378,7 +378,7 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
         git_dir, sub, rest = parsed
         blocked = False
         if sub == "tag":
-            del_or_force = False
+            readonly_tag = False
             pos: list[str] = []
             j = 0
             after_dd = False
@@ -390,30 +390,24 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
                     after_dd = True
                 elif t in GIT_TAG_VALUE_OPTS and j + 1 < len(rest):
                     j += 1
-                elif t.lower() in {"--delete", "--force"} or re.fullmatch(r"-[a-su-z]*[df][a-su-z]*", t):
-                    del_or_force = True
+                elif t.lower() in {"-l", "--list", "-v", "--verify"} or re.fullmatch(r"-[lvn]+", t):
+                    readonly_tag = True
                 elif not t.startswith("-"):
                     pos.append(t)
                 j += 1
-            blocked = del_or_force and any(_is_baseline_ref(r) for r in pos)
+            # Block ALL mutating git tag operations on baseline/* (create, delete, or force-move)
+            # so an agent cannot forge baseline/<proj>/v2 to hijack latest-tag discovery.
+            blocked = (not readonly_tag) and any(_is_baseline_ref(r) for r in pos)
         elif sub == "update-ref":
             blocked = any("refs/tags/baseline/" in t.lower() for t in rest)
         elif sub == "push":
-            has_df = any(
-                t.lower() in {"-d", "--delete", "-f", "--force", "--force-with-lease"}
-                or t.lower().startswith("--force-with-lease=")
-                for t in rest
-            )
             pos = [t for t in rest if not t.startswith("-")]
             refs = pos[1:] if len(pos) >= 2 else pos
-            for r in refs:
-                if _is_baseline_ref(r) and (has_df or r.startswith((":", "+")) or ":+" in r):
-                    blocked = True
-                    break
+            blocked = any(_is_baseline_ref(r) for r in refs)
         if blocked:
             return (
-                f"BASELINE_TAG_PROTECTED: Refusing to delete/force-move immutable baseline/* tag in {git_dir}. "
-                "Fix: create a new versioned tag (e.g. baseline/<name>/v2) or set HUMAN_REANCHOR=1."
+                f"BASELINE_TAG_PROTECTED: Refusing mutating operation on protected baseline/* tag in {git_dir}. "
+                "Fix: only a human may cut/update baseline/* tags after inspecting raw diffs with HUMAN_REANCHOR=1."
             )
     return None
 
@@ -477,6 +471,27 @@ def _is_python_updater_call(tokens: list[str]) -> bool:
     return False
 
 
+def _is_python_module_call(tokens: list[str], module_name: str) -> bool:
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in {"-x", "-w", "--check-hash-based-pycs"}:
+            i += 2
+            continue
+        if low == "-m" and i + 1 < len(tokens):
+            return tokens[i + 1].lower() == module_name.lower()
+        if low.startswith("-m") and len(low) > 2:
+            return low[2:] == module_name.lower()
+        if low in {"-c", "--", "-"} or low.startswith("-c"):
+            return False
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return False
+    return False
+
+
 def _is_safe_contract_segment(seg: str, *, in_pipeline: bool = False) -> bool:
     tokens = _unwrap_shell_tokens(_tokenize_segment(seg))
     if not tokens:
@@ -490,16 +505,19 @@ def _is_safe_contract_segment(seg: str, *, in_pipeline: bool = False) -> bool:
     if parsed_git and parsed_git[1] in {"status", "diff", "show", "log"}:
         return True
     if head in {"python", "python.exe", "python3", "py"}:
-        low_seg = seg.lower()
-        if " -m pytest" in low_seg:
+        if not in_pipeline and _is_python_module_call(tokens, "pytest"):
             return True
         if not in_pipeline and _is_python_updater_call(tokens):
             return True
         # `python -m json.tool [infile]` is read-only ONLY when no 2nd output-file positional arg is given!
-        for idx in range(len(tokens) - 1):
-            if tokens[idx] == "-m" and tokens[idx + 1].lower() == "json.tool":
-                pos_args = [t for t in tokens[idx + 2 :] if not t.startswith("-")]
-                return len(pos_args) <= 1
+        if not in_pipeline and _is_python_module_call(tokens, "json.tool"):
+            for idx in range(1, len(tokens)):
+                if tokens[idx].lower() == "-m" and idx + 1 < len(tokens) and tokens[idx + 1].lower() == "json.tool":
+                    pos_args = [t for t in tokens[idx + 2 :] if not t.startswith("-")]
+                    return len(pos_args) <= 1
+                if tokens[idx].lower() == "-mjson.tool":
+                    pos_args = [t for t in tokens[idx + 1 :] if not t.startswith("-")]
+                    return len(pos_args) <= 1
     return False
 
 

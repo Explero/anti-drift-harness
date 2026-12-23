@@ -19,7 +19,7 @@ Strictly for **local Windows Gemini / Antigravity coordinator** threads (Codex /
 ## 2. Refresh `<!-- AUTO -->` & Validate Quarantined Baton (`<= 50` lines)
 1. Probe the active remote **feature `worktree`** (if using a remote GPU worker) via `git worktree list` + `git status --porcelain` + active job IDs, formatting strictly as `<branch>@<short_sha> dirty=yes|no [jobs=...]`; for pure local projects pass `N/A-local-only`.
 2. Fill `## Claims` (`- ` bullets only, `<= 4`, zero opinion words, every bullet citing `evidence=remote:<path>` / `evidence=gpu01:<path>` or an existing local path), `## Hypotheses` (`- ` bullets only, `<= 3`, every bullet stating `验证: <exp>` or `test: <exp>`), and `## Ask PI` (`- ` bullets; mandatory non-empty question when `mode=STUCK`).
-3. Run `--write-auto` (updates ONLY `<!-- AUTO -->` safely without erasing Claims) followed by `--lint` (must exit `0`!):
+3. Run `--write-auto` (updates ONLY `<!-- AUTO -->` safely without erasing Claims) followed by `--lint` (must exit `0`! When inside a Git repo with a human-cut `baseline/<project>/vN` tag, `--lint` and `--boot` automatically verify `git show <tag>:contract.json`, `frozen_paths` diffs, mandatory `smoke_cmd`, and `git log` `core_paths` effort share; pass `--require-signed` for signed-tag enforcement):
    `python "<SKILLS_DIR>/handoff/scripts/extract_handoff_state.py" --project-dir "<AbsLocalProjectDir>" --gpu01-info "<branch>@<sha> dirty=no" --write-auto`
    `python "<SKILLS_DIR>/handoff/scripts/extract_handoff_state.py" --project-dir "<AbsLocalProjectDir>" --lint`
 

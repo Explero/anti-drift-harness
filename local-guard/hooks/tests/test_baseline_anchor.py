@@ -181,6 +181,71 @@ def main() -> int:
             f"Failing smoke_cmd must fail, got rc={cli_probe.returncode}, err={cli_probe.stderr!r}",
         )
 
+        # 6b. Missing smoke_cmd on tagged baseline -> BASELINE_SMOKE_MISSING (even with --no-smoke)
+        r_nosmoke_def = base / "nosmoke_def"
+        _seed_anchored_repo(r_nosmoke_def, "")
+        cli_missing_smoke = _run_cli(ANCHOR_SCRIPT, "--repo", str(r_nosmoke_def), "--no-smoke")
+        _expect(
+            cli_missing_smoke.returncode == 1 and "BASELINE_SMOKE_MISSING" in cli_missing_smoke.stderr,
+            f"Empty smoke_cmd must fail with BASELINE_SMOKE_MISSING, got rc={cli_missing_smoke.returncode}, err={cli_missing_smoke.stderr!r}",
+        )
+
+        # 6c. require_signed_tag / --require-signed rejects unsigned tag -> BASELINE_TAG_UNSIGNED
+        cli_unsig = _run_cli(ANCHOR_SCRIPT, "--repo", str(r_probe), "--require-signed")
+        _expect(
+            cli_unsig.returncode == 1 and "BASELINE_TAG_UNSIGNED" in cli_unsig.stderr,
+            f"Unsigned tag must fail with BASELINE_TAG_UNSIGNED, got rc={cli_unsig.returncode}, err={cli_unsig.stderr!r}",
+        )
+
+        # 6d. Unsafe relative path in frozen_paths -> BASELINE_CONTRACT_DRIFT
+        r_unsafe = base / "unsafe_path"
+        _init_git_repo(r_unsafe)
+        bad_c = _base_contract(pass_cmd)
+        bad_c["frozen_paths"] = ["contract.json", "../outside.py"]
+        (r_unsafe / "contract.json").write_text(json.dumps(bad_c, indent=2) + "\n", encoding="utf-8")
+        _git(r_unsafe, "add", ".")
+        _git(r_unsafe, "commit", "-m", "unsafe frozen path")
+        _git(r_unsafe, "tag", "-a", "baseline/demo/v1", "-m", "anchor")
+        res_unsafe = ba.verify_baseline_anchor(r_unsafe)
+        _expect(
+            not res_unsafe["ok"] and res_unsafe["status"] == "BASELINE_CONTRACT_DRIFT",
+            f"Unsafe ../ path must fail, got {res_unsafe}",
+        )
+
+        # 6e. git log core_paths effort-share monitor (<30% warns CORE_EFFORT_LOW; >=30% stays silent)
+        r_eff = base / "effort"
+        _init_git_repo(r_eff)
+        (r_eff / "locked").mkdir()
+        (r_eff / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        (r_eff / "core").mkdir()
+        (r_eff / "core" / "e2e.py").write_text("X = 1\n", encoding="utf-8")
+        (r_eff / "side").mkdir()
+        (r_eff / "side" / "toy.py").write_text("Y = 1\n", encoding="utf-8")
+        eff_c = _base_contract(pass_cmd)
+        eff_c["core_paths"] = ["core/"]
+        (r_eff / "contract.json").write_text(json.dumps(eff_c, indent=2) + "\n", encoding="utf-8")
+        _git(r_eff, "add", ".")
+        _git(r_eff, "commit", "-m", "init effort repo")
+        _git(r_eff, "tag", "-a", "baseline/demo/v1", "-m", "anchor")
+        for idx in range(4):
+            (r_eff / "side" / "toy.py").write_text(f"Y = {idx + 2}\n", encoding="utf-8")
+            _git(r_eff, "add", "side/toy.py")
+            _git(r_eff, "commit", "-m", f"side quest {idx}")
+        res_low = ba.verify_baseline_anchor(r_eff, run_smoke=False)
+        _expect(
+            res_low["ok"] and res_low["effort_warning"] and "CORE_EFFORT_LOW" in res_low["effort_warning"],
+            f"Expected CORE_EFFORT_LOW warning on 0/4 core commits, got {res_low}",
+        )
+        for idx in range(2):
+            (r_eff / "core" / "e2e.py").write_text(f"X = {idx + 2}\n", encoding="utf-8")
+            _git(r_eff, "add", "core/e2e.py")
+            _git(r_eff, "commit", "-m", f"core progress {idx}")
+        res_high = ba.verify_baseline_anchor(r_eff, run_smoke=False)
+        _expect(
+            res_high["ok"] and res_high["effort_warning"] is None,
+            f"Expected no effort warning on 2/6 (33%) core commits, got {res_high}",
+        )
+
         # 7. extract_handoff_state.py --boot prints immutable core_e2e_goal & domain_redlines from tag
         r_ho = base / "handoff"
         _init_git_repo(r_ho)

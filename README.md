@@ -31,7 +31,10 @@ anti-drift-harness/
 ├── local-guard/                         # Layer 1 — Universal runtime hooks (Research & Software)
 │   ├── hooks/
 │   │   ├── runtime_guard.py             # PreInvocation / PreToolUse / PostToolUse guard (stdlib only)
-│   │   └── tests/test_runtime_guard.py  # DoD-1 unit + DoD-2 real subprocess bypass probes
+│   │   ├── baseline_anchor.py           # Signed/protected baseline/* Git tag verifier + git-log effort check
+│   │   └── tests/
+│   │       ├── test_runtime_guard.py    # DoD-1 unit + DoD-2 real subprocess bypass probes
+│   │       └── test_baseline_anchor.py  # Baseline anchor, smoke_cmd, signed tag & effort-share tests
 │   └── templates/
 │       ├── antigravity.hooks.json       # Hook registration template for Antigravity / Gemini
 │       └── codex.hooks.json             # Hook registration template for Codex CLI
@@ -69,7 +72,9 @@ Pure Python standard library (`0` external dependencies). Enforces four invarian
   - *Red Brake* (`PreToolUse`): `>= 1.5 MB` transcript OR `>= 30` delegations OR `>= 1` auto-compaction blocks new heavy write delegations while whitelisting read-only tools and `/handoff` cold-start recovery.
 - **Mandatory `worktree` & Direct `main`/`master` Protection**: Blocks write delegations missing `isolation: "worktree"` (with actionable fix instructions) and blocks direct `git commit`/`git push` on protected trunk branches unless explicitly overridden by a human (`HUMAN_MAIN_OVERRIDE=1`).
 - **Single-Writer Lock per Repository**: Prevents concurrent write agents from colliding in the same repo while allowing parallel read-only `research`/`review` tasks (with TTL/release safety).
-- **Tamper Protection on Locked `contract.json`**: Blocks `write_file`, `edit_file`, and chained shell commands from editing or deleting a locked `contract.json`.
+- **Tamper Protection on Locked `contract.json` & `baseline/*` Tags**: Blocks `write_file`, `edit_file`, `git checkout/restore/apply/stash`, chained shell bypasses on `contract.json`, and all mutating `git tag`/`update-ref`/`push` operations on `baseline/*` tags unless explicitly overridden by a human (`HUMAN_CONTRACT_UNLOCK=1` / `HUMAN_REANCHOR=1`).
+- **Signed/Protected Baseline-Anchored Handoff (`local-guard/hooks/baseline_anchor.py`)**: Prevents "poisoned batons" across session resets. After human sign-off on a signed (`git tag -s` + `git verify-tag`) or remote-protected `baseline/<project>/vN` tag, both outgoing `--lint` and incoming `--boot` read rules strictly from `git show <tag>:contract.json` (never the working tree), verify ancestry (`git merge-base --is-ancestor`), diff `frozen_paths` (including tests, lockfiles, and data checksums), run mandatory `<=15s` E2E/golden `smoke_cmd`, and emit a `CORE_EFFORT_LOW` warning if `<30%` of recent commits touched `core_paths`.
+- **Reuse-Before-Build Companion Wheels (Optional Plug-Ins)**: Pair `smoke_cmd` and data entrypoints with mature open-source tools instead of custom glue — `pytest-regressions` / `syrupy` (golden numeric & API snapshots), `Pandera` (row-conservation & physical range contracts like `T < Tc`), `Hypothesis` (property tests against hardcoded cheats), and `ast-grep` + `ruff` + `import-linter` (AST & layer checks).
 
 ### Layer 2 — Slim Maps & Core Skills (`rules/` + `skills/`)
 - **Anti-Bloat Navigation Maps**: `rules/GEMINI.template.md` and `rules/AGENTS.template.md` stay well under 100 lines and include an automated character-ceiling test in `test_handoff_redteam.py`.
@@ -91,8 +96,9 @@ Scoped strictly to ML / scientific experiment workspaces (completely optional fo
 All suites pass under `python -B -O` (ensuring zero reliance on bare `assert` statements):
 
 ```bash
-# 1. Layer 1 — Local runtime guard & Codex compaction reminder
+# 1. Layer 1 — Local runtime guard, baseline anchor & Codex compaction reminder
 python -B -O local-guard/hooks/tests/test_runtime_guard.py
+python -B -O local-guard/hooks/tests/test_baseline_anchor.py
 python -B -O skills/codex/project-handoff/tests/test_compaction_reminder.py
 
 # 2. Layer 2 — Handoff anti-poisoning red-team suite (35 cases) & /pin board linter

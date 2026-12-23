@@ -625,7 +625,9 @@ def _load_baseline_anchor():
     return None
 
 
-def _check_baseline_anchor(root: Path, baseline_tag: str | None, run_smoke: bool) -> dict | None:
+def _check_baseline_anchor(
+    root: Path, baseline_tag: str | None, run_smoke: bool, require_signed: bool = False
+) -> dict | None:
     if not baseline_tag:
         rc, inside = _git(root, "rev-parse", "--is-inside-work-tree")
         if rc != 0 or inside != "true":
@@ -633,7 +635,7 @@ def _check_baseline_anchor(root: Path, baseline_tag: str | None, run_smoke: bool
     mod = _load_baseline_anchor()
     if mod is None:
         return None
-    return mod.verify_baseline_anchor(root, tag=baseline_tag, run_smoke=run_smoke)
+    return mod.verify_baseline_anchor(root, tag=baseline_tag, run_smoke=run_smoke, require_signed=require_signed)
 
 
 def main() -> int:
@@ -652,6 +654,7 @@ def main() -> int:
     parser.add_argument("--max-lines", type=int, default=50)
     parser.add_argument("--baseline-tag", default=None, help="Explicit baseline/* Git tag to anchor against")
     parser.add_argument("--no-smoke", action="store_true", help="Skip baseline smoke_cmd execution")
+    parser.add_argument("--require-signed", action="store_true", help="Require git verify-tag signature check")
     parser.add_argument("--init", metavar="PROJECT_NAME", help="Scaffold standard 3-file coordinator folder")
     parser.add_argument("--write-auto", action="store_true", help="Refresh ONLY <!-- AUTO --> block in place")
     parser.add_argument("--lint", action="store_true", help="Outgoing pre-handoff anti-poisoning & plan-sync check")
@@ -694,7 +697,10 @@ def main() -> int:
         rc, errors, gpu01_cell = lint_or_boot(root, max_lines=args.max_lines)
         plan = inspect_plan(root)
         anchor = _check_baseline_anchor(
-            root.resolve(), baseline_tag=args.baseline_tag, run_smoke=not args.no_smoke
+            root.resolve(),
+            baseline_tag=args.baseline_tag,
+            run_smoke=not args.no_smoke,
+            require_signed=args.require_signed,
         )
         if anchor and not anchor.get("ok"):
             errors.append(anchor["error"])
@@ -709,6 +715,8 @@ def main() -> int:
         )
         if anchor and anchor.get("anchor_line"):
             print(anchor["anchor_line"])
+        if anchor and anchor.get("effort_warning"):
+            print(anchor["effort_warning"])
         if args.boot and anchor and anchor.get("status") == "PASS":
             if anchor.get("core_e2e_goal") is not None:
                 print(f"CORE_E2E_GOAL ({anchor['tag']}): {anchor['core_e2e_goal']}")

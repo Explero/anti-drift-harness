@@ -413,10 +413,11 @@ def main() -> int:
             r = _cmd(good_c, feat_repo)
             _expect(r.get("decision") == "allow", f"Allowed `{good_c}` must allow, got {r}")
 
-        # 6b. Hardened contract bypass probes: unsafe updater substring, git revert/restore/apply/stash
+        # 6b. Hardened contract bypass probes: unsafe updater/pytest substring, git revert/restore/apply/stash
         for bad_bypass in [
             "python evil.py # update_contract_status.py contract.json",
             'python -c "open(\'contract.json\',\'w\').write(\'{}\')" # update_contract_status.py',
+            'python -c "open(\'contract.json\',\'w\').write(\'{}\')" # -m pytest',
             "python -m http.server # update_contract_status.py contract.json",
             "python evil.py update_contract_status.py contract.json",
             "echo bad | python scripts/update_contract_status.py contract.json",
@@ -433,8 +434,11 @@ def main() -> int:
                 f"Contract bypass failed for `{bad_bypass}`: got {r}",
             )
 
-        # 6c. Immutable baseline/* Git tag protection + HUMAN_REANCHOR=1 override
+        # 6c. Immutable baseline/* Git tag protection (create/delete/force/push) + HUMAN_REANCHOR=1 override
         for bad_tag in [
+            'git tag -a baseline/demo/v2 -m "agent-forged"',
+            "git tag baseline/demo/v2",
+            "git push origin baseline/demo/v2",
             "git tag -d baseline/demo/v1",
             "git tag -f baseline/demo/v1 HEAD",
             "git tag --delete baseline/demo/v1",
@@ -458,19 +462,24 @@ def main() -> int:
                 r_wrong_env.get("decision") == "deny" and "BASELINE_TAG_PROTECTED" in r_wrong_env.get("reason", ""),
                 f"HUMAN_MAIN_OVERRIDE must not bypass baseline tag guard for `{bad_tag}`: got {r_wrong_env}",
             )
-        # Creating/pushing a new non-forced baseline/* tag is allowed
+        # Read-only baseline/* queries and non-baseline scratch tags remain allowed
         for good_tag in [
-            'git tag -a baseline/demo/v1 -m "anchor"',
-            "git push origin baseline/demo/v1",
+            "git tag -l baseline/*",
+            "git tag -v baseline/demo/v1",
             "git tag -d v0.1-scratch",
+            "python -B -O -m pytest tests/test_contract.py",
         ]:
             r = _cmd(good_tag, feat_repo)
-            _expect(r.get("decision") == "allow", f"Allowed tag cmd `{good_tag}` must allow, got {r}")
-        # HUMAN_REANCHOR=1 overrides BASELINE_TAG_PROTECTED
-        _expect(
-            _cmd("git tag -d baseline/demo/v1", feat_repo, extra_env={"HUMAN_REANCHOR": "1"}).get("decision") == "allow",
-            "HUMAN_REANCHOR=1 must allow deleting baseline/* tag",
-        )
+            _expect(r.get("decision") == "allow", f"Allowed cmd `{good_tag}` must allow, got {r}")
+        # HUMAN_REANCHOR=1 overrides BASELINE_TAG_PROTECTED for both create and delete
+        for reanchor_cmd in [
+            'git tag -a baseline/demo/v2 -m "human approved re-anchor"',
+            "git tag -d baseline/demo/v1",
+        ]:
+            _expect(
+                _cmd(reanchor_cmd, feat_repo, extra_env={"HUMAN_REANCHOR": "1"}).get("decision") == "allow",
+                f"HUMAN_REANCHOR=1 must allow `{reanchor_cmd}`",
+            )
 
         # 7. DoD-1 unit sanity for tool_call wrapper
         en, ea = rg._extract_tool(
