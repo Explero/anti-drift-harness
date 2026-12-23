@@ -475,11 +475,16 @@ def _output_flag_attached_value(tok: str) -> str | None:
     return None
 
 
+POSIX_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
 def _unwrap_shell_tokens(tokens: list[str]) -> list[str]:
     depth = 0
     while tokens and depth < 16:
         idx = 0
-        while idx < len(tokens) and (tokens[idx] == "&" or "=" in tokens[idx]):
+        while idx < len(tokens) and (
+            tokens[idx] == "&" or (POSIX_ENV_ASSIGN_RE.match(tokens[idx]) and idx + 1 < len(tokens))
+        ):
             idx += 1
         tokens = tokens[idx:]
         if not tokens:
@@ -609,43 +614,54 @@ def _split_shell_segments(cmd: str, *, split_pipe: bool = True, posix_bs: bool |
     return segs
 
 
-def _expand_segments(cmd: str) -> list[str]:
-    """Split a command into all executable segments, recursively unwrapping shell wrappers without losing quotes."""
-    out: list[str] = []
-    queue: list[tuple[str, int]] = [(s, 0) for s in _split_shell_segments(cmd, split_pipe=True)]
+def _expand_statements(cmd: str) -> list[list[str]]:
+    """Expand a command into statement pipelines (each statement is a list of pipe-separated segments)."""
+    out: list[list[str]] = []
+    queue: list[tuple[str, int]] = [(s, 0) for s in _split_shell_segments(cmd, split_pipe=False)]
     while queue:
-        seg, depth = queue.pop(0)
-        spans = _tokenize_segment_with_spans(seg)
-        idx = 0
-        while idx < len(spans) and (spans[idx][0] == "&" or "=" in spans[idx][0]):
-            idx += 1
-        spans = spans[idx:]
-        if not spans:
-            continue
-        exe = Path(spans[0][0]).name.lower()
-        if exe in SHELL_WRAPPERS and depth < 16:
-            i = 1
-            inner = ""
-            while i < len(spans):
-                flag = spans[i][0].lower()
-                if flag in {"/c", "/k", "-c", "-command"}:
-                    rest_spans = spans[i + 1 :]
-                    if rest_spans:
+        stmt, depth = queue.pop(0)
+        stages = _split_shell_segments(stmt, split_pipe=True)
+        if len(stages) == 1:
+            seg = stages[0]
+            spans = _tokenize_segment_with_spans(seg)
+            idx = 0
+            while idx < len(spans) and (
+                spans[idx][0] == "&" or (POSIX_ENV_ASSIGN_RE.match(spans[idx][0]) and idx + 1 < len(spans))
+            ):
+                idx += 1
+            spans = spans[idx:]
+            if not spans:
+                continue
+            exe = Path(spans[0][0]).name.lower()
+            if exe in SHELL_WRAPPERS and depth < 16:
+                i = 1
+                inner = ""
+                while i < len(spans):
+                    flag = spans[i][0].lower()
+                    if flag in {"/c", "/k", "-c", "-command"}:
+                        rest_spans = spans[i + 1 :]
+                        if rest_spans:
+                            inner = rest_spans[0][0] if len(rest_spans) == 1 else seg[rest_spans[0][1] :]
+                        break
+                    if flag.startswith(("/", "-")):
+                        i += 1
+                    else:
+                        rest_spans = spans[i:]
                         inner = rest_spans[0][0] if len(rest_spans) == 1 else seg[rest_spans[0][1] :]
-                    break
-                if flag.startswith(("/", "-")):
-                    i += 1
-                else:
-                    rest_spans = spans[i:]
-                    inner = rest_spans[0][0] if len(rest_spans) == 1 else seg[rest_spans[0][1] :]
-                    break
-            if inner:
-                sub_posix = exe in {"sh", "bash"}
-                sub_segs = [(s, depth + 1) for s in _split_shell_segments(inner, split_pipe=True, posix_bs=sub_posix)]
-                queue = sub_segs + queue
-            continue
-        out.append(seg)
+                        break
+                if inner:
+                    sub_posix = exe in {"sh", "bash"}
+                    sub_stmts = [(s, depth + 1) for s in _split_shell_segments(inner, split_pipe=False, posix_bs=sub_posix)]
+                    queue = sub_stmts + queue
+                continue
+        if stages:
+            out.append(stages)
     return out
+
+
+def _expand_segments(cmd: str) -> list[str]:
+    """Flatten expanded statements into executable segments."""
+    return [seg for stages in _expand_statements(cmd) for seg in stages]
 
 
 def _parse_git_subcommand(tokens: list[str], cur_dir: Path) -> tuple[Path, str, list[str]] | None:
@@ -699,10 +715,27 @@ def _has_dangerous_git_inline_config(tokens: list[str]) -> bool:
     return False
 
 
+GIT_INTERNAL_CHILD_NAMES = frozenset({"head", "refs", "config", "hooks", "objects", "packed-refs", "grafts", "info"})
+
+
+def _token_matches_git_internal(tok: str) -> bool:
+    parts = [part.rstrip(". ").lower() for part in re.split(r"[\\/]+", tok.strip("\"'")) if part.rstrip(". ")]
+    for idx, p in enumerate(parts):
+        if p == ".git":
+            return True
+        if p != "*" and any(ch in p for ch in "*?[") and fnmatch.fnmatchcase(".git", p):
+            return True
+        if p == "*" and any(nxt in GIT_INTERNAL_CHILD_NAMES for nxt in parts[idx + 1 :]):
+            return True
+    return False
+
+
 def _is_git_internal_path(p: Path) -> bool:
     def _matches(path_obj: Path) -> bool:
         parts = [part.rstrip(". ").lower() for part in path_obj.parts]
         if ".git" in parts:
+            return True
+        if any(part != "*" and any(ch in part for ch in "*?[") and fnmatch.fnmatchcase(".git", part) for part in parts):
             return True
         if path_obj.name.rstrip(". ").lower() == ".gitconfig":
             return True
@@ -716,25 +749,55 @@ def _is_git_internal_path(p: Path) -> bool:
         return False
 
 
-def _extract_chdir_target(tokens: list[str]) -> str | None:
-    for t in tokens[1:]:
-        low = t.lower()
-        if low.startswith("-") or low == "/d":
-            continue
-        return t
+def _parse_chdir_segment(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    first = tokens[0].lower()
+    if first in CHDIR_CMDS:
+        for t in tokens[1:]:
+            low = t.lower()
+            if low.startswith("-") or low == "/d":
+                continue
+            return t
+        return None
+    for prefix in ("cd", "chdir"):
+        if first.startswith(prefix) and len(tokens[0]) > len(prefix) and tokens[0][len(prefix)] in {".", "\\", "/"}:
+            return tokens[0][len(prefix) :]
     return None
 
 
-def _token_matches_git_internal(tok: str) -> bool:
-    for part in re.split(r"[\\/]+", tok.strip("\"'")):
-        p = part.rstrip(". ").lower()
-        if not p:
-            continue
-        if p == ".git":
-            return True
-        if any(ch in p for ch in "*?[") and (p.startswith((".", "[")) or "git" in p) and fnmatch.fnmatchcase(".git", p):
-            return True
-    return False
+def _is_readonly_stage(raw_seg: str, toks: list[str], cur_dir: Path, in_git_dir: bool) -> bool:
+    if not toks:
+        return True
+    head = Path(toks[0]).name.lower()
+    has_redir = any(op in raw_seg for op in (">", ">>"))
+    writes_out = any(
+        (
+            (att := _output_flag_attached_value(t)) is not None
+            and (in_git_dir or GIT_INTERNAL_RE.search(att) or GIT_INTERNAL_INDIRECT_RE.search(att) or _token_matches_git_internal(att))
+        )
+        or (
+            _is_output_flag(t)
+            and i + 1 < len(toks)
+            and (
+                in_git_dir
+                or GIT_INTERNAL_RE.search(toks[i + 1])
+                or GIT_INTERNAL_INDIRECT_RE.search(toks[i + 1])
+                or _token_matches_git_internal(toks[i + 1])
+            )
+        )
+        for i, t in enumerate(toks)
+    )
+    if has_redir or writes_out:
+        return False
+    git_ro_subs = {"status", "diff", "show", "show-ref", "log", "rev-parse", "ls-files", "cat-file", "for-each-ref", "verify-tag", "merge-base", "check-ignore"}
+    parsed_git = _parse_git_subcommand(toks, cur_dir)
+    if parsed_git is not None:
+        git_sub, git_rest = parsed_git[1], [t.lower() for t in parsed_git[2]]
+        if git_sub == "bundle" and "create" in git_rest:
+            return False
+        return (not in_git_dir) or (git_sub in git_ro_subs)
+    return head in CONTRACT_READONLY_CMDS and ")." not in raw_seg and "::" not in raw_seg
 
 
 def _check_git_internals_command(cmd: str, cwd: Path | None = None) -> str | None:
@@ -744,57 +807,29 @@ def _check_git_internals_command(cmd: str, cwd: Path | None = None) -> str | Non
     if any(k in low_cmd for k in GIT_CONFIG_ENV_VARS):
         return "BASELINE_TAG_PROTECTED: Refusing GIT_CONFIG_* environment override. Fix: run plain git commands or set HUMAN_REANCHOR=1."
     cur_dir = cwd or Path.cwd()
-    git_ro_subs = {"status", "diff", "show", "show-ref", "log", "rev-parse", "ls-files", "cat-file", "for-each-ref", "verify-tag", "merge-base", "check-ignore"}
-    for raw_seg in _expand_segments(cmd):
-        toks = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
-        if not toks:
-            continue
-        if toks[0].lower() in CHDIR_CMDS and len(toks) >= 2:
-            dest = _extract_chdir_target(toks)
+    for stages in _expand_statements(cmd):
+        stage_toks = [_unwrap_shell_tokens(_tokenize_segment(s)) for s in stages]
+        if len(stages) == 1:
+            dest = _parse_chdir_segment(stage_toks[0])
             if dest:
                 p = Path(dest)
                 cur_dir = p if p.is_absolute() else (cur_dir / p)
-            continue
+                continue
         in_git_dir = _is_git_internal_path(cur_dir)
-        has_direct = bool(GIT_INTERNAL_RE.search(raw_seg)) or any(_token_matches_git_internal(t) for t in toks)
-        has_indirect = bool(GIT_INTERNAL_INDIRECT_RE.search(raw_seg))
-        if not in_git_dir and not has_direct and not has_indirect:
-            continue
-        head = Path(toks[0]).name.lower()
-        has_redir = any(op in raw_seg for op in (">", ">>"))
-        writes_out = any(
-            (
-                (att := _output_flag_attached_value(t)) is not None
-                and (in_git_dir or GIT_INTERNAL_RE.search(att) or GIT_INTERNAL_INDIRECT_RE.search(att) or _token_matches_git_internal(att))
-            )
-            or (
-                _is_output_flag(t)
-                and i + 1 < len(toks)
-                and (
-                    in_git_dir
-                    or GIT_INTERNAL_RE.search(toks[i + 1])
-                    or GIT_INTERNAL_INDIRECT_RE.search(toks[i + 1])
-                    or _token_matches_git_internal(toks[i + 1])
-                )
-            )
-            for i, t in enumerate(toks)
+        tainted = in_git_dir or any(
+            bool(GIT_INTERNAL_RE.search(raw_seg))
+            or bool(GIT_INTERNAL_INDIRECT_RE.search(raw_seg))
+            or any(_token_matches_git_internal(t) for t in toks)
+            for raw_seg, toks in zip(stages, stage_toks, strict=True)
         )
-        parsed_git = _parse_git_subcommand(toks, cur_dir)
-        if parsed_git is not None:
-            git_sub, git_rest = parsed_git[1], [t.lower() for t in parsed_git[2]]
-            git_writes_internal = git_sub == "bundle" and "create" in git_rest
-            if writes_out or has_redir or git_writes_internal or (in_git_dir and git_sub not in git_ro_subs):
+        if not tainted:
+            continue
+        for raw_seg, toks in zip(stages, stage_toks, strict=True):
+            if not _is_readonly_stage(raw_seg, toks, cur_dir, in_git_dir):
                 return (
                     "GIT_INTERNAL_PROTECTED: Refusing shell write/delete targeting .git/ internals or git config files. "
                     "Fix: use sanctioned git commands or ask a human with HUMAN_REANCHOR=1."
                 )
-            continue
-        if head in CONTRACT_READONLY_CMDS and not has_redir and not writes_out and ")." not in raw_seg and "::" not in raw_seg:
-            continue
-        return (
-            "GIT_INTERNAL_PROTECTED: Refusing shell write/delete targeting .git/ internals or git config files. "
-            "Fix: use sanctioned git commands or ask a human with HUMAN_REANCHOR=1."
-        )
     return None
 
 
@@ -844,11 +879,10 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
         tokens = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
         if not tokens:
             continue
-        if tokens[0].lower() in CHDIR_CMDS and len(tokens) >= 2:
-            dest = _extract_chdir_target(tokens)
-            if dest:
-                p = Path(dest)
-                cur_dir = p if p.is_absolute() else (cur_dir / p)
+        dest = _parse_chdir_segment(tokens)
+        if dest:
+            p = Path(dest)
+            cur_dir = p if p.is_absolute() else (cur_dir / p)
             continue
         parsed = _parse_git_subcommand(tokens, cur_dir)
         if not parsed:
@@ -1001,11 +1035,10 @@ def _check_git_main_command(cmd: str, cwd: Path) -> str | None:
         tokens = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
         if not tokens:
             continue
-        if tokens[0].lower() in CHDIR_CMDS and len(tokens) >= 2:
-            dest = _extract_chdir_target(tokens)
-            if dest:
-                p = Path(dest)
-                cur_dir = p if p.is_absolute() else (cur_dir / p)
+        dest = _parse_chdir_segment(tokens)
+        if dest:
+            p = Path(dest)
+            cur_dir = p if p.is_absolute() else (cur_dir / p)
             continue
         parsed = _parse_git_subcommand(tokens, cur_dir)
         if not parsed:
@@ -1243,104 +1276,143 @@ def _is_safe_contract_segment(seg: str, *, cur_dir: Path, in_pipeline: bool = Fa
     return False
 
 
+def _contract_candidates_from_token(tok: str, cur_dir: Path, git_dir: Path | None = None) -> list[Path]:
+    """Return candidate contract.json paths if token directly names or wildcard-matches contract.json."""
+    out: list[Path] = []
+    raw_vals = [tok]
+    att = _output_flag_attached_value(tok)
+    if att is not None:
+        raw_vals.append(att)
+        if "=" in att:
+            raw_vals.append(att.split("=", 1)[1])
+            raw_vals.append(att.rsplit("=", 1)[1])
+    if "=" in tok:
+        raw_vals.append(tok.split("=", 1)[1])
+        raw_vals.append(tok.rsplit("=", 1)[1])
+    for rv in raw_vals:
+        val = rv.strip("\"'")
+        if not val:
+            continue
+        low = val.lower()
+        if "contract.json" in low:
+            p = Path(val)
+            out.append(p if p.is_absolute() else (cur_dir / p))
+            if git_dir is not None:
+                out.append(p if p.is_absolute() else (git_dir / p))
+            continue
+        parts = re.split(r"[\\/]+", val)
+        base = parts[-1].lower()
+        if base and any(ch in base for ch in "*?[") and fnmatch.fnmatchcase("contract.json", base):
+            parent_str = val[: len(val) - len(parts[-1])].rstrip("/\\")
+            parent_p = Path(parent_str) if parent_str else Path(".")
+            for anchor in (cur_dir, git_dir):
+                if anchor is None:
+                    continue
+                resolved_parent = parent_p if parent_p.is_absolute() else (anchor / parent_p)
+                out.append(resolved_parent / "contract.json")
+    return out
+
+
 def _check_contract_command(cmd: str, cwd: Path) -> str | None:
     if os.environ.get("HUMAN_CONTRACT_UNLOCK") == "1":
         return None
-    piped_stmts = [s for s in _split_shell_segments(cmd, split_pipe=False) if len(_split_shell_segments(s, split_pipe=True)) > 1]
     cur_dir = cwd
-    for seg in _expand_segments(cmd):
-        toks = _unwrap_shell_tokens(_tokenize_segment(seg))
-        if toks and toks[0].lower() in CHDIR_CMDS and len(toks) >= 2:
-            dest = _extract_chdir_target(toks)
+    for stages in _expand_statements(cmd):
+        stage_toks = [_unwrap_shell_tokens(_tokenize_segment(s)) for s in stages]
+        if len(stages) == 1:
+            dest = _parse_chdir_segment(stage_toks[0])
             if dest:
                 p = Path(dest)
                 cur_dir = p if p.is_absolute() else (cur_dir / p)
-            continue
-        parsed_git = _parse_git_subcommand(toks, cur_dir)
-        is_git_mut = bool(
-            parsed_git
-            and parsed_git[1] in CONTRACT_GIT_MUTATE_SUBCMDS
-            and _is_git_broad_contract_mutator(parsed_git[1], parsed_git[2], parsed_git[0])
-        )
-        low_seg = seg.lower()
-        mentions_contract = "contract.json" in low_seg
-        mentions_updater = "update_contract_status.py" in low_seg
-        if not mentions_contract and not mentions_updater and not is_git_mut:
-            continue
-        in_pipeline = any(seg in stmt for stmt in piped_stmts)
-        if not is_git_mut and _is_safe_contract_segment(seg, cur_dir=cur_dir, in_pipeline=in_pipeline):
-            continue
-        candidates = [cur_dir / "contract.json", cwd / "contract.json"]
-        if parsed_git:
-            candidates.append(parsed_git[0] / "contract.json")
-            if is_git_mut:
-                for t in parsed_git[2]:
-                    if not t.startswith("-"):
-                        p = Path(t.strip("\"'"))
-                        cand_dir = p if p.is_absolute() else (parsed_git[0] / p)
-                        if cand_dir.is_dir():
-                            candidates.append(cand_dir / "contract.json")
-        root = _find_git_root(parsed_git[0] if parsed_git else cur_dir)
-        if root:
-            candidates.append(root / "contract.json")
-        if mentions_contract:
-            for m in re.finditer(r"[^\s\"'`;|&<>=]*contract\.json", seg, re.IGNORECASE):
-                p = Path(m.group(0).strip("\"'"))
-                candidates.append(p if p.is_absolute() else (cur_dir / p))
+                continue
+        in_pipeline = len(stages) > 1
+        pipe_contract_candidates: list[Path] = []
+        pipe_tainted_contract = False
+        pipe_tainted_updater = False
+        for seg, toks in zip(stages, stage_toks, strict=True):
+            parsed_git = _parse_git_subcommand(toks, cur_dir)
+            git_dir = parsed_git[0] if parsed_git else None
+            if "contract.json" in seg.lower():
+                pipe_tainted_contract = True
+            if "update_contract_status.py" in seg.lower():
+                pipe_tainted_updater = True
             for tok in toks:
-                if "contract.json" not in tok.lower():
-                    continue
-                raw_vals = [tok]
-                att = _output_flag_attached_value(tok)
-                if att is not None:
-                    raw_vals.append(att)
-                    if "=" in att:
-                        raw_vals.append(att.split("=", 1)[1])
-                        raw_vals.append(att.rsplit("=", 1)[1])
-                if "=" in tok:
-                    raw_vals.append(tok.split("=", 1)[1])
-                    raw_vals.append(tok.rsplit("=", 1)[1])
-                for rv in raw_vals:
+                cands = _contract_candidates_from_token(tok, cur_dir, git_dir)
+                if cands:
+                    pipe_tainted_contract = True
+                    pipe_contract_candidates.extend(cands)
+        for seg, toks in zip(stages, stage_toks, strict=True):
+            parsed_git = _parse_git_subcommand(toks, cur_dir)
+            is_git_mut = bool(
+                parsed_git
+                and parsed_git[1] in CONTRACT_GIT_MUTATE_SUBCMDS
+                and _is_git_broad_contract_mutator(parsed_git[1], parsed_git[2], parsed_git[0])
+            )
+            low_seg = seg.lower()
+            mentions_contract = pipe_tainted_contract or ("contract.json" in low_seg)
+            mentions_updater = pipe_tainted_updater or ("update_contract_status.py" in low_seg)
+            if not mentions_contract and not mentions_updater and not is_git_mut:
+                continue
+            if not is_git_mut and _is_safe_contract_segment(seg, cur_dir=cur_dir, in_pipeline=in_pipeline):
+                continue
+            candidates = list(pipe_contract_candidates)
+            if (
+                is_git_mut
+                or ("contract.json" in low_seg)
+                or mentions_updater
+                or any(c.parent.resolve() in {cur_dir.resolve(), cwd.resolve()} for c in pipe_contract_candidates)
+            ):
+                candidates.extend([cur_dir / "contract.json", cwd / "contract.json"])
+            if parsed_git:
+                candidates.append(parsed_git[0] / "contract.json")
+                if is_git_mut:
+                    for t in parsed_git[2]:
+                        if not t.startswith("-"):
+                            p = Path(t.strip("\"'"))
+                            cand_dir = p if p.is_absolute() else (parsed_git[0] / p)
+                            if cand_dir.is_dir():
+                                candidates.append(cand_dir / "contract.json")
+            root = _find_git_root(parsed_git[0] if parsed_git else cur_dir)
+            if root and (("contract.json" in low_seg) or is_git_mut or mentions_updater):
+                candidates.append(root / "contract.json")
+            if "contract.json" in low_seg:
+                for m in re.finditer(r"[^\s\"'`;|&<>=]*contract\.json", seg, re.IGNORECASE):
+                    p = Path(m.group(0).strip("\"'"))
+                    candidates.append(p if p.is_absolute() else (cur_dir / p))
+            if mentions_updater:
+                trusted_dirs = _trusted_hook_dirs()
+                upd_paths: list[Path] = []
+                for m in re.finditer(r"[^\s\"'`;|&<>=]*update_contract_status\.py", seg, re.IGNORECASE):
+                    p = Path(m.group(0).strip("\"'"))
+                    upd_paths.append(p if p.is_absolute() else (cur_dir / p))
+                for tok in toks:
+                    if "update_contract_status.py" not in tok.lower():
+                        continue
+                    rv = tok.split("=", 1)[1] if "=" in tok else tok
                     val = rv.strip("\"'")
                     if val:
                         p = Path(val)
-                        candidates.append(p if p.is_absolute() else (cur_dir / p))
-                        if parsed_git:
-                            candidates.append(p if p.is_absolute() else (parsed_git[0] / p))
-        if mentions_updater:
-            trusted_dirs = _trusted_hook_dirs()
-            upd_paths: list[Path] = []
-            for m in re.finditer(r"[^\s\"'`;|&<>=]*update_contract_status\.py", seg, re.IGNORECASE):
-                p = Path(m.group(0).strip("\"'"))
-                upd_paths.append(p if p.is_absolute() else (cur_dir / p))
-            for tok in toks:
-                if "update_contract_status.py" not in tok.lower():
-                    continue
-                rv = tok.split("=", 1)[1] if "=" in tok else tok
-                val = rv.strip("\"'")
-                if val:
-                    p = Path(val)
-                    upd_paths.append(p if p.is_absolute() else (cur_dir / p))
-            for up in upd_paths:
-                norm_up = str(up).replace("\\", "/").lower()
-                try:
-                    resolved_up = up.expanduser().resolve()
-                except OSError:
-                    resolved_up = up
-                if resolved_up.parent in trusted_dirs or "/.gemini/config/hooks/" in norm_up:
-                    return (
-                        "CONTRACT_LOCKED: Refusing shell modification of trusted update_contract_status.py. "
-                        "Fix: ask the user to set HUMAN_CONTRACT_UNLOCK=1."
-                    )
-                candidates.append(resolved_up.parent / "contract.json")
-                up_root = _find_git_root(resolved_up.parent)
-                if up_root:
-                    candidates.append(up_root / "contract.json")
-        if any(_is_locked_contract(c) for c in candidates):
-            return (
-                "CONTRACT_LOCKED: Locked contract.json cannot be modified by shell commands. "
-                "Fix: use the sanctioned status updater or ask the user to set HUMAN_CONTRACT_UNLOCK=1."
-            )
+                        upd_paths.append(p if p.is_absolute() else (cur_dir / p))
+                for up in upd_paths:
+                    norm_up = str(up).replace("\\", "/").lower()
+                    try:
+                        resolved_up = up.expanduser().resolve()
+                    except OSError:
+                        resolved_up = up
+                    if resolved_up.parent in trusted_dirs or "/.gemini/config/hooks/" in norm_up:
+                        return (
+                            "CONTRACT_LOCKED: Refusing shell modification of trusted update_contract_status.py. "
+                            "Fix: ask the user to set HUMAN_CONTRACT_UNLOCK=1."
+                        )
+                    candidates.append(resolved_up.parent / "contract.json")
+                    up_root = _find_git_root(resolved_up.parent)
+                    if up_root:
+                        candidates.append(up_root / "contract.json")
+            if any(_is_locked_contract(c) for c in candidates):
+                return (
+                    "CONTRACT_LOCKED: Locked contract.json cannot be modified by shell commands. "
+                    "Fix: use the sanctioned status updater or ask the user to set HUMAN_CONTRACT_UNLOCK=1."
+                )
     return None
 
 
