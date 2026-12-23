@@ -170,15 +170,19 @@ def _verify_frozen_paths(repo: Path, sha: str, non_contract: list[str]) -> str |
         if not rel.lower().endswith(".py"):
             continue
         mod_path = repo / rel
-        stem = mod_path.stem
-        for direct_pyc in (mod_path.with_suffix(".pyc"), mod_path.with_suffix(".pyo")):
-            if direct_pyc.is_file() and direct_pyc.relative_to(repo).as_posix() not in expected:
-                return f"unexpected bytecode cache for frozen python file: {direct_pyc.relative_to(repo).as_posix()}"
+        stem_low = mod_path.stem.lower()
+        if mod_path.parent.is_dir():
+            for sib in mod_path.parent.iterdir():
+                if sib.is_file() and sib.suffix.lower() in {".pyc", ".pyo"} and sib.stem.lower() == stem_low:
+                    rel_s = sib.relative_to(repo).as_posix()
+                    if rel_s not in expected:
+                        return f"unexpected bytecode cache for frozen python file: {rel_s}"
         pycache = mod_path.parent / "__pycache__"
         if pycache.is_dir():
             for cached in pycache.iterdir():
+                cached_low = cached.stem.lower()
                 if cached.is_file() and cached.suffix.lower() in {".pyc", ".pyo"} and (
-                    cached.stem == stem or cached.stem.startswith(stem + ".")
+                    cached_low == stem_low or cached_low.startswith(stem_low + ".")
                 ):
                     rel_c = cached.relative_to(repo).as_posix()
                     if rel_c not in expected:

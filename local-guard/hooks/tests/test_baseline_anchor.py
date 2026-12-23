@@ -514,6 +514,15 @@ def main() -> int:
         )
         (pyc_dir / "eval.cpython-314.pyc").unlink()
         _expect(ba.verify_baseline_anchor(r_pyc, run_smoke=False)["ok"], "Removing poisoned .pyc must restore PASS")
+        # Case-variant .pyc stem on Windows (e.g. EVAL.cpython-314.pyc) must also fail with BASELINE_DRIFT
+        (pyc_dir / "EVAL.cpython-314.pyc").write_bytes(b"\x00\x00case-poison")
+        res_pyc_case = ba.verify_baseline_anchor(r_pyc, run_smoke=False)
+        _expect(
+            not res_pyc_case["ok"] and res_pyc_case["status"] == "BASELINE_DRIFT",
+            f"R14 N5 case-variant .pyc stem must fail with BASELINE_DRIFT, got {res_pyc_case}",
+        )
+        (pyc_dir / "EVAL.cpython-314.pyc").unlink()
+        _expect(ba.verify_baseline_anchor(r_pyc, run_smoke=False)["ok"], "Removing case-variant .pyc must restore PASS")
         # Also test directory frozen_paths catching __pycache__/*.pyc
         r_pyc_dir = base / "pyc_dir_poison"
         _init_git_repo(r_pyc_dir)

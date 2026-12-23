@@ -56,15 +56,26 @@ CONTRACT_MUTATE_RE = re.compile(
     re.IGNORECASE,
 )
 CONTRACT_GIT_MUTATE_SUBCMDS = frozenset(
-    {"checkout", "restore", "apply", "am", "stash", "checkout-index", "read-tree", "reset"}
+    {"checkout", "restore", "apply", "am", "stash", "checkout-index", "read-tree", "reset", "rm", "mv", "bundle", "archive"}
 )
 CONTRACT_OUTPUT_LONG_FLAGS = frozenset(
-    {"--output", "--output-file", "--junitxml", "--junit-xml", "--report-log", "--log-file"}
+    {
+        "--output",
+        "--output-file",
+        "--junitxml",
+        "--junit-xml",
+        "--report-log",
+        "--log-file",
+        "--debug",
+        "--override-ini",
+        "--resultlog",
+        "--basetemp",
+    }
 )
 GIT_INTERNAL_RE = re.compile(r"(?:^|[\s\"'=/\\])\.git\.?(?=[\\/\s\"']|$)", re.IGNORECASE)
 GIT_INTERNAL_INDIRECT_RE = re.compile(
-    r"(?:--git-dir|--git-common-dir|--git-path|refs/tags/baseline|refs/replace|info/grafts|packed-refs"
-    r"|(?:^|[\s\"'=/\\$])\.gitconfig(?=[\\/\s\"']|$)|\.config[\\/]git[\\/]config(?=[\\/\s\"']|$))",
+    r"(?:--absolute-git-dir|--git-dir|--git-common-dir|--git-path|refs[/\\]tags[/\\]baseline|refs[/\\]replace|info[/\\]grafts|packed-refs"
+    r"|(?:^|[\s\"'=/\\$])\.gitconfig(?=[\\/\s\"']|$)|\.config[/\\]git[/\\]config(?=[\\/\s\"']|$))",
     re.IGNORECASE,
 )
 DANGEROUS_GIT_CONFIG_PREFIXES = (
@@ -436,11 +447,11 @@ def _is_output_flag(tok: str) -> bool:
 
 
 def _output_flag_attached_value(tok: str) -> str | None:
+    if tok.startswith("-o") and len(tok) > 2:
+        return tok[2:]
     if "=" in tok:
         flag, val = tok.split("=", 1)
         return val if _is_output_flag(flag) else None
-    if tok.startswith("-o") and len(tok) > 2:
-        return tok[2:]
     return None
 
 
@@ -686,36 +697,50 @@ def _is_git_internal_path(p: Path) -> bool:
         return False
 
 
-def _check_git_internals_command(cmd: str) -> str | None:
+def _check_git_internals_command(cmd: str, cwd: Path | None = None) -> str | None:
     if os.environ.get("HUMAN_REANCHOR") == "1":
         return None
     low_cmd = cmd.lower()
     if any(k in low_cmd for k in GIT_CONFIG_ENV_VARS):
         return "BASELINE_TAG_PROTECTED: Refusing GIT_CONFIG_* environment override. Fix: run plain git commands or set HUMAN_REANCHOR=1."
+    cur_dir = cwd or Path.cwd()
     for raw_seg in _expand_segments(cmd):
-        has_direct = bool(GIT_INTERNAL_RE.search(raw_seg))
-        has_indirect = bool(GIT_INTERNAL_INDIRECT_RE.search(raw_seg))
-        if not has_direct and not has_indirect:
-            continue
         toks = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
         if not toks:
+            continue
+        if toks[0].lower() in {"cd", "set-location", "sl", "pushd"} and len(toks) >= 2:
+            dest = next((t for t in toks[1:] if not t.startswith("-")), None)
+            if dest:
+                p = Path(dest)
+                cur_dir = p if p.is_absolute() else (cur_dir / p)
+            continue
+        in_git_dir = _is_git_internal_path(cur_dir)
+        has_direct = bool(GIT_INTERNAL_RE.search(raw_seg))
+        has_indirect = bool(GIT_INTERNAL_INDIRECT_RE.search(raw_seg))
+        if not in_git_dir and not has_direct and not has_indirect:
             continue
         head = Path(toks[0]).name.lower()
         writes_out = any(
             (
                 (att := _output_flag_attached_value(t)) is not None
-                and (GIT_INTERNAL_RE.search(att) or GIT_INTERNAL_INDIRECT_RE.search(att))
+                and (in_git_dir or GIT_INTERNAL_RE.search(att) or GIT_INTERNAL_INDIRECT_RE.search(att))
             )
             or (
                 _is_output_flag(t)
                 and i + 1 < len(toks)
-                and (GIT_INTERNAL_RE.search(toks[i + 1]) or GIT_INTERNAL_INDIRECT_RE.search(toks[i + 1]))
+                and (in_git_dir or GIT_INTERNAL_RE.search(toks[i + 1]) or GIT_INTERNAL_INDIRECT_RE.search(toks[i + 1]))
             )
             for i, t in enumerate(toks)
         )
+        parsed_git = _parse_git_subcommand(toks, cur_dir)
+        git_writes_internal = bool(
+            parsed_git
+            and parsed_git[1] == "bundle"
+            and "create" in [t.lower() for t in parsed_git[2]]
+        )
         if head in CONTRACT_READONLY_CMDS and not any(op in raw_seg for op in (">", ">>")) and not writes_out:
             continue
-        if writes_out or CONTRACT_MUTATE_RE.search(raw_seg):
+        if writes_out or git_writes_internal or CONTRACT_MUTATE_RE.search(raw_seg):
             return (
                 "GIT_INTERNAL_PROTECTED: Refusing shell write/delete targeting .git/ internals or git config files. "
                 "Fix: use sanctioned git commands or ask a human with HUMAN_REANCHOR=1."
@@ -1064,6 +1089,13 @@ def _is_git_broad_contract_mutator(sub: str, rest: list[str], git_dir: Path | No
         return first_pos not in {"list", "show"}
     if sub in {"apply", "am", "checkout-index", "read-tree"}:
         return True
+    if sub == "bundle":
+        return "create" in low_rest and any("contract.json" in t for t in low_rest)
+    if sub == "archive":
+        return _writes_contract_via_output_flag(rest)
+    if sub in {"rm", "mv"}:
+        pos = [t for t in rest if not t.startswith("-")]
+        return (not pos) or _has_broad_or_contract_pathspec(pos, git_dir)
     if sub == "reset":
         return any(
             _matches_git_long_opt(t, "--hard", "--h")
@@ -1218,8 +1250,12 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
                 att = _output_flag_attached_value(tok)
                 if att is not None:
                     raw_vals.append(att)
-                elif "=" in tok:
+                    if "=" in att:
+                        raw_vals.append(att.split("=", 1)[1])
+                        raw_vals.append(att.rsplit("=", 1)[1])
+                if "=" in tok:
                     raw_vals.append(tok.split("=", 1)[1])
+                    raw_vals.append(tok.rsplit("=", 1)[1])
                 for rv in raw_vals:
                     val = rv.strip("\"'")
                     if val:
@@ -1413,7 +1449,7 @@ def _handle_pre_tool_use(payload: dict) -> dict:
     if tool_name == "run_command":
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
         reason = (
-            _check_git_internals_command(cmd)
+            _check_git_internals_command(cmd, base_cwd)
             or _check_contract_command(cmd, base_cwd)
             or _check_baseline_tag_command(cmd, base_cwd)
             or _check_git_main_command(cmd, base_cwd)

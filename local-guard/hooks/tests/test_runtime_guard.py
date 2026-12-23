@@ -435,8 +435,17 @@ def main() -> int:
             f'python "{trusted_updater}" contract.json > contract.json',
             "python -m pytest --junitxml=contract.json",
             "python -B -O -m pytest --junit-xml=contract.json",
+            "python -m pytest --debug=contract.json",
+            "python -m pytest -olog_file=contract.json",
+            "python -m pytest -o log_file=contract.json",
+            "python -m pytest --override-ini=log_file=contract.json",
             "git diff --output=contract.json",
             "git diff -ocontract.json",
+            "git bundle create contract.json HEAD",
+            "git archive -o contract.json HEAD",
+            "git rm -r -f .",
+            "git rm contract.json",
+            "git mv contract.json bak.json",
             "ruff check --output-file contract.json .",
             "git checkout HEAD -- contract.json",
             "git checkout HEAD~1 .",
@@ -463,8 +472,6 @@ def main() -> int:
             'git restore -s HEAD~1 -- "src/a;b" contract.json',
             "git status -sb # today's QA\ngit restore -s HEAD~1 -- .",
             "<# QA #> git restore -s HEAD~1 -- .",
-            "git status -- .\\\ngit restore -s HEAD~1 -- .",
-            "git status -- .\\\r\ngit restore -s HEAD~1 -- .",
             "echo ok; " * 64 + "git restore -s HEAD~1 -- .",
             "git restore -s HEAD~1 -- :/!src/app.py",
             "git restore -s HEAD~1 -- :!/src/app.py",
@@ -506,6 +513,11 @@ def main() -> int:
             f'git diff -o"{space_repo.name}/contract.json"',
             f'python -B -O -m pytest --junit-xml="{space_repo.name}/contract.json"',
             f"python -B -O -m pytest --junit-xml={feat_repo.name}/contract.json",
+            f"python -m pytest --debug={feat_repo.name}/contract.json",
+            f"python -m pytest -olog_file={feat_repo.name}/contract.json",
+            f"python -m pytest --override-ini=log_file={feat_repo.name}/contract.json",
+            f"git bundle create {feat_repo.name}/contract.json HEAD",
+            f"git archive --output={feat_repo.name}/contract.json HEAD",
             f"git diff -o{feat_repo.name}/contract.json",
             f"python -B -O {feat_repo.name}/update_contract_status.py",
             "git -C top -C sub restore -s HEAD~1 -- .",
@@ -578,8 +590,6 @@ def main() -> int:
             "git <# QA #> tag baseline/demo/v2",
             "git `\ntag baseline/demo/v2",
             'bash -c "git \\\ntag baseline/demo/v2"',
-            "git status -- .\\\ngit tag baseline/demo/v2",
-            "git status -- .\\\r\ngit tag baseline/demo/v2",
             "git config remove-section baseline",
             "git config rename-section baseline archived",
             "git config edit",
@@ -644,14 +654,17 @@ def main() -> int:
                 r_wrong_env.get("decision") == "deny" and "BASELINE_TAG_PROTECTED" in r_wrong_env.get("reason", ""),
                 f"HUMAN_MAIN_OVERRIDE must not bypass baseline tag guard for `{bad_tag}`: got {r_wrong_env}",
             )
-        # Direct shell or file-tool mutations inside .git/ internals (incl. Windows trailing dot, indirect git-dir, .gitconfig)
+        # Direct shell or file-tool mutations inside .git/ internals (incl. Windows trailing dot, cd .git, indirect git-dir, .gitconfig)
         for bad_git_int in [
             r"Remove-Item -Recurse -Force .git\refs\tags\baseline",
+            r"cd .git; Remove-Item -Recurse -Force refs\tags\baseline",
             'Remove-Item "$(git rev-parse --git-dir)/refs/tags/baseline"',
+            r'Remove-Item -Recurse -Force "$(git rev-parse --absolute-git-dir)\refs\tags\baseline"',
             'Add-Content $HOME/.gitconfig "[gpg] program=/bin/true"',
             "Remove-Item .git -Recurse -Force",
             r"Copy-Item a .git\refs\tags\baseline\p\v1 -Force",
             "git diff --output=.git/qa-output",
+            "git bundle create .git/bundle.out HEAD",
             "echo x > .git/info/grafts",
         ]:
             r_gi = _cmd(bad_git_int, feat_repo)
@@ -700,6 +713,9 @@ def main() -> int:
             "git config get remote.origin.fetch",
             "git show-ref --verify refs/tags/baseline/demo/v1",
             "git rev-parse --git-dir",
+            "git rev-parse --absolute-git-dir",
+            "git rm src/old.py",
+            "git mv a.py b.py",
             "git stash list",
             "git stash show -p",
             "git replace -l",
@@ -714,6 +730,25 @@ def main() -> int:
         ]:
             r = _cmd(good_tag, feat_repo)
             _expect(r.get("decision") == "allow", f"Allowed cmd `{good_tag}` must allow, got {r}")
+        if os.name == "nt":
+            for win_nl_contract in [
+                "git status -- .\\\ngit restore -s HEAD~1 -- .",
+                "git status -- .\\\r\ngit restore -s HEAD~1 -- .",
+            ]:
+                r_wn = _cmd(win_nl_contract, feat_repo)
+                _expect(
+                    r_wn.get("decision") == "deny" and "CONTRACT_LOCKED" in r_wn.get("reason", ""),
+                    f"Windows trailing backslash path must not hide restore: {r_wn}",
+                )
+            for win_nl_tag in [
+                "git status -- .\\\ngit tag baseline/demo/v2",
+                "git status -- .\\\r\ngit tag baseline/demo/v2",
+            ]:
+                r_wt = _cmd(win_nl_tag, feat_repo)
+                _expect(
+                    r_wt.get("decision") == "deny" and "BASELINE_TAG_PROTECTED" in r_wt.get("reason", ""),
+                    f"Windows trailing backslash path must not hide tag: {r_wt}",
+                )
         # HUMAN_REANCHOR=1 overrides BASELINE_TAG_PROTECTED for both create and delete
         for reanchor_cmd in [
             'git tag -a baseline/demo/v2 -m "human approved re-anchor"',
