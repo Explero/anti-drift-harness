@@ -719,14 +719,18 @@ GIT_INTERNAL_CHILD_NAMES = frozenset({"head", "refs", "config", "hooks", "object
 
 
 def _token_matches_git_internal(tok: str) -> bool:
-    parts = [part.rstrip(". ").lower() for part in re.split(r"[\\/]+", tok.strip("\"'")) if part.rstrip(". ")]
-    for idx, p in enumerate(parts):
-        if p == ".git":
-            return True
-        if p != "*" and any(ch in p for ch in "*?[") and fnmatch.fnmatchcase(".git", p):
-            return True
-        if p == "*" and any(nxt in GIT_INTERNAL_CHILD_NAMES for nxt in parts[idx + 1 :]):
-            return True
+    vals = [tok]
+    if "=" in tok:
+        vals.append(tok.split("=", 1)[1])
+    for v in vals:
+        parts = [part.rstrip(". ").lower() for part in re.split(r"[\\/]+", v.strip("\"'")) if part.rstrip(". ")]
+        for idx, p in enumerate(parts):
+            if p == ".git":
+                return True
+            if p != "*" and any(ch in p for ch in "*?[") and fnmatch.fnmatchcase(".git", p):
+                return True
+            if p == "*" and any(nxt in GIT_INTERNAL_CHILD_NAMES for nxt in parts[idx + 1 :]):
+                return True
     return False
 
 
@@ -769,6 +773,8 @@ def _parse_chdir_segment(tokens: list[str]) -> str | None:
 def _is_readonly_stage(raw_seg: str, toks: list[str], cur_dir: Path, in_git_dir: bool) -> bool:
     if not toks:
         return True
+    if "=" in toks[0] or toks[0].startswith("$"):
+        return False
     head = Path(toks[0]).name.lower()
     has_redir = any(op in raw_seg for op in (">", ">>"))
     writes_out = any(
@@ -1250,6 +1256,8 @@ def _is_safe_contract_segment(seg: str, *, cur_dir: Path, in_pipeline: bool = Fa
     if not tokens:
         return True
     if any(op in seg for op in (">", ">>", "|")) or _writes_contract_via_output_flag(tokens):
+        return False
+    if "=" in tokens[0] or tokens[0].startswith("$"):
         return False
     head = Path(tokens[0]).name.lower()
     if head in CONTRACT_READONLY_CMDS and ")." not in seg and "::" not in seg:
