@@ -32,6 +32,13 @@ if [ "$1" = "prepared" ]; then
             echo "BLOCKED BY REFERENCE-TRANSACTION: refs/replace/* updates are forbidden" >&2
             exit 1
             ;; esac
+        if [ -n "${GIT_REPLACE_REF_BASE:-}" ]; then
+            rep_base="${GIT_REPLACE_REF_BASE%/}/"
+            case "$ref" in "$rep_base"*)
+                echo "BLOCKED BY REFERENCE-TRANSACTION: custom GIT_REPLACE_REF_BASE updates are forbidden" >&2
+                exit 1
+                ;; esac
+        fi
         if [ "$ref" = "refs/heads/main" ]; then
             if [ "${HUMAN_MAIN_OVERRIDE:-0}" != "1" ]; then
                 echo "main is protected: set HUMAN_MAIN_OVERRIDE=1 to override" >&2

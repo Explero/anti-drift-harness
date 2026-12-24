@@ -33,7 +33,16 @@ from .mlflow_sync import import_ledger_to_mlflow
 from .v1_guards import GuardError
 
 _GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
-_PROV_COMPARE_KEYS = ("data_hash", "split_manifest_hash", "eval_version")
+_PROV_COMPARE_KEYS = (
+    "data_hash",
+    "split_manifest_hash",
+    "split_manifest_sha256",
+    "split_manifest_present",
+    "eval_version",
+)
+_BENIGN_CFG_KEYS = frozenset(
+    {"seed", "num_workers", "output_dir", "run_dir", "runtime", "python", "device", "timestamp", "host"}  # noqa: E501
+)
 
 
 def _git_clean_cmd(repo, *args, text=True):
@@ -73,7 +82,7 @@ def _read_metrics_with_ident(run_dir):
         final_metrics = None
         if final_path.exists() or final_path.is_symlink():
             final_metrics, final_ident, _ = read_strict_json_file(
-                final_path, str(final_path), stop_at=run_dir
+                final_path, str(final_path), stop_at=run_dir, require_single_link=True
             )
             if not isinstance(final_metrics, dict):
                 raise ValueError("final_metrics.json must be an object")
@@ -82,7 +91,7 @@ def _read_metrics_with_ident(run_dir):
                     raise ValueError(f"final_metrics.json invalid value for {name!r}")
         if history_path.exists() or history_path.is_symlink():
             raw_hist, _ = read_bytes_no_symlink(
-                history_path, stop_at=run_dir, label=str(history_path)
+                history_path, stop_at=run_dir, label=str(history_path), require_single_link=True
             )
             for line_number, line in enumerate(
                 raw_hist.decode("utf-8-sig").splitlines(), 1
@@ -235,11 +244,11 @@ def _check_target_slices_for_keep(
         )
     try:
         cand_metrics, cand_slice_ident, _ = read_strict_json_file(
-            cand_path, str(cand_path), stop_at=run_dir
+            cand_path, str(cand_path), stop_at=run_dir, require_single_link=True
         )
     except (OSError, ValueError) as error:
         raise GuardError(
-            "TARGET_SLICE_MISSING", f"invalid candidate slice_metrics.json: {error}"
+            "TARGET_SLICE_FAILED", f"invalid candidate slice_metrics.json: {error}"
         ) from error
     if (
         isinstance(cand_metrics, dict)
@@ -288,7 +297,7 @@ def _check_target_slices_for_keep(
         )
     try:
         base_manifest, _, _ = read_strict_json_file(
-            base_manifest_path, str(base_manifest_path), stop_at=base_dir
+            base_manifest_path, str(base_manifest_path), stop_at=base_dir, require_single_link=True
         )
     except (OSError, ValueError) as error:
         raise GuardError(
@@ -372,11 +381,11 @@ def _check_target_slices_for_keep(
         )
     try:
         base_metrics, base_slice_ident, _ = read_strict_json_file(
-            base_path, str(base_path), stop_at=base_dir
+            base_path, str(base_path), stop_at=base_dir, require_single_link=True
         )
     except (OSError, ValueError) as error:
         raise GuardError(
-            "TARGET_SLICE_MISSING", f"invalid baseline slice_metrics.json: {error}"
+            "TARGET_SLICE_FAILED", f"invalid baseline slice_metrics.json: {error}"
         ) from error
     if cand_slice_ident == base_slice_ident:
         raise GuardError(
@@ -423,7 +432,9 @@ def _discover_candidate_modules(run_dir, manifest):
     return sorted(mods)
 
 
-def _load_run_config_dict(run_dir, manifest):
+def _load_verified_run_config(run_dir, manifest):
+    import hashlib
+
     cfg_rel = manifest.get("config_path")
     if not isinstance(cfg_rel, str) or not cfg_rel.strip():
         return None
@@ -431,7 +442,15 @@ def _load_run_config_dict(run_dir, manifest):
     if not cfg_path.exists() or cfg_path.is_symlink():
         return None
     try:
-        raw, _ = read_bytes_no_symlink(cfg_path, stop_at=run_dir / "code", label=cfg_rel)
+        raw, _ = read_bytes_no_symlink(
+            cfg_path, stop_at=run_dir / "code", label=cfg_rel, require_single_link=True
+        )
+        expected_sha = manifest.get("config_sha256")
+        if expected_sha is not None and (
+            not isinstance(expected_sha, str)
+            or hashlib.sha256(raw).hexdigest() != expected_sha.strip().lower()
+        ):
+            return None
         text = raw.decode("utf-8-sig")
     except (OSError, UnicodeDecodeError, ValueError):
         return None
@@ -450,6 +469,28 @@ def _load_run_config_dict(run_dir, manifest):
     return None
 
 
+def _strip_benign_cfg(obj, *, is_root=True):
+    if isinstance(obj, dict):
+        return {
+            k: _strip_benign_cfg(v, is_root=False)
+            for k, v in obj.items()
+            if not (is_root and k in _BENIGN_CFG_KEYS)
+        }
+    if isinstance(obj, list):
+        return [_strip_benign_cfg(x, is_root=False) for x in obj]
+    return obj
+
+
+def _strict_cfg_eq(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_cfg_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_cfg_eq(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
 def _config_disables_only_module(ref_dir, ref_mf, cand_dir, cand_mf, mod, all_mods):
     if (
         not ref_mf.get("config_sha256")
@@ -457,28 +498,41 @@ def _config_disables_only_module(ref_dir, ref_mf, cand_dir, cand_mf, mod, all_mo
         or ref_mf["config_sha256"] == cand_mf["config_sha256"]
     ):
         return False
-    ref_cfg = _load_run_config_dict(ref_dir, ref_mf)
-    cand_cfg = _load_run_config_dict(cand_dir, cand_mf)
+    ref_cfg = _load_verified_run_config(ref_dir, ref_mf)
+    cand_cfg = _load_verified_run_config(cand_dir, cand_mf)
     if not isinstance(ref_cfg, dict) or not isinstance(cand_cfg, dict):
         return False
+    norm_ref = _strip_benign_cfg(ref_cfg)
+    norm_cand = _strip_benign_cfg(cand_cfg)
 
-    def _flag_state(cfg_obj, name):
-        mods_map = cfg_obj.get("modules")
-        if isinstance(mods_map, dict) and name in mods_map and isinstance(mods_map[name], bool):
-            return mods_map[name]
-        for key in (f"use_{name}", f"enable_{name}", name):
-            if key in cfg_obj and isinstance(cfg_obj[key], bool):
-                return cfg_obj[key]
-        return None
-
-    if _flag_state(cand_cfg, mod) is not True or _flag_state(ref_cfg, mod) is not False:
+    toggled_key = None
+    c_mods = norm_cand.get("modules")
+    r_mods = norm_ref.get("modules")
+    if (
+        isinstance(c_mods, dict)
+        and isinstance(r_mods, dict)
+        and c_mods.get(mod) is True
+        and r_mods.get(mod) is False
+    ):
+        patched_cand = {**norm_cand, "modules": {**c_mods, mod: False}}
+        toggled_key = ("modules", mod)
+    else:
+        patched_cand = None
+        for key in (f"use_{mod}", f"enable_{mod}", mod):
+            if norm_cand.get(key) is True and norm_ref.get(key) is False:
+                patched_cand = {**norm_cand, key: False}
+                toggled_key = (key,)
+                break
+    if toggled_key is None or patched_cand is None:
         return False
     for other in all_mods:
         if other == mod:
             continue
-        if _flag_state(ref_cfg, other) is False:
+        if isinstance(r_mods, dict) and r_mods.get(other) is False:
             return False
-    return True
+        if any(norm_ref.get(k) is False for k in (f"use_{other}", f"enable_{other}", other)):
+            return False
+    return _strict_cfg_eq(patched_cand, norm_ref)
 
 
 def _check_ablation_for_keep(
@@ -506,7 +560,10 @@ def _check_ablation_for_keep(
             raise ValueError(f"invalid {label} ablation z")
     min_seeds = max(3, proj_pol.get("min_seeds", 3), cont_pol.get("min_seeds", 3))
     z = max(2.0, float(proj_pol.get("z", 2.0)), float(cont_pol.get("z", 2.0)))
-    min_modules = max(2, proj_pol.get("min_modules", 2), cont_pol.get("min_modules", 2))
+    mm_candidates = [
+        pol["min_modules"] for pol in (cont_pol, proj_pol) if "min_modules" in pol
+    ]
+    min_modules = max(2, min(mm_candidates)) if mm_candidates else 2
     modes = {
         m for m in (proj_pol.get("variance_mode"), cont_pol.get("variance_mode")) if m is not None
     }
@@ -614,7 +671,9 @@ def _check_ablation_for_keep(
                 "ABLATION_EVIDENCE_MISMATCH", f"referenced ablation run missing manifest: {ref_id}"
             )
         try:
-            ref_mf, _, _ = read_strict_json_file(ref_mf_path, str(ref_mf_path), stop_at=ref_dir)
+            ref_mf, _, _ = read_strict_json_file(
+                ref_mf_path, str(ref_mf_path), stop_at=ref_dir, require_single_link=True
+            )
         except (OSError, ValueError) as error:
             raise GuardError(
                 "ABLATION_EVIDENCE_MISMATCH", f"invalid ablation manifest for {ref_id}: {error}"
@@ -701,6 +760,19 @@ def _check_ablation_for_keep(
                     not (cand_git_sha and ref_mf.get("git_sha"))
                     or ref_mf["git_sha"] != cand_git_sha
                 )
+                if removed_by_files and (
+                    manifest.get("config_sha256") is not None
+                    or ref_mf.get("config_sha256") is not None
+                ):
+                    cand_cfg = _load_verified_run_config(run_dir, manifest)
+                    ref_cfg = _load_verified_run_config(ref_dir, ref_mf)
+                    if cand_cfg is not None and ref_cfg is not None:
+                        if not _strict_cfg_eq(
+                            _strip_benign_cfg(cand_cfg), _strip_benign_cfg(ref_cfg)
+                        ):
+                            removed_by_files = False
+                    elif manifest.get("config_sha256") != ref_mf.get("config_sha256"):
+                        removed_by_files = False
                 removed_by_cfg = ref_mods == discovered_mods and _config_disables_only_module(
                     ref_dir, ref_mf, run_dir, manifest, removed_mod, discovered_mods
                 )
@@ -800,6 +872,15 @@ def _assert_worktree_tree_matches_head(wt: Path) -> None:
                 raise ValueError(
                     f"WORKTREE_RESET_UNSAFE: tracked file missing or symlinked: {rel}"
                 )
+            if os.name != "nt" and mode in {"100644", "100755"}:
+                try:
+                    st_mode = os.lstat(disk).st_mode
+                except OSError as error:
+                    raise ValueError(f"WORKTREE_RESET_UNSAFE: cannot stat {rel}: {error}") from error  # noqa: E501
+                if bool(st_mode & 0o111) != (mode == "100755"):
+                    raise ValueError(
+                        f"WORKTREE_RESET_UNSAFE: file mode differs from HEAD ({mode}): {rel}"
+                    )
             try:
                 disk_bytes, _ = read_bytes_no_symlink(disk, stop_at=wt, label=rel)
             except (OSError, ValueError) as error:
@@ -860,14 +941,25 @@ def _validate_discard_worktree(
     wt_list_res = _git_clean_cmd(wt, "worktree", "list", "--porcelain")
     if wt_list_res.returncode != 0:
         raise ValueError(f"WORKTREE_RESET_UNSAFE: git worktree list failed: {wt_list_res.stderr}")
-    worktrees = [
-        Path(line[len("worktree ") :].strip()).resolve()
-        for line in wt_list_res.stdout.splitlines()
-        if line.startswith("worktree ")
-    ]
+    wt_blocks = []
+    cur_block = None
+    for line in wt_list_res.stdout.splitlines():
+        if line.startswith("worktree "):
+            cur_block = {"path": Path(line[len("worktree ") :].strip()).resolve(), "locked": False, "prunable": False}  # noqa: E501
+            wt_blocks.append(cur_block)
+        elif cur_block is not None and (line == "locked" or line.startswith("locked ")):
+            cur_block["locked"] = True
+        elif cur_block is not None and (line == "prunable" or line.startswith("prunable ")):
+            cur_block["prunable"] = True
+    worktrees = [b["path"] for b in wt_blocks]
     if len(worktrees) < 2 or wt == worktrees[0] or wt not in worktrees[1:]:
         raise ValueError(
             f"WORKTREE_RESET_UNSAFE: {wt} is main checkout or not a registered secondary worktree"
+        )
+    target_block = next(b for b in wt_blocks[1:] if b["path"] == wt)
+    if target_block["locked"] or target_block["prunable"]:
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: worktree {wt} is locked or prunable in git"
         )
     main_wt = worktrees[0]
     branch_res = _git_clean_cmd(wt, "branch", "--show-current")
@@ -969,7 +1061,7 @@ def record_verdict(
         )
     try:
         manifest, _, _ = read_strict_json_file(
-            manifest_path, str(manifest_path), stop_at=run_dir
+            manifest_path, str(manifest_path), stop_at=run_dir, require_single_link=True
         )
     except (OSError, ValueError) as error:
         raise ValueError(f"invalid manifest.json for {run_id}: {error}") from error

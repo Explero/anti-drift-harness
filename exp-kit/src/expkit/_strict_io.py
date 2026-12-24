@@ -17,7 +17,7 @@ _TEST_MANIFEST_KEYS = frozenset({*FINAL_SPLITS, *(f"{name}_ids" for name in FINA
 _DEV_MANIFEST_KEYS = frozenset({"dev-diag", "dev_diag", "dev-diag_ids", "dev_diag_ids"})
 _VAL_MANIFEST_KEYS = frozenset({"val", "val_ids"})
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_FORBIDDEN_NAME_CHARS = frozenset('/\\:*?"<>|')
 _WIN_RESERVED_RE = re.compile(
     r"^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b2\u00b3\u00b9])$",
     re.IGNORECASE,
@@ -40,7 +40,9 @@ def is_link_or_reparse(path: Path) -> bool:
 def validate_single_name(value: object, label: str = "name") -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f"invalid {label}: must be a single non-empty directory name")
-    if value in {".", ".."} or not _SAFE_NAME_RE.fullmatch(value):
+    if value in {".", ".."} or value.startswith("-"):
+        raise ValueError(f"invalid {label}: {value!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_NAME_CHARS for ch in value):
         raise ValueError(f"invalid {label}: {value!r}")
     stem = value.split(".", 1)[0].rstrip(" ")
     if value.endswith(".") or _WIN_RESERVED_RE.fullmatch(stem):
@@ -82,7 +84,11 @@ def assert_no_link_ancestors(path: Path, label: str = "path") -> None:
 
 
 def read_bytes_no_symlink(
-    path: Path, *, stop_at: Path | None = None, label: str = "file"
+    path: Path,
+    *,
+    stop_at: Path | None = None,
+    label: str = "file",
+    require_single_link: bool = False,
 ) -> tuple[bytes, tuple[int, int]]:
     assert_no_link_components(path, stop_at=stop_at, label=label)
     if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
@@ -98,6 +104,8 @@ def read_bytes_no_symlink(
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"{label} is not a regular file: {path}")
+            if require_single_link and getattr(st, "st_nlink", 1) > 1:
+                raise ValueError(f"hardlink disallowed for {label}: st_nlink={st.st_nlink}")
             with os.fdopen(fd, "rb") as fh:
                 fd = None
                 data = fh.read()
@@ -121,6 +129,8 @@ def read_bytes_no_symlink(
             st_lstat.st_ino,
         ) or is_link_or_reparse(path):
             raise ValueError(f"{label} changed during open: {path}")
+        if require_single_link and getattr(st_fd, "st_nlink", 1) > 1:
+            raise ValueError(f"hardlink disallowed for {label}: st_nlink={st_fd.st_nlink}")
         with os.fdopen(fd, "rb") as fh:
             fd = None
             data = fh.read()
@@ -250,10 +260,16 @@ def load_json_no_dups(raw_text: str, label: str = "JSON"):
 
 
 def read_strict_json_file(
-    path: Path, label: str | None = None, *, stop_at: Path | None = None
+    path: Path,
+    label: str | None = None,
+    *,
+    stop_at: Path | None = None,
+    require_single_link: bool = False,
 ) -> tuple[object, tuple[int, int], bytes]:
     lbl = label or str(path)
-    raw_bytes, ident = read_bytes_no_symlink(path, stop_at=stop_at, label=lbl)
+    raw_bytes, ident = read_bytes_no_symlink(
+        path, stop_at=stop_at, label=lbl, require_single_link=require_single_link
+    )
     try:
         text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as error:
@@ -261,9 +277,13 @@ def read_strict_json_file(
     return load_json_no_dups(text, lbl), ident, raw_bytes
 
 
-def read_jsonl_no_dups(path: Path, *, stop_at: Path | None = None) -> list[dict]:
+def read_jsonl_no_dups(
+    path: Path, *, stop_at: Path | None = None, require_single_link: bool = False
+) -> list[dict]:
     rows = []
-    raw_bytes, _ = read_bytes_no_symlink(path, stop_at=stop_at, label=path.name)
+    raw_bytes, _ = read_bytes_no_symlink(
+        path, stop_at=stop_at, label=path.name, require_single_link=require_single_link
+    )
     text = raw_bytes.decode("utf-8-sig")
     for line_no, line in enumerate(text.splitlines(), start=1):
         if line.strip():
@@ -352,17 +372,28 @@ def load_run_split_manifest(
     expected_sha: str | None = None
     must_exist = False
     if isinstance(manifest, dict):
-        sm_sha = manifest.get("split_manifest_sha256")
+        has_present = "split_manifest_present" in manifest
         sm_present = manifest.get("split_manifest_present")
+        if has_present and not isinstance(sm_present, bool):
+            raise GuardError("FINAL_TEST_FORBIDDEN", "split_manifest_present must be boolean")
+        has_sha_key = "split_manifest_sha256" in manifest
+        sm_sha = manifest.get("split_manifest_sha256")
         sm_hash = manifest.get("split_manifest_hash")
-        if sm_sha is not None:
-            if not isinstance(sm_sha, str) or not _HEX64_RE.fullmatch(sm_sha.strip()):
-                raise GuardError(
-                    "FINAL_TEST_FORBIDDEN", "invalid split_manifest_sha256 in manifest"
-                )
-            expected_sha = sm_sha.strip().lower()
-            must_exist = True
-        elif sm_present is True:
+        if has_sha_key:
+            if sm_sha is None:
+                if sm_present is not False:
+                    raise GuardError(
+                        "FINAL_TEST_FORBIDDEN",
+                        "split_manifest_sha256 cannot be null unless split_manifest_present=false",
+                    )
+            else:
+                if not isinstance(sm_sha, str) or not _HEX64_RE.fullmatch(sm_sha.strip()):
+                    raise GuardError(
+                        "FINAL_TEST_FORBIDDEN", "invalid split_manifest_sha256 in manifest"
+                    )
+                expected_sha = sm_sha.strip().lower()
+                must_exist = True
+        if sm_present is True:
             must_exist = True
         if isinstance(sm_hash, str) and _HEX64_RE.fullmatch(sm_hash.strip()):
             if expected_sha is not None and sm_hash.strip().lower() != expected_sha:
@@ -372,6 +403,11 @@ def load_run_split_manifest(
                 )
             expected_sha = sm_hash.strip().lower()
             must_exist = True
+        if sm_present is True and expected_sha is None:
+            raise GuardError(
+                "FINAL_TEST_FORBIDDEN",
+                "split_manifest_present=true requires a valid 64-hex SHA-256 digest",
+            )
 
     if not candidates:
         if must_exist:
@@ -384,7 +420,9 @@ def load_run_split_manifest(
     parsed = []
     for path in candidates:
         try:
-            raw_bytes, _ = read_bytes_no_symlink(path, stop_at=run_dir, label=str(path))
+            raw_bytes, _ = read_bytes_no_symlink(
+                path, stop_at=run_dir, label=str(path), require_single_link=True
+            )
             if expected_sha is not None:
                 actual_sha = hashlib.sha256(raw_bytes).hexdigest()
                 if actual_sha != expected_sha:
@@ -418,3 +456,39 @@ def load_run_split_manifest(
     elif val_allowed and test_ids and (val_allowed & test_ids):
         raise GuardError("TEST_SET_CONTAMINATION", "val IDs overlap held-out test IDs")
     return dev_allowed, val_allowed, test_ids
+
+
+def load_validated_diag_run(runs_base: Path, project: str, run_id: str, cfg: dict | None = None):
+    _, run_dir = resolve_diag_run_dir(runs_base, project, run_id)
+    manifest_path = run_dir / "manifest.json"
+    if manifest_path.exists() or manifest_path.is_symlink():
+        try:
+            manifest, _, _ = read_strict_json_file(
+                manifest_path, str(manifest_path), stop_at=run_dir, require_single_link=True
+            )
+        except (OSError, ValueError) as error:
+            raise GuardError(
+                "MALFORMED_PREDS", f"invalid manifest.json for {run_id}: {error}"
+            ) from error
+        if not isinstance(manifest, dict):
+            raise GuardError("MALFORMED_PREDS", f"manifest.json for {run_id} must be an object")
+    else:
+        manifest = {}
+    if manifest.get("run_id") is not None and manifest.get("run_id") != run_id:
+        raise GuardError("MALFORMED_PREDS", f"manifest run_id mismatch for {run_id!r}")
+    if manifest.get("project") is not None and manifest.get("project") != project:
+        raise GuardError("MALFORMED_PREDS", f"manifest project mismatch for {run_id!r}")
+    merged_mf = (
+        {
+            **(
+                {"split_manifest_hash": cfg["split_manifest_hash"]}
+                if "split_manifest_hash" in cfg
+                else {}
+            ),
+            **manifest,
+        }
+        if isinstance(cfg, dict)
+        else manifest
+    )
+    dev_allowed, val_allowed, test_ids = load_run_split_manifest(run_dir, merged_mf)
+    return run_dir, manifest, dev_allowed, val_allowed, test_ids

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ._strict_io import (
     assert_git_no_replace_or_grafts,
+    assert_no_link_ancestors,
     is_link_or_reparse,
     read_bytes_no_symlink,
 )
@@ -83,6 +84,83 @@ def _validate_ablation_policy(policy):
         raise ValueError("CONTRACT_INVALID: invalid ablation_policy.variance_mode")
 
 
+def _validate_contract_fields(contract, *, label="contract.json", require_all=True):
+    required = (
+        "claim_id",
+        "core_e2e_goal",
+        "domain_redlines",
+        "min_clusters",
+        "alpha",
+        "locked",
+        "passes",
+    )
+    if not isinstance(contract, dict) or (require_all and any(k not in contract for k in required)):
+        raise ValueError(f"CONTRACT_INVALID: {label} schema is invalid")
+    if "claim_id" in contract and (
+        not isinstance(contract["claim_id"], str) or not contract["claim_id"].strip()
+    ):
+        raise ValueError(f"CONTRACT_INVALID: {label} invalid claim_id")
+    if "core_e2e_goal" in contract:
+        goal = contract["core_e2e_goal"]
+        if (
+            not isinstance(goal, str)
+            or not goal.strip()
+            or goal.strip().lower() in {"none", "null"}
+            or goal.strip().lower().startswith(("tbd", "todo"))
+        ):
+            raise ValueError(f"CONTRACT_INVALID: {label} invalid core_e2e_goal")
+    if "domain_redlines" in contract:
+        if not isinstance(contract["domain_redlines"], list):
+            raise ValueError(f"CONTRACT_INVALID: {label} domain_redlines must be a list")
+        for rule in contract["domain_redlines"]:
+            try:
+                validate_redline_rule(rule)
+            except ValueError as error:
+                raise ValueError(f"CONTRACT_INVALID: {error}") from error
+    if "min_clusters" in contract and (
+        isinstance(contract["min_clusters"], bool)
+        or not isinstance(contract["min_clusters"], int)
+        or contract["min_clusters"] < 1
+    ):
+        raise ValueError(f"CONTRACT_INVALID: {label} invalid min_clusters")
+    if "alpha" in contract:
+        alpha = contract["alpha"]
+        if (
+            isinstance(alpha, bool)
+            or not isinstance(alpha, (int, float))
+            or not math.isfinite(alpha)
+            or not 0 < alpha < 1
+        ):
+            raise ValueError(f"CONTRACT_INVALID: {label} invalid alpha")
+    if "locked" in contract and not isinstance(contract["locked"], bool):
+        raise ValueError(f"CONTRACT_INVALID: {label} locked must be boolean")
+    if "passes" in contract and not isinstance(contract["passes"], bool):
+        raise ValueError(f"CONTRACT_INVALID: {label} passes must be boolean")
+    if "target_slices" in contract:
+        try:
+            validate_target_slices(contract["target_slices"])
+        except ValueError as error:
+            raise ValueError(f"CONTRACT_INVALID: {error}") from error
+    if "ablation_policy" in contract:
+        _validate_ablation_policy(contract["ablation_policy"])
+    if "frozen_paths" in contract:
+        raw_fp = contract["frozen_paths"]
+        if not isinstance(raw_fp, list):
+            raise ValueError("CONTRACT_INVALID: frozen_paths must be a list of relative paths")
+        for fp_item in raw_fp:
+            if not isinstance(fp_item, str) or not fp_item.strip():
+                raise ValueError("CONTRACT_INVALID: frozen_paths contains invalid entry")
+            try:
+                validate_safe_relative_path(fp_item.rstrip("/"), "frozen_paths")
+            except ValueError as error:
+                raise ValueError(f"CONTRACT_INVALID: {error}") from error
+    if "data_manifest" in contract:
+        try:
+            validate_safe_relative_path(contract["data_manifest"], "data_manifest")
+        except ValueError as error:
+            raise ValueError(f"CONTRACT_INVALID: {error}") from error
+
+
 def validate_contract_gate(
     repo,
     *,
@@ -107,6 +185,7 @@ def validate_contract_gate(
     if repo_path.is_dir():
         assert_git_no_replace_or_grafts(repo_path)
     anchor_repo = Path(trunk_repo) if trunk_repo is not None else repo_path
+    commit_contract_bytes = None
     if anchor_repo.is_dir():
         assert_git_no_replace_or_grafts(anchor_repo)
         if isinstance(manifest, dict):
@@ -122,6 +201,14 @@ def validate_contract_gate(
                     raise ValueError(
                         "CONTRACT_TAMPERED: recorded git_sha not found in trunk repository"
                     )
+                has_cc = _git_clean(anchor_repo, "cat-file", "-e", f"{gsha.strip()}:contract.json")
+                if has_cc.returncode == 0:
+                    cc_res = _git_clean(anchor_repo, "show", f"{gsha.strip()}:contract.json")
+                    if cc_res.returncode != 0:
+                        raise ValueError(
+                            "CONTRACT_TAMPERED: failed reading contract.json from recorded git_sha"
+                        )
+                    commit_contract_bytes = cc_res.stdout
 
     source = None
     if repo_path.is_dir():
@@ -191,12 +278,20 @@ def validate_contract_gate(
             raise ValueError(  # noqa: TRY004
                 f"CONTRACT_INVALID: {ref}:contract.json must be a JSON object"
             )
+        if "locked" in candidate and not isinstance(candidate["locked"], bool):
+            raise ValueError(f"CONTRACT_INVALID: {ref}:contract.json locked must be boolean")
+        if "passes" in candidate and not isinstance(candidate["passes"], bool):
+            raise ValueError(f"CONTRACT_INVALID: {ref}:contract.json passes must be boolean")
         if candidate.get("locked") is True or (
             candidate.get("locked") is not False and any(k in candidate for k in PROTECTED_KEYS)
         ):
             trunk_contract = candidate
             trunk_ref = ref
             break
+    if commit_contract_bytes is not None and (source is None or source != commit_contract_bytes):
+        raise ValueError(
+            "CONTRACT_TAMPERED: snapshot contract.json missing or differs from recorded git_sha"
+        )
     if trunk_contract is not None and (
         not isinstance(contract, dict)
         or any(
@@ -220,17 +315,11 @@ def validate_contract_gate(
         )
     if source is None:
         return None
-    required = (
-        "claim_id",
-        "core_e2e_goal",
-        "domain_redlines",
-        "min_clusters",
-        "alpha",
-        "locked",
-        "passes",
-    )
-    if not isinstance(contract, dict) or any(key not in contract for key in required):
-        raise ValueError("CONTRACT_INVALID: contract.json schema is invalid")
+    if trunk_contract is not None:
+        _validate_contract_fields(
+            trunk_contract, label=f"{trunk_ref}:contract.json", require_all=False
+        )
+    _validate_contract_fields(contract, label="contract.json", require_all=True)
     if require_locked and contract.get("locked") is not True:
         raise ValueError(
             "CONTRACT_UNLOCKED: contract.json must be locked (locked=true) for "
@@ -238,55 +327,10 @@ def validate_contract_gate(
         )
     goal = contract["core_e2e_goal"]
     alpha = contract["alpha"]
-    if (
-        not isinstance(contract["claim_id"], str)
-        or not contract["claim_id"].strip()
-        or not isinstance(goal, str)
-        or not goal.strip()
-        or goal.strip().lower() in {"none", "null"}
-        or goal.strip().lower().startswith(("tbd", "todo"))
-        or not isinstance(contract["domain_redlines"], list)
-        or isinstance(contract["min_clusters"], bool)
-        or not isinstance(contract["min_clusters"], int)
-        or contract["min_clusters"] < 1
-        or isinstance(alpha, bool)
-        or not isinstance(alpha, (int, float))
-        or not math.isfinite(alpha)
-        or not 0 < alpha < 1
-        or not isinstance(contract["locked"], bool)
-        or not isinstance(contract["passes"], bool)
-    ):
-        raise ValueError("CONTRACT_INVALID: contract.json field types or values are invalid")
-    for rule in contract["domain_redlines"]:
-        try:
-            validate_redline_rule(rule)
-        except ValueError as error:
-            raise ValueError(f"CONTRACT_INVALID: {error}") from error
-    if "target_slices" in contract:
-        try:
-            validate_target_slices(contract["target_slices"])
-        except ValueError as error:
-            raise ValueError(f"CONTRACT_INVALID: {error}") from error
-    if "ablation_policy" in contract:
-        _validate_ablation_policy(contract["ablation_policy"])
-    if "frozen_paths" in contract:
-        raw_fp = contract["frozen_paths"]
-        if not isinstance(raw_fp, list):
-            raise ValueError("CONTRACT_INVALID: frozen_paths must be a list of relative paths")
-        for fp_item in raw_fp:
-            if not isinstance(fp_item, str) or not fp_item.strip():
-                raise ValueError("CONTRACT_INVALID: frozen_paths contains invalid entry")
-            try:
-                validate_safe_relative_path(fp_item.rstrip("/"), "frozen_paths")
-            except ValueError as error:
-                raise ValueError(f"CONTRACT_INVALID: {error}") from error
 
     verified_dm_norm = None
     if "data_manifest" in contract:
-        try:
-            dm_norm = validate_safe_relative_path(contract["data_manifest"], "data_manifest")
-        except ValueError as error:
-            raise ValueError(f"CONTRACT_INVALID: {error}") from error
+        dm_norm = validate_safe_relative_path(contract["data_manifest"], "data_manifest")
         frozen_raw = contract.get("frozen_paths")
         if not isinstance(frozen_raw, list) or not frozen_raw:
             raise ValueError(
@@ -303,10 +347,10 @@ def validate_contract_gate(
             )
         manifest_file = repo_path / dm_norm
         if repo_path.is_dir():
-            if is_link_or_reparse(manifest_file):
-                raise ValueError(
-                    f"CONTRACT_TAMPERED: data_manifest '{dm_norm}' symlink is disallowed"
-                )
+            try:
+                assert_no_link_ancestors(manifest_file, label=dm_norm)
+            except ValueError as error:
+                raise ValueError(f"CONTRACT_TAMPERED: {error}") from error
             if not manifest_file.exists():
                 raise ValueError(f"CONTRACT_INVALID: data_manifest file missing at {dm_norm}")
             try:

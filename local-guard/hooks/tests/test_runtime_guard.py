@@ -878,6 +878,27 @@ def main() -> int:
                 "read-only cat on hardlink alias should remain allowed",
             )
 
+            # R4 P1-5: subdirectory hardlink alias with adjacent (no-space) redirection must also deny!
+            sub_dir = c_dir / "sub"
+            sub_dir.mkdir(exist_ok=True)
+            sub_hl = sub_dir / "alias.json"
+            os.link(c_file, sub_hl)
+            for bad_sub_cmd in [
+                "echo x > sub/alias.json",
+                "echo x>sub/alias.json",
+                "echo x>>sub/alias.json",
+                "echo x>|sub/alias.json",
+            ]:
+                r_shl = _cmd(bad_sub_cmd, c_dir)
+                _expect(
+                    r_shl.get("decision") == "deny" and "CONTRACT_LOCKED" in r_shl.get("reason", ""),
+                    f"R4 P1-5 shell `{bad_sub_cmd}` on subdir hardlink must deny: {r_shl}",
+                )
+            _expect(
+                _cmd("cat sub/alias.json", c_dir).get("decision") == "allow",
+                "read-only cat on subdir hardlink should remain allowed",
+            )
+
     print("ALL RUNTIME_GUARD DoD-1 & DoD-2 TESTS PASSED (including P0-01..P0-05 & P1-03 red-team probes)!")
     return 0
 

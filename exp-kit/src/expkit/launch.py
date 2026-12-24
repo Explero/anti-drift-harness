@@ -241,14 +241,15 @@ def launch(options):
         "data_hash": provenance_config.get("data_hash") or protected_tree,
         "split_manifest_hash": provenance_config.get("split_manifest_hash")
         or (split_sha if split_sha is not None else protected_tree),
-        "split_manifest_present": split_sha is not None,
-        "split_manifest_sha256": split_sha,
         "eval_version": provenance_config.get("eval_version", "v1"),
         "data_source_id": provenance_config.get("data_source_id"),
         "lineage_root": canonical_lineage_root(
             provenance_config.get("data_source_id"), provenance_config.get("lineage_root")
         ),
     }
+    if split_sha is not None:
+        provenance["split_manifest_present"] = True
+        provenance["split_manifest_sha256"] = split_sha
     check_novelty_gate(
         options.project,
         hyp_fingerprint,

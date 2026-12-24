@@ -153,12 +153,12 @@ def load_predictions(run_dir, python_bin=None):
         _fail("AMBIGUOUS_PREDICTIONS", "both preds.parquet and preds.jsonl exist")
     if jl.exists() or jl.is_symlink():
         try:
-            rows = _sio.read_jsonl_no_dups(jl, stop_at=d)
+            rows = _sio.read_jsonl_no_dups(jl, stop_at=d, require_single_link=True)
         except (OSError, ValueError, UnicodeError) as err:
             _fail("MALFORMED_PREDS", str(err))
     else:
         _ = (not pq.is_symlink() and pq.exists()) or _fail("MALFORMED_PREDS", "missing/symlink")
-        b = _sio.read_bytes_no_symlink(pq, stop_at=d, label="preds.parquet")[0]
+        b = _sio.read_bytes_no_symlink(pq, stop_at=d, label="preds.parquet", require_single_link=True)[0]  # noqa: E501
         if len(b) < 8 or b[:4] != b"PAR1" or b[-4:] != b"PAR1":
             _fail("MALFORMED_PREDS", "invalid PAR1 magic")
         try:
@@ -267,10 +267,10 @@ def inspect_errors(project, run_id, compare_to=None, runs_root=None, records_roo
     runs, records, cfg, *_ = _state(project, runs_root, records_root)
 
     def load_hard(rid):
-        _, d = _sio.resolve_diag_run_dir(runs.parent, project, rid)
-        mf = _read(d / "manifest.json")
+        d, mf, dev_allowed, _, test_ids = _sio.load_validated_diag_run(
+            runs.parent, project, rid, cfg
+        )
         ver = mf.get("eval_version", cfg.get("eval_version", TAGGER_VERSION))
-        dev_allowed, _, test_ids = _sio.load_run_split_manifest(d, mf)
         rows = load_predictions(d, mf.get("python"))
         for r in rows:
             sid = str(r["sample_id"]).strip()

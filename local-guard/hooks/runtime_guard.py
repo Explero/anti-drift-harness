@@ -1365,6 +1365,10 @@ def _contract_candidates_from_token(
     stripped_redir = re.sub(r"^(?:[0-9&]*)>>?\|?", "", tok)
     if stripped_redir and stripped_redir != tok:
         raw_vals.append(stripped_redir)
+    if ">" in tok:
+        after_gt = tok.rsplit(">", 1)[1].lstrip("|&")
+        if after_gt:
+            raw_vals.append(after_gt)
     att = _output_flag_attached_value(tok)
     if att is not None:
         raw_vals.append(att)
@@ -1482,7 +1486,7 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
                     pipe_tainted_contract = True
                     pipe_contract_candidates.extend(cands)
             for rm in re.finditer(
-                r"(?:^|[\s;|&])(?:[0-9&]*)>>?\|?\s*(\"[^\"]+\"|'[^']+'|[^\s\"'`;|&<>]+)",
+                r"(?:>>\|?|>\|?)\s*(\"[^\"]+\"|'[^']+'|[^\s\"'`;|&<>]+)",
                 seg,
             ):
                 rcands = _contract_candidates_from_token(rm.group(1), cur_dir, git_dir, cwd)

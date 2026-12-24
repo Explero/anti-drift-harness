@@ -57,6 +57,8 @@ def run_r2_sanity_gates(
     domain_values=None, contract=None, baseline_budget=None, min_budget=None,
 ):
     from sklearn.dummy import DummyClassifier, DummyRegressor
+    if isinstance(min_overfit_n, bool) or not isinstance(min_overfit_n, int) or min_overfit_n < 32:
+        raise ValueError("min_overfit_n must be an integer >= 32")
     if _batch_n(batch_32) < min_overfit_n:
         raise ValueError(f"OVERFIT_BATCH_TOO_SMALL: {_batch_n(batch_32)} < {min_overfit_n}")
     if x_train is None or x_val is None:

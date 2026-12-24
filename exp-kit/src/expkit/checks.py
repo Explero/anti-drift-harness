@@ -1178,7 +1178,8 @@ def assert_single_hypothesis_scope(
     files = list(changed_files)
     if not files:
         raise ValueError("changed_files must be a non-empty sequence of relative paths")
-    prefixes = tuple(str(p).replace("\\", "/").lstrip("./").casefold() for p in ignored_prefixes)
+    raw_prefixes = tuple(str(p).replace("\\", "/").lstrip("./") for p in ignored_prefixes)
+    prefixes = tuple(p.casefold() for p in raw_prefixes) if os.name == "nt" else raw_prefixes
     scoped = []
     modules = []
     seen = set()
@@ -1197,7 +1198,8 @@ def assert_single_hypothesis_scope(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        if any(norm_cf == p.rstrip("/") or norm_cf.startswith(p) for p in prefixes):
+        match_str = norm_cf if os.name == "nt" else norm
+        if any(match_str == p.rstrip("/") or match_str.startswith(p) for p in prefixes):
             continue
         scoped.append(norm)
         if (

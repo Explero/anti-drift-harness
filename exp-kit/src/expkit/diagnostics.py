@@ -7,9 +7,7 @@ from collections.abc import Sequence
 
 from ._strict_io import (
     FINAL_SPLITS,
-    load_run_split_manifest,
-    read_strict_json_file,
-    resolve_run_dir,
+    load_validated_diag_run,
     validate_single_name,
 )
 from .v1_guards import GuardError, check_id_sets
@@ -36,35 +34,10 @@ def _escape_md_cell(value: object) -> str:
 def _load_validated_split(
     runs, project: str, cfg, run_id: str, split: str
 ) -> tuple[dict[str, dict], str]:
-    _, run_dir = resolve_run_dir(
-        runs.parent, project, run_id, error_cls=GuardError, error_code="MALFORMED_PREDS"
+    run_dir, manifest, dev_allowed, val_allowed, test_ids = load_validated_diag_run(
+        runs.parent, project, run_id, cfg
     )
-    manifest_path = run_dir / "manifest.json"
-    if manifest_path.exists() or manifest_path.is_symlink():
-        try:
-            manifest, _, _ = read_strict_json_file(
-                manifest_path, str(manifest_path), stop_at=run_dir
-            )
-        except (OSError, ValueError) as error:
-            _fail("MALFORMED_PREDS", f"invalid manifest.json for {run_id}: {error}")
-        if not isinstance(manifest, dict):
-            _fail("MALFORMED_PREDS", f"manifest.json for {run_id} must be an object")
-    else:
-        manifest = {}
-    if manifest.get("run_id") is not None and manifest.get("run_id") != run_id:
-        _fail("MALFORMED_PREDS", f"manifest run_id mismatch for {run_id!r}")
-    if manifest.get("project") is not None and manifest.get("project") != project:
-        _fail("MALFORMED_PREDS", f"manifest project mismatch for {run_id!r}")
     eval_ver = manifest.get("eval_version", cfg.get("eval_version", TAGGER_VERSION))
-    merged_mf = (
-        {
-            **({"split_manifest_hash": cfg["split_manifest_hash"]} if "split_manifest_hash" in cfg else {}),  # noqa: E501
-            **manifest,
-        }
-        if isinstance(cfg, dict)
-        else manifest
-    )
-    dev_allowed, val_allowed, test_ids = load_run_split_manifest(run_dir, merged_mf)
 
     rows = load_predictions(run_dir, manifest.get("python"))
     for row in rows:
