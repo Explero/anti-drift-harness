@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .audit import AuditError, expected_target, write_receipt
+from .checks import load_json_no_dups
 from .common import (
     DEFAULT_RECORDS_ROOT,
     DEFAULT_RUNS_ROOT,
@@ -275,9 +276,13 @@ def _main():
         ablation_runs = None
         if options.ablation_json:
             try:
-                ablation_runs = json.loads(Path(options.ablation_json).read_text())
+                ablation_runs = load_json_no_dups(
+                    Path(options.ablation_json).read_text(), options.ablation_json
+                )
             except (OSError, ValueError) as error:
                 raise ValueError(f"invalid --ablation-json file: {error}") from error
+            if not isinstance(ablation_runs, dict):
+                raise ValueError("invalid --ablation-json file: must be a JSON object")
         record_verdict(
             options.run_id,
             options.verdict,

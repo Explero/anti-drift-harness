@@ -827,6 +827,21 @@ def main() -> int:
                 deny_edit.get("decision") == "deny" and "CONTRACT_LOCKED" in deny_edit.get("reason", ""),
                 f"edit_file on {key_name} contract must be denied: {deny_edit}",
             )
+            # P1-05: Windows trailing dot / space / ADS aliases must also be denied!
+            for alias_name in ("contract.json.", "contract.json ", "contract.json::$DATA"):
+                _, deny_alias = _run_hook(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "c-v23",
+                        "cwd": str(c_dir),
+                        "toolCall": {"id": "t-v23a", "name": "edit_file", "args": {"Path": str(c_dir / alias_name)}},
+                    },
+                    state_env,
+                )
+                _expect(
+                    deny_alias.get("decision") == "deny" and "CONTRACT_LOCKED" in deny_alias.get("reason", ""),
+                    f"edit_file alias {alias_name!r} on {key_name} contract must be denied: {deny_alias}",
+                )
 
     print("ALL RUNTIME_GUARD DoD-1 & DoD-2 TESTS PASSED (including P0-01..P0-05 & P1-03 red-team probes)!")
     return 0

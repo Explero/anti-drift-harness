@@ -723,6 +723,41 @@ def main() -> int:
                 json.dumps({"../outside.bin": h1}),
                 "DATA_MANIFEST_UNSAFE_PATH",
             ),
+            (
+                "trailing_dot_alias",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({"train.bin.": h1}),
+                "DATA_MANIFEST_UNSAFE_PATH",
+            ),
+            (
+                "ads_stream_alias",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({"train.bin::$DATA": h1}),
+                "DATA_MANIFEST_UNSAFE_PATH",
+            ),
+            (
+                "dot_double_slash",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({".//train.bin": h1}),
+                "DATA_MANIFEST_UNSAFE_PATH",
+            ),
+            (
+                "case_duplicate_entries",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({"files": [{"path": "train.bin", "sha256": h1}, {"path": "TRAIN.BIN", "sha256": h1}]}),
+                "BASELINE_CONTRACT_DRIFT",
+            ),
+            (
+                "dup_json_keys",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                f'{{"train.bin": "{"0" * 64}", "train.bin": "{h1}"}}',
+                "BASELINE_CONTRACT_DRIFT",
+            ),
         ]:
             rcase = base / f"dm_{case_name}"
             _init_git_repo(rcase)

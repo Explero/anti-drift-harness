@@ -2,6 +2,7 @@ import datetime
 import json
 import math
 import os
+import re
 import tomllib
 from importlib.resources import files
 from pathlib import Path
@@ -11,6 +12,8 @@ from .checks import (
     _is_link_or_reparse,
     assert_leave_one_out_ablation,
     assert_target_slices_pass,
+    discover_module_files,
+    load_json_no_dups,
 )
 from .common import (
     DEFAULT_RECORDS_ROOT,
@@ -23,6 +26,10 @@ from .common import (
 from .contract import validate_contract_gate
 from .mlflow_sync import import_ledger_to_mlflow
 from .v1_guards import GuardError
+
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_PROV_COMPARE_KEYS = ("data_hash", "split_manifest_hash", "eval_version")
 
 
 def render_markdown(lines):
@@ -37,7 +44,11 @@ def read_metrics(run_dir):
     final_path = run_dir / "final_metrics.json"
     history_path = run_dir / "metrics.jsonl"
     try:
-        final_metrics = json.loads(final_path.read_text()) if final_path.exists() else None
+        final_metrics = (
+            load_json_no_dups(final_path.read_text(), str(final_path))
+            if final_path.exists()
+            else None
+        )
         if final_metrics is not None:
             if not isinstance(final_metrics, dict):
                 raise ValueError("final_metrics.json must be an object")
@@ -106,35 +117,48 @@ def _compute_simplicity_flag(row, baselines, config, baseline_value):
 
 def _check_strict_simplicity(run_id, manifest, run_dir, runs_root, project_dir):
     config = read_project_config(project_dir)
-    metric = config.get("primary_metric", "")
+    metric = str(config.get("primary_metric", "")).strip()
+    if not metric:
+        raise GuardError(
+            "SIMPLICITY_EVIDENCE_MISSING",
+            "primary_metric must be configured in project.toml for --strict-simplicity",
+        )
+    if not isinstance(manifest.get("diff_vs_base"), dict):
+        raise GuardError(
+            "SIMPLICITY_EVIDENCE_MISSING",
+            f"run {run_id} is missing diff_vs_base for --strict-simplicity",
+        )
+    final_metrics, metrics_error = read_metrics(run_dir)
+    if metrics_error or not final_metrics or metric not in final_metrics:
+        raise GuardError(
+            "SIMPLICITY_EVIDENCE_MISSING",
+            f"run {run_id} is missing valid final_metrics.json[{metric!r}] for --strict-simplicity",
+        )
     baseline_ids = set(config.get("baseline_runs", []))
-    final_metrics, _ = read_metrics(run_dir)
     baselines = []
     for base_id in sorted(baseline_ids):
-        base_dir = runs_root / base_id
+        base_dir = runs_root / str(base_id)
         base_manifest_path = base_dir / "manifest.json"
         if not base_manifest_path.is_file():
             continue
         base_manifest = json.loads(base_manifest_path.read_text())
-        base_metrics, _ = read_metrics(base_dir)
+        base_metrics, base_err = read_metrics(base_dir)
         if (
             effective_exec_status(base_manifest) == "ok"
+            and not base_err
             and base_metrics
             and metric in base_metrics
         ):
             baselines.append({**base_manifest, "final_metrics": base_metrics})
-    baseline_value = (
-        sum(b["final_metrics"][metric] for b in baselines) / len(baselines) if baselines else None
-    )
+    if not baselines:
+        raise GuardError(
+            "SIMPLICITY_EVIDENCE_MISSING",
+            "no valid baseline_runs with primary_metric available for --strict-simplicity",
+        )
+    baseline_value = sum(b["final_metrics"][metric] for b in baselines) / len(baselines)
     _, flag = _compute_simplicity_flag(
         {**manifest, "final_metrics": final_metrics}, baselines, config, baseline_value
     )
-    if flag is None and (project_dir / "ledger.jsonl").is_file():
-        for line in (project_dir / "ledger.jsonl").read_text().splitlines():
-            if line.strip():
-                item = json.loads(line)
-                if item.get("run_id") == run_id:
-                    flag = item.get("simplicity_flag")
     if flag == "suggest_discard":
         raise GuardError(
             "SIMPLICITY_SUGGEST_DISCARD",
@@ -142,7 +166,9 @@ def _check_strict_simplicity(run_id, manifest, run_dir, runs_root, project_dir):
         )
 
 
-def _check_target_slices_for_keep(run_id, run_dir, runs_root, project_dir, contract, baseline_id):
+def _check_target_slices_for_keep(
+    project, run_id, manifest, run_dir, runs_root, project_dir, contract, baseline_id
+):
     slices_spec = contract.get("target_slices")
     if slices_spec is None:
         return
@@ -153,12 +179,15 @@ def _check_target_slices_for_keep(run_id, run_dir, runs_root, project_dir, contr
             f"contract requires target_slices but {cand_path.name} is missing for run {run_id}",
         )
     try:
-        cand_metrics = json.loads(cand_path.read_text())
+        cand_metrics = load_json_no_dups(cand_path.read_text(), str(cand_path))
     except (OSError, ValueError) as error:
-        raise GuardError("TARGET_SLICE_MISSING", f"invalid candidate slice_metrics.json: {error}")
+        raise GuardError(
+            "TARGET_SLICE_MISSING", f"invalid candidate slice_metrics.json: {error}"
+        ) from error
+
+    config = read_project_config(project_dir)
     resolved_base = baseline_id
     if not resolved_base:
-        config = read_project_config(project_dir)
         base_runs = config.get("baseline_runs") or []
         if len(base_runs) == 1:
             resolved_base = str(base_runs[0])
@@ -168,46 +197,169 @@ def _check_target_slices_for_keep(run_id, run_dir, runs_root, project_dir, contr
                 "provide --baseline-run (or single baseline_runs entry in project.toml) "
                 "for target_slices verification",
             )
-    if str(resolved_base) == str(run_id):
+    resolved_base = str(resolved_base)
+    if resolved_base in {".", ".."} or not _RUN_ID_RE.fullmatch(resolved_base):
         raise GuardError(
-            "TARGET_SLICE_MISSING", "baseline_run_id cannot equal candidate run_id"
+            "TARGET_SLICE_MISSING",
+            f"baseline_run_id must be a single run directory name: {resolved_base!r}",
         )
-    base_path = runs_root / str(resolved_base) / "slice_metrics.json"
+    base_dir = runs_root / resolved_base
+    if _is_link_or_reparse(base_dir) or not base_dir.is_dir():
+        raise GuardError(
+            "TARGET_SLICE_MISSING", f"baseline run directory does not exist: {resolved_base!r}"
+        )
+    if base_dir.resolve().parent != runs_root.resolve():
+        raise GuardError(
+            "TARGET_SLICE_MISSING",
+            f"baseline run {resolved_base!r} escapes project runs root",
+        )
+    if os.path.samefile(run_dir, base_dir):
+        raise GuardError(
+            "TARGET_SLICE_MISSING", "baseline_run_id cannot resolve to candidate run directory"
+        )
+
+    base_manifest_path = base_dir / "manifest.json"
+    if not base_manifest_path.is_file():
+        raise GuardError(
+            "TARGET_SLICE_MISSING", f"baseline run {resolved_base!r} is missing manifest.json"
+        )
+    base_manifest = json.loads(base_manifest_path.read_text())
+    if effective_exec_status(base_manifest) != "ok":
+        raise GuardError(
+            "TARGET_SLICE_FAILED",
+            f"baseline run {resolved_base!r} exec_status is not ok",
+        )
+    if base_manifest.get("project") is not None and base_manifest.get("project") != project:
+        raise GuardError(
+            "TARGET_SLICE_MISSING",
+            f"baseline run {resolved_base!r} belongs to project {base_manifest.get('project')!r}",
+        )
+    for pkey in _PROV_COMPARE_KEYS:
+        c_val, b_val = manifest.get(pkey), base_manifest.get(pkey)
+        if c_val is not None and b_val is not None and c_val != b_val:
+            raise GuardError(
+                "TARGET_SLICE_FAILED",
+                f"baseline provenance mismatch on {pkey}: {b_val!r} != {c_val!r}",
+            )
+
+    primary_metric = str(config.get("primary_metric", "")).strip()
+    if not primary_metric:
+        raise GuardError(
+            "TARGET_SLICE_FAILED",
+            "primary_metric must be configured in project.toml to verify overall non-regression",
+        )
+    cand_final, cand_err = read_metrics(run_dir)
+    base_final, base_err = read_metrics(base_dir)
+    if (
+        cand_err
+        or base_err
+        or not cand_final
+        or not base_final
+        or primary_metric not in cand_final
+        or primary_metric not in base_final
+    ):
+        raise GuardError(
+            "TARGET_SLICE_FAILED",
+            f"both candidate and baseline require valid final_metrics.json[{primary_metric!r}]",
+        )
+    higher_is_better = bool(config.get("higher_is_better", True))
+    overall_delta = (
+        (cand_final[primary_metric] - base_final[primary_metric])
+        if higher_is_better
+        else (base_final[primary_metric] - cand_final[primary_metric])
+    )
+    overall_passed = overall_delta >= -1e-12
+
+    base_path = base_dir / "slice_metrics.json"
     if not base_path.is_file():
         raise GuardError(
             "TARGET_SLICE_MISSING",
             f"baseline run {resolved_base!r} is missing slice_metrics.json",
         )
     try:
-        base_metrics = json.loads(base_path.read_text())
+        base_metrics = load_json_no_dups(base_path.read_text(), str(base_path))
     except (OSError, ValueError) as error:
-        raise GuardError("TARGET_SLICE_MISSING", f"invalid baseline slice_metrics.json: {error}")
-    assert_target_slices_pass(cand_metrics, base_metrics, slices_spec, overall_passed=True)
-
-
-def _check_ablation_for_keep(ablation_runs):
-    if ablation_runs is None:
-        return
-    if not isinstance(ablation_runs, dict):
-        raise ValueError("ablation_runs must be a JSON object")  # noqa: TRY004
-    allowed = {"full_runs", "minus_module_runs", "min_seeds", "z", "variance_mode", "min_modules"}
-    unknown = set(ablation_runs) - allowed
-    if unknown or "full_runs" not in ablation_runs or "minus_module_runs" not in ablation_runs:
-        raise ValueError(
-            "ablation_runs must contain full_runs and minus_module_runs "
-            f"(unknown={sorted(unknown)})"
-        )
-    kwargs = {
-        k: ablation_runs[k]
-        for k in ("min_seeds", "z", "variance_mode", "min_modules")
-        if k in ablation_runs
-    }
-    assert_leave_one_out_ablation(
-        ablation_runs["full_runs"], ablation_runs["minus_module_runs"], **kwargs
+        raise GuardError(
+            "TARGET_SLICE_MISSING", f"invalid baseline slice_metrics.json: {error}"
+        ) from error
+    assert_target_slices_pass(
+        cand_metrics, base_metrics, slices_spec, overall_passed=overall_passed
     )
 
 
-def _safe_remove_discarded_worktree(reset_worktree, manifest):
+def _discover_candidate_modules(run_dir, manifest):
+    mods = set()
+    modules_dir = run_dir / "code" / "modules"
+    if modules_dir.is_dir():
+        for path in discover_module_files(modules_dir):
+            mods.add(path.stem)
+    diff = manifest.get("diff_vs_base") or {}
+    for changed in diff.get("changed_files") or []:
+        norm = str(changed).replace("\\", "/")
+        if norm.startswith("modules/") and Path(norm).name.startswith("mod_") and norm.endswith(
+            ".py"
+        ):
+            mods.add(Path(norm).stem)
+    return sorted(mods)
+
+
+def _check_ablation_for_keep(ablation_runs, run_dir, manifest, project_dir, contract):
+    discovered_mods = _discover_candidate_modules(run_dir, manifest)
+    if ablation_runs is None:
+        if len(discovered_mods) >= 2:
+            raise GuardError(
+                "ABLATION_REQUIRED",
+                f"candidate has {len(discovered_mods)} cumulative modules ({discovered_mods}); "
+                "Stage-4 leave-one-out ablation evidence (--ablation-json) is required for keep",
+            )
+        return
+    if not isinstance(ablation_runs, dict):
+        raise ValueError("ablation_runs must be a JSON object")  # noqa: TRY004
+    allowed = {"full_runs", "minus_module_runs"}
+    unknown = set(ablation_runs) - allowed
+    if unknown or set(ablation_runs) != allowed:
+        raise ValueError(
+            "ablation_runs must contain ONLY full_runs and minus_module_runs "
+            f"(policy overrides forbidden; unexpected={sorted(unknown)})"
+        )
+    config = read_project_config(project_dir)
+    policy = {}
+    if isinstance(config.get("ablation"), dict):
+        policy.update(config["ablation"])
+    if isinstance(contract, dict) and isinstance(contract.get("ablation_policy"), dict):
+        policy.update(contract["ablation_policy"])
+    min_seeds = policy.get("min_seeds", 3)
+    z = policy.get("z", 2.0)
+    variance_mode = policy.get("variance_mode", "stochastic")
+    min_modules = policy.get("min_modules", 2)
+    if isinstance(min_seeds, bool) or not isinstance(min_seeds, int) or min_seeds < 3:
+        raise ValueError("ablation policy min_seeds must be an integer >= 3")
+    if isinstance(z, bool) or not isinstance(z, (int, float)) or not math.isfinite(z) or z < 2.0:
+        raise ValueError("ablation policy z must be >= 2.0")
+    if isinstance(min_modules, bool) or not isinstance(min_modules, int) or min_modules < 2:
+        raise ValueError("ablation policy min_modules must be an integer >= 2")
+    minus_runs = ablation_runs["minus_module_runs"]
+    if len(discovered_mods) >= 2 and isinstance(minus_runs, dict):
+        covered = set(minus_runs.keys()) | {
+            f"mod_{k}" if not str(k).startswith("mod_") else str(k) for k in minus_runs
+        }
+        missing = [m for m in discovered_mods if m not in covered]
+        if missing:
+            raise GuardError(
+                "ABLATION_INSUFFICIENT_MODULES",
+                f"ablation evidence missing active modules: {missing}",
+            )
+    assert_leave_one_out_ablation(
+        ablation_runs["full_runs"],
+        minus_runs,
+        min_seeds=min_seeds,
+        z=float(z),
+        variance_mode=variance_mode,
+        min_modules=min_modules,
+    )
+
+
+def _safe_remove_discarded_worktree(reset_worktree, manifest, records_root=None, runs_root=None):
     raw_str = os.fspath(reset_worktree) if isinstance(reset_worktree, (str, os.PathLike)) else ""
     if not isinstance(raw_str, str) or not raw_str.strip():
         raise ValueError("WORKTREE_RESET_UNSAFE: reset_worktree path must be non-empty")
@@ -223,6 +375,18 @@ def _safe_remove_discarded_worktree(reset_worktree, manifest):
     if cwd == wt or cwd.is_relative_to(wt):
         raise ValueError(
             f"WORKTREE_RESET_UNSAFE: refusing to remove current working directory: {wt}"
+        )
+    for protected_root, label in ((records_root, "records_root"), (runs_root, "runs_root")):
+        if protected_root is not None:
+            pr = Path(protected_root).resolve()
+            if pr == wt or pr.is_relative_to(wt):
+                raise ValueError(
+                    f"WORKTREE_RESET_UNSAFE: refusing to remove worktree containing {label}: {wt}"
+                )
+    if effective_exec_status(manifest) not in {"ok", "failed", "lost"}:
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: run exec_status={manifest.get('exec_status')!r} "
+            "is not terminated"
         )
     git_pointer = wt / ".git"
     if _is_link_or_reparse(git_pointer) or not git_pointer.is_file():
@@ -265,7 +429,7 @@ def _safe_remove_discarded_worktree(reset_worktree, manifest):
     if wt_common_res.returncode != 0:
         raise ValueError("WORKTREE_RESET_UNSAFE: failed resolving worktree git-common-dir")
     wt_common = Path(wt_common_res.stdout.strip()).resolve()
-    recorded_repo = manifest.get("repo_path") or manifest.get("repo_root")
+    recorded_repo = manifest.get("repo_path")
     if not recorded_repo:
         raise ValueError("WORKTREE_RESET_UNSAFE: manifest is missing repo_path")
     rec_path = Path(recorded_repo)
@@ -298,8 +462,25 @@ def _safe_remove_discarded_worktree(reset_worktree, manifest):
             f"WORKTREE_RESET_UNSAFE: worktree branch {wt_branch!r} != manifest branch "
             f"{recorded_branch!r}"
         )
+    recorded_sha = str(manifest.get("git_sha") or "").strip().lower()
+    if not _GIT_SHA40_RE.fullmatch(recorded_sha):
+        raise ValueError("WORKTREE_RESET_UNSAFE: manifest is missing valid 40-char git_sha")
+    head_res = command("git", "-C", str(wt), "rev-parse", "HEAD", check=False)
+    live_sha = head_res.stdout.strip().lower() if head_res.returncode == 0 else ""
+    if live_sha != recorded_sha:
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: worktree HEAD {live_sha[:12]} != manifest git_sha "
+            f"{recorded_sha[:12]}"
+        )
+    status_res = command(
+        "git", "-C", str(wt), "status", "--porcelain", "--untracked-files=all", check=False
+    )
+    if status_res.returncode != 0 or status_res.stdout.strip():
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: worktree has uncommitted or untracked files: {wt}"
+        )
     remove_res = command(
-        "git", "-C", str(main_wt), "worktree", "remove", "--force", str(wt), check=False
+        "git", "-C", str(main_wt), "worktree", "remove", str(wt), check=False
     )
     if remove_res.returncode != 0 or wt.exists():
         raise ValueError(
@@ -350,6 +531,9 @@ def record_verdict(
             command=manifest.get("command"),
             manifest=manifest,
             trunk_repo=trunk_repo,
+            verify_manifest_data=bool(
+                os.getenv("EXPKIT_DATA_ROOT") or os.getenv("BASELINE_DATA_ROOT")
+            ),
         )
     records_root = Path(os.getenv("EXPKIT_RECORDS_ROOT", DEFAULT_RECORDS_ROOT))
     ensure_records_repo(records_root, project)
@@ -359,9 +543,10 @@ def record_verdict(
         require_receipt("R4", project_dir=project_dir, root=run_dir, run_id=run_id)
         if isinstance(contract, dict):
             _check_target_slices_for_keep(
-                run_id, run_dir, runs_root, project_dir, contract, baseline_run_id
+                project, run_id, manifest, run_dir, runs_root, project_dir, contract,
+                baseline_run_id,
             )
-        _check_ablation_for_keep(ablation_runs)
+        _check_ablation_for_keep(ablation_runs, run_dir, manifest, project_dir, contract)
         if strict_simplicity:
             _check_strict_simplicity(run_id, manifest, run_dir, runs_root, project_dir)
     now = datetime.datetime.now().astimezone()
@@ -409,7 +594,9 @@ def record_verdict(
     )
     compile_recall(project, runs_root=runs_root.parent, records_root=records_root)
     if verdict == "discard" and reset_worktree is not None:
-        _safe_remove_discarded_worktree(reset_worktree, manifest)
+        _safe_remove_discarded_worktree(
+            reset_worktree, manifest, records_root=records_root, runs_root=runs_root.parent
+        )
 
 
 def read_project_config(project_dir):

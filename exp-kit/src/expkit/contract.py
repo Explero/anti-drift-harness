@@ -1,12 +1,15 @@
-import json
+import hashlib
 import math
+import os
 import subprocess
 from pathlib import Path
 
 from .checks import (
+    load_json_no_dups,
     validate_redline_rule,
     validate_safe_relative_path,
     validate_target_slices,
+    verify_data_manifest,
 )
 
 PROTECTED_KEYS = (
@@ -15,6 +18,7 @@ PROTECTED_KEYS = (
     "domain_redlines",
     "min_clusters",
     "alpha",
+    "frozen_paths",
     "target_slices",
     "data_manifest",
 )
@@ -40,6 +44,8 @@ def validate_contract_gate(
     require_coverage=True,
     require_locked=True,
     trunk_repo=None,
+    verify_manifest_data=False,
+    data_root=None,
 ):
     repo_path = Path(repo)
     path = repo_path / "contract.json"
@@ -65,8 +71,8 @@ def validate_contract_gate(
         contract = None
     else:
         try:
-            contract = json.loads(source)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            contract = load_json_no_dups(source.decode("utf-8-sig"), "contract.json")
+        except (UnicodeDecodeError, ValueError) as error:
             raise ValueError(f"CONTRACT_INVALID: {error}") from error
     anchor_repo = Path(trunk_repo) if trunk_repo is not None else repo_path
     default_ref = ""
@@ -93,8 +99,10 @@ def validate_contract_gate(
         )
         if result.returncode == 0:
             try:
-                candidate = json.loads(result.stdout)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                candidate = load_json_no_dups(
+                    result.stdout.decode("utf-8-sig"), f"{ref}:contract.json"
+                )
+            except (UnicodeDecodeError, ValueError):
                 continue
             if isinstance(candidate, dict) and (
                 candidate.get("locked") is True
@@ -115,7 +123,24 @@ def validate_contract_gate(
         or contract.get("locked") is not True
     ):
         raise ValueError("CONTRACT_TAMPERED: contract differs from locked trunk contract")
+    if (
+        isinstance(manifest, dict)
+        and manifest.get("contract_sha256")
+        and (source is None or hashlib.sha256(source).hexdigest() != manifest["contract_sha256"])
+    ):
+        raise ValueError(
+            "CONTRACT_TAMPERED: snapshot contract.json missing or hash differs from manifest"
+        )
     if source is None:
+        expects_contract = claim is not None or (
+            isinstance(manifest, dict)
+            and any(manifest.get(k) for k in ("claim_id", "core_e2e_goal", "contract_sha256"))
+        )
+        if trunk_repo is not None and not Path(trunk_repo).is_dir() and expects_contract:
+            raise ValueError(
+                "CONTRACT_TAMPERED: trunk repository unavailable and snapshot contract.json "
+                "is missing"
+            )
         return None
     required = (
         "claim_id",
@@ -164,11 +189,48 @@ def validate_contract_gate(
             validate_target_slices(contract["target_slices"])
         except ValueError as error:
             raise ValueError(f"CONTRACT_INVALID: {error}") from error
+    if "frozen_paths" in contract:
+        raw_fp = contract["frozen_paths"]
+        if not isinstance(raw_fp, list):
+            raise ValueError("CONTRACT_INVALID: frozen_paths must be a list of relative paths")
+        for fp_item in raw_fp:
+            if not isinstance(fp_item, str) or not fp_item.strip():
+                raise ValueError("CONTRACT_INVALID: frozen_paths contains invalid entry")
+            try:
+                validate_safe_relative_path(fp_item.rstrip("/"), "frozen_paths")
+            except ValueError as error:
+                raise ValueError(f"CONTRACT_INVALID: {error}") from error
     if "data_manifest" in contract:
         try:
-            validate_safe_relative_path(contract["data_manifest"], "data_manifest")
+            dm_norm = validate_safe_relative_path(contract["data_manifest"], "data_manifest")
         except ValueError as error:
             raise ValueError(f"CONTRACT_INVALID: {error}") from error
+        frozen_raw = contract.get("frozen_paths")
+        if not isinstance(frozen_raw, list) or not frozen_raw:
+            raise ValueError(
+                "CONTRACT_INVALID: data_manifest requires non-empty frozen_paths covering it"
+            )
+        frozen_clean = [
+            validate_safe_relative_path(p.rstrip("/"), "frozen_paths")
+            for p in frozen_raw
+            if isinstance(p, str) and p.strip().rstrip("/").lower() != "contract.json"
+        ]
+        if not any(dm_norm == px or dm_norm.startswith(px + "/") for px in frozen_clean):
+            raise ValueError(
+                f"CONTRACT_INVALID: data_manifest '{dm_norm}' must be covered by frozen_paths"
+            )
+        manifest_file = repo_path / dm_norm
+        if repo_path.is_dir():
+            if not manifest_file.is_file():
+                raise ValueError(
+                    f"CONTRACT_INVALID: data_manifest file missing at {dm_norm}"
+                )
+            env_root = os.getenv("EXPKIT_DATA_ROOT") or os.getenv("BASELINE_DATA_ROOT")
+            if verify_manifest_data or data_root is not None or env_root is not None:
+                chosen_root = data_root if data_root is not None else (
+                    env_root if env_root is not None else repo_path
+                )
+                verify_data_manifest(manifest_file, chosen_root)
     if 2 ** (-contract["min_clusters"]) >= alpha:
         raise ValueError("CONTRACT_INVALID: min_clusters cannot achieve alpha")
     if claim is not None and claim != contract["claim_id"]:

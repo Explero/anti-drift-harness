@@ -1,4 +1,5 @@
 import ast
+import errno
 import hashlib
 import json
 import math
@@ -10,14 +11,35 @@ import statistics
 from collections.abc import Mapping
 from pathlib import Path
 
-from .chem import check_split_tanimoto_leakage
+from .chem import check_split_tanimoto_leakage  # noqa: F401
 from .v1_guards import GuardError
-
-__all__ = ["check_split_tanimoto_leakage"]
 
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$")
 _TARGET_SLICE_KEYS = frozenset({"name", "metric", "direction", "min_delta", "min_n"})
+_WIN_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+_BOUNDARY_TOL = 1e-12
+
+
+def load_json_no_dups(raw_text, label="JSON"):
+    def _no_dup_pairs(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key {key!r} in {label}")
+            out[key] = value
+        return out
+
+    return json.loads(raw_text.lstrip("\ufeff"), object_pairs_hook=_no_dup_pairs)
 
 _REDLINE_KEYS = {
     "field",
@@ -623,10 +645,21 @@ def compare_arms(
     for label, arm in (("baseline", baseline), ("candidate", candidate)):
         if len(arm) < min_seeds:
             raise ValueError(f"UNDER_SEEDED: {label} has {len(arm)} runs, need {min_seeds}")
-        seeds = [_run_field(run, "seed") for run in arm]
+        seeds = []
+        for run in arm:
+            seed = _run_field(run, "seed")
+            if (
+                isinstance(seed, bool)
+                or type(seed).__name__ == "bool_"
+                or not isinstance(seed, numbers.Integral)
+            ):
+                raise ValueError(f"INVALID_SEED: seed in {label} must be an integer (not bool)")
+            seeds.append(int(seed))
         if len(seeds) != len(set(seeds)):
             raise ValueError(f"duplicate seed in {label}")
-    if {_run_field(r, "seed") for r in baseline} != {_run_field(r, "seed") for r in candidate}:
+    if {int(_run_field(r, "seed")) for r in baseline} != {
+        int(_run_field(r, "seed")) for r in candidate
+    }:
         raise ValueError("SEED_MISMATCH: baseline and candidate must evaluate identical seeds")
     nuisance = None
     values = []
@@ -696,13 +729,24 @@ def validate_safe_relative_path(raw_path, field_name="path"):
         raise ValueError(f"{field_name} contains control characters: {raw_path!r}")
     if raw_path != raw_path.strip():
         raise ValueError(f"{field_name} must not have leading/trailing whitespace: {raw_path!r}")
+    if ":" in raw_path:
+        raise ValueError(f"{field_name} contains forbidden colon: {raw_path!r}")
     norm = raw_path.replace("\\", "/")
-    if norm.startswith(("/", "-")) or norm.endswith("/"):
+    if norm.startswith(("/", "-")) or norm.endswith("/") or "//" in norm:
         raise ValueError(f"{field_name} is unsafe: {raw_path!r}")
     while norm.startswith("./"):
         norm = norm[2:]
-    if not norm or "//" in norm or ":" in norm.split("/", 1)[0]:
+    if not norm or norm.startswith(("/", "-")) or "//" in norm:
         raise ValueError(f"{field_name} is unsafe: {raw_path!r}")
+    for part in norm.split("/"):
+        if (
+            not part
+            or part in {".", ".."}
+            or part != part.strip()
+            or part.endswith(".")
+            or part.split(".", 1)[0].lower() in _WIN_RESERVED_NAMES
+        ):
+            raise ValueError(f"{field_name} has unsafe path segment: {raw_path!r}")
     parsed = Path(norm)
     if parsed.is_absolute() or any(part in {"", ".", ".."} for part in parsed.parts):
         raise ValueError(f"{field_name} is unsafe: {raw_path!r}")
@@ -722,7 +766,96 @@ def _is_link_or_reparse(path: Path) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
+def _open_and_hash_safe_file(root_resolved: Path, rel: str) -> tuple[str, tuple[int, int]]:
+    parts = Path(rel).parts
+    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        cur_fd = None
+        file_fd = None
+        try:
+            cur_fd = os.open(str(root_resolved), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            for part in parts[:-1]:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+            file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = None
+            st_fd = os.fstat(file_fd)
+            if not stat.S_ISREG(st_fd.st_mode):
+                raise GuardError("DATA_MANIFEST_MISSING", f"not a regular file: {rel}")
+            digest_obj = hashlib.sha256()
+            with os.fdopen(file_fd, "rb") as stream:
+                file_fd = None
+                while chunk := stream.read(65536):
+                    digest_obj.update(chunk)
+            return digest_obj.hexdigest(), (int(st_fd.st_dev), int(st_fd.st_ino))
+        except GuardError:
+            raise
+        except FileNotFoundError as error:
+            raise GuardError("DATA_MANIFEST_MISSING", f"missing data file: {rel}") from error
+        except OSError as error:
+            if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                raise GuardError(
+                    "DATA_MANIFEST_UNSAFE_PATH", f"symlink/unsafe path: {rel}"
+                ) from error
+            raise GuardError("DATA_MANIFEST_MISSING", f"cannot open data file: {rel}") from error
+        finally:
+            if cur_fd is not None:
+                os.close(cur_fd)
+            if file_fd is not None:
+                os.close(file_fd)
+
+    cur = root_resolved
+    for part in parts:
+        cur = cur / part
+        if _is_link_or_reparse(cur):
+            raise GuardError("DATA_MANIFEST_UNSAFE_PATH", f"symlink disallowed: {rel}")
+    try:
+        st_lstat = os.lstat(cur)
+    except OSError as error:
+        raise GuardError("DATA_MANIFEST_MISSING", f"missing data file: {rel}") from error
+    if not stat.S_ISREG(st_lstat.st_mode):
+        raise GuardError("DATA_MANIFEST_MISSING", f"not a regular file: {rel}")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise GuardError("DATA_MANIFEST_UNSAFE_PATH", f"path escapes data_root: {rel}")
+    file_fd = None
+    try:
+        file_fd = os.open(str(cur), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        st_fd = os.fstat(file_fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise GuardError("DATA_MANIFEST_MISSING", f"not a regular file: {rel}")
+        if (st_fd.st_dev, st_fd.st_ino) != (st_lstat.st_dev, st_lstat.st_ino) or (
+            _is_link_or_reparse(cur)
+        ):
+            raise GuardError(
+                "DATA_MANIFEST_UNSAFE_PATH", f"file identity changed during open: {rel}"
+            )
+        digest_obj = hashlib.sha256()
+        with os.fdopen(file_fd, "rb") as stream:
+            file_fd = None
+            while chunk := stream.read(65536):
+                digest_obj.update(chunk)
+        return digest_obj.hexdigest(), (int(st_fd.st_dev), int(st_fd.st_ino))
+    except GuardError:
+        raise
+    except OSError as error:
+        raise GuardError("DATA_MANIFEST_MISSING", f"cannot read data file: {rel}") from error
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+
+
 def verify_data_manifest(manifest_path, data_root):
+    if not isinstance(data_root, (str, os.PathLike)) or not str(data_root).strip():
+        raise GuardError("DATA_MANIFEST_MISSING", "data_root must be a non-empty directory path")
     mpath = Path(manifest_path)
     if _is_link_or_reparse(mpath):
         raise GuardError("DATA_MANIFEST_UNSAFE_PATH", f"manifest symlink disallowed: {mpath}")
@@ -738,10 +871,10 @@ def verify_data_manifest(manifest_path, data_root):
         raise GuardError("DATA_MANIFEST_MISMATCH", f"cannot read manifest: {error}") from error
 
     entries = []
-    seen = set()
+    seen_cf = set()
     if mpath.suffix.lower() == ".json":
         try:
-            obj = json.loads(text)
+            obj = load_json_no_dups(text, str(mpath))
         except ValueError as error:
             raise GuardError("DATA_MANIFEST_MISMATCH", f"invalid JSON manifest: {error}") from error
         if not isinstance(obj, dict):
@@ -764,9 +897,9 @@ def verify_data_manifest(manifest_path, data_root):
                 raise GuardError("DATA_MANIFEST_UNSAFE_PATH", str(error)) from error
             if not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest):
                 raise GuardError("DATA_MANIFEST_MISMATCH", f"invalid sha256 for {norm}")
-            if norm in seen:
+            if norm.casefold() in seen_cf:
                 raise GuardError("DATA_MANIFEST_MISMATCH", f"duplicate manifest entry: {norm}")
-            seen.add(norm)
+            seen_cf.add(norm.casefold())
             entries.append((norm, digest.lower()))
     else:
         for line_no, raw_line in enumerate(text.split("\n"), start=1):
@@ -784,33 +917,21 @@ def verify_data_manifest(manifest_path, data_root):
                 norm = validate_safe_relative_path(raw_rel, "manifest entry")
             except ValueError as error:
                 raise GuardError("DATA_MANIFEST_UNSAFE_PATH", str(error)) from error
-            if norm in seen:
+            if norm.casefold() in seen_cf:
                 raise GuardError("DATA_MANIFEST_MISMATCH", f"duplicate manifest entry: {norm}")
-            seen.add(norm)
+            seen_cf.add(norm.casefold())
             entries.append((norm, digest))
     if not entries:
         raise GuardError("DATA_MANIFEST_MISMATCH", "manifest contains zero entries")
 
+    seen_identities = set()
     for rel, expected_sha in entries:
-        cur = root_resolved
-        for part in Path(rel).parts:
-            cur = cur / part
-            if _is_link_or_reparse(cur):
-                raise GuardError("DATA_MANIFEST_UNSAFE_PATH", f"symlink disallowed: {rel}")
-        try:
-            st = os.lstat(cur)
-        except OSError as error:
-            raise GuardError("DATA_MANIFEST_MISSING", f"missing data file: {rel}") from error
-        if not stat.S_ISREG(st.st_mode):
-            raise GuardError("DATA_MANIFEST_MISSING", f"not a regular file: {rel}")
-        resolved = cur.resolve()
-        if not resolved.is_relative_to(root_resolved):
-            raise GuardError("DATA_MANIFEST_UNSAFE_PATH", f"path escapes data_root: {rel}")
-        digest_obj = hashlib.sha256()
-        with resolved.open("rb") as stream:
-            while chunk := stream.read(65536):
-                digest_obj.update(chunk)
-        actual_sha = digest_obj.hexdigest()
+        actual_sha, ident = _open_and_hash_safe_file(root_resolved, rel)
+        if ident in seen_identities:
+            raise GuardError(
+                "DATA_MANIFEST_MISMATCH", f"duplicate underlying file identity: {rel}"
+            )
+        seen_identities.add(ident)
         if actual_sha != expected_sha:
             raise GuardError(
                 "DATA_MANIFEST_MISMATCH",
@@ -914,7 +1035,7 @@ def assert_target_slices_pass(
         cand_val = _finite_number(cand[metric], f"candidate[{name}][{metric}]")
         base_val = _finite_number(base[metric], f"baseline[{name}][{metric}]")
         gain = (cand_val - base_val) if direction == "higher" else (base_val - cand_val)
-        if gain < min_delta:
+        if gain + _BOUNDARY_TOL < min_delta:
             raise GuardError(
                 "TARGET_SLICE_REGRESSION",
                 f"slice {name!r} ({metric}): gain={gain:.6g} < min_delta={min_delta:.6g} "
@@ -992,18 +1113,23 @@ def assert_single_hypothesis_scope(
     files = list(changed_files)
     if not files:
         raise ValueError("changed_files must be a non-empty sequence of relative paths")
-    prefixes = tuple(str(p).replace("\\", "/").lstrip("./") for p in ignored_prefixes)
+    prefixes = tuple(str(p).replace("\\", "/").lstrip("./").casefold() for p in ignored_prefixes)
     scoped = []
     modules = []
+    seen_cf = set()
     for raw in files:
         norm = validate_safe_relative_path(raw, "changed_files")
-        if any(norm == p.rstrip("/") or norm.startswith(p) for p in prefixes):
+        norm_cf = norm.casefold()
+        if norm_cf in seen_cf:
+            continue
+        seen_cf.add(norm_cf)
+        if any(norm_cf == p.rstrip("/") or norm_cf.startswith(p) for p in prefixes):
             continue
         scoped.append(norm)
         if (
-            norm.startswith("modules/")
-            and norm.endswith(".py")
-            and Path(norm).name not in {"__init__.py", "registry.py"}
+            norm_cf.startswith("modules/")
+            and norm_cf.endswith(".py")
+            and Path(norm).name.casefold() not in {"__init__.py", "registry.py"}
         ):
             modules.append(norm)
     if len(scoped) > max_files or len(modules) > max_modules:
@@ -1094,6 +1220,14 @@ def run_y_scrambling_check(
     max_margin_above_dummy=0.05,
     random_state=0,
 ):
+    if not isinstance(higher_is_better, bool):
+        raise ValueError("higher_is_better must be a boolean")  # noqa: TRY004
+    if not higher_is_better:
+        raise ValueError(
+            "run_y_scrambling_check uses sklearn scorers which follow higher-is-better "
+            "convention (e.g. neg_mean_absolute_error); pass higher_is_better=True or call "
+            "assert_y_scrambling_collapses directly for lower-is-better raw metrics"
+        )
     try:
         from sklearn.base import is_classifier
         from sklearn.dummy import DummyClassifier, DummyRegressor
@@ -1104,7 +1238,7 @@ def run_y_scrambling_check(
             "install scikit-learn to use run_y_scrambling_check, or call "
             "assert_y_scrambling_collapses directly",
         ) from error
-    real_score, perm_scores, _ = permutation_test_score(
+    real_score, perm_scores, sk_pvalue = permutation_test_score(
         estimator,
         features,
         targets,
@@ -1113,6 +1247,11 @@ def run_y_scrambling_check(
         n_permutations=n_permutations,
         random_state=random_state,
     )
+    if float(sk_pvalue) >= float(alpha):
+        raise GuardError(
+            "Y_SCRAMBLE_LEAKAGE_DETECTED",
+            f"sklearn permutation_test_score p={float(sk_pvalue):.6g} >= alpha={alpha}",
+        )
     dummy = dummy_estimator
     if dummy is None:
         dummy = (
@@ -1126,7 +1265,7 @@ def run_y_scrambling_check(
         float(real_score),
         [float(v) for v in perm_scores],
         dummy_mean,
-        higher_is_better=higher_is_better,
+        higher_is_better=True,
         alpha=alpha,
         max_margin_above_dummy=max_margin_above_dummy,
         min_permutations=n_permutations,
@@ -1172,6 +1311,28 @@ def assert_beats_floor_baseline(
     cand = _coerce_score_series(candidate_scores, "candidate_scores", min_seeds)
     floor = _coerce_score_series(floor_scores, "floor_scores", min_seeds)
     dummy = _coerce_score_series(dummy_scores, "dummy_scores", min_seeds)
+    if not (len(cand) == len(floor) == len(dummy)):
+        raise ValueError(
+            "candidate_scores, floor_scores, and dummy_scores must have aligned seed counts "
+            f"(got {len(cand)}, {len(floor)}, {len(dummy)})"
+        )
+    for idx, (c_val, f_val, d_val) in enumerate(zip(cand, floor, dummy, strict=True)):
+        d_diff = (c_val - d_val) if higher_is_better else (d_val - c_val)
+        f_diff = (c_val - f_val) if higher_is_better else (f_val - c_val)
+        if d_diff <= 0.0:
+            raise GuardError(
+                "FLOOR_BASELINE_NOT_BEATEN",
+                f"seed[{idx}] candidate ({c_val:.6g}) fails to beat dummy ({d_val:.6g})",
+            )
+        seed_beats = (
+            (f_diff > 0.0) if margin == 0.0 else (f_diff + _BOUNDARY_TOL >= margin)
+        )
+        if not seed_beats:
+            raise GuardError(
+                "FLOOR_BASELINE_NOT_BEATEN",
+                f"seed[{idx}] candidate ({c_val:.6g}) fails to beat floor ({f_val:.6g}) "
+                f"by margin {margin:.6g} (observed={f_diff:.6g})",
+            )
     cand_mean = statistics.fmean(cand)
     floor_mean = statistics.fmean(floor)
     dummy_mean = statistics.fmean(dummy)
@@ -1182,7 +1343,11 @@ def assert_beats_floor_baseline(
             "FLOOR_BASELINE_NOT_BEATEN",
             f"candidate ({cand_mean:.6g}) fails to beat dummy ({dummy_mean:.6g})",
         )
-    beat_floor = (margin_vs_floor > 0.0) if margin == 0.0 else (margin_vs_floor >= margin)
+    beat_floor = (
+        (margin_vs_floor > 0.0)
+        if margin == 0.0
+        else (margin_vs_floor + _BOUNDARY_TOL >= margin)
+    )
     if not beat_floor:
         raise GuardError(
             "FLOOR_BASELINE_NOT_BEATEN",

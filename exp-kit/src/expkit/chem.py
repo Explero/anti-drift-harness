@@ -1,4 +1,5 @@
 import math
+import numbers
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -148,19 +149,34 @@ def _smiles_to_bitmask(smiles: str) -> int:
     return mask
 
 
+def _is_bool_like(value: object) -> bool:
+    return isinstance(value, bool) or type(value).__name__ == "bool_"
+
+
 def _coerce_fingerprint(value: object, expected_width: int | None) -> tuple[int, int | None]:
-    if isinstance(value, bool):
-        raise ValueError("fingerprint cannot be bool")  # noqa: TRY004
-    if isinstance(value, int):
-        if value < 0:
+    if _is_bool_like(value):
+        raise ValueError("fingerprint cannot be bool")
+    if isinstance(value, numbers.Integral):
+        ival = int(value)
+        if ival < 0:
             raise ValueError("integer fingerprint bitmask must be >= 0")
-        return value, expected_width
+        if ival == 0:
+            raise GuardError(
+                "INVALID_FINGERPRINT",
+                "all-zero fingerprint is uninformative and disallowed in leakage checks",
+            )
+        return ival, expected_width
     if isinstance(value, (set, frozenset)):
         mask = 0
         for bit in value:
-            if isinstance(bit, bool) or not isinstance(bit, int) or bit < 0:
+            if _is_bool_like(bit) or not isinstance(bit, numbers.Integral) or int(bit) < 0:
                 raise ValueError(f"fingerprint bit index must be non-negative int: {bit!r}")
-            mask |= 1 << bit
+            mask |= 1 << int(bit)
+        if mask == 0:
+            raise GuardError(
+                "INVALID_FINGERPRINT",
+                "all-zero fingerprint is uninformative and disallowed in leakage checks",
+            )
         return mask, expected_width
     if isinstance(value, (str, bytes, bytearray, Mapping)):
         raise ValueError("unsupported fingerprint container type")  # noqa: TRY004
@@ -175,14 +191,19 @@ def _coerce_fingerprint(value: object, expected_width: int | None) -> tuple[int,
         raise ValueError(f"fingerprint length mismatch: {width} != {expected_width}")
     mask = 0
     for idx, bit in enumerate(seq):
-        if isinstance(bit, bool):
-            active = bit
-        elif isinstance(bit, int) and bit in (0, 1):
-            active = bit == 1
+        if _is_bool_like(bit):
+            active = bool(bit)
+        elif isinstance(bit, numbers.Integral) and int(bit) in (0, 1):
+            active = int(bit) == 1
         else:
             raise ValueError(f"binary fingerprint entry must be 0/1/bool, got {bit!r}")
         if active:
             mask |= 1 << idx
+    if mask == 0:
+        raise GuardError(
+            "INVALID_FINGERPRINT",
+            "all-zero fingerprint is uninformative and disallowed in leakage checks",
+        )
     return mask, width
 
 
@@ -196,8 +217,8 @@ def check_split_tanimoto_leakage(
     train_ids: Sequence[object] | None = None,
     eval_ids: Sequence[object] | None = None,
 ) -> dict[str, object]:
-    if isinstance(max_tanimoto, bool) or not isinstance(max_tanimoto, (int, float)):
-        raise ValueError("max_tanimoto must be a finite float in (0, 1)")  # noqa: TRY004
+    if _is_bool_like(max_tanimoto) or not isinstance(max_tanimoto, (int, float)):
+        raise ValueError("max_tanimoto must be a finite float in (0, 1)")
     threshold = float(max_tanimoto)
     if not math.isfinite(threshold) or not 0.0 < threshold < 1.0:
         raise ValueError("max_tanimoto must be a finite float in (0, 1)")
@@ -217,6 +238,13 @@ def check_split_tanimoto_leakage(
     )
     if len(t_ids) != len(train_seq) or len(e_ids) != len(eval_seq):
         raise ValueError("train_ids/eval_ids lengths must match train_items/eval_items")
+    if train_ids is not None and eval_ids is not None:
+        overlap = {str(x).strip() for x in t_ids} & {str(x).strip() for x in e_ids}
+        if overlap:
+            raise GuardError(
+                "SPLIT_TANIMOTO_LEAKAGE",
+                f"overlapping train_ids and eval_ids: {sorted(overlap)[:5]}",
+            )
 
     def resolve_fp(item: object, width: int | None) -> tuple[int, int | None]:
         if fingerprints is not None:
@@ -226,7 +254,13 @@ def check_split_tanimoto_leakage(
         elif fp_fn is not None:
             raw = fp_fn(item)
         elif isinstance(item, str):
-            return _smiles_to_bitmask(item), width
+            mask = _smiles_to_bitmask(item)
+            if mask == 0:
+                raise GuardError(
+                    "INVALID_FINGERPRINT",
+                    f"all-zero fingerprint for SMILES {item!r} is disallowed",
+                )
+            return mask, width
         else:
             raw = item
         return _coerce_fingerprint(raw, width)

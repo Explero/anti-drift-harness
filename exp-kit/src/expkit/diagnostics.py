@@ -1,5 +1,6 @@
-"""Diagnostic diff tables and decision-tree error slice discovery (v2.3)."""
+"""Read-only diagnostic diff tables and decision-tree error slice discovery (v2.3)."""
 
+import html
 import math
 import statistics
 from collections.abc import Sequence
@@ -12,16 +13,80 @@ from .v2_memory import (
     _is_num,
     _read,
     _state,
-    inspect_errors,
     load_predictions,
 )
 
 _ALLOWED_DIFF_SPLITS = frozenset({"dev-diag", "val"})
+_TEST_MANIFEST_KEYS = frozenset(
+    {*_FINAL_SPLITS, *(f"{name}_ids" for name in _FINAL_SPLITS)}
+)
+_DEV_MANIFEST_KEYS = frozenset({"dev-diag", "dev_diag", "dev-diag_ids", "dev_diag_ids"})
+_VAL_MANIFEST_KEYS = frozenset({"val", "val_ids"})
 
 
 def _escape_md_cell(value: object) -> str:
     text = "" if value is None else str(value)
-    return text.replace("\r", " ").replace("\n", " ").replace("|", r"\|")
+    text = html.escape(text, quote=False)
+    text = text.replace("\r", " ").replace("\n", " ").replace("|", r"\|")
+    text = text.replace("![", "!&#91;").replace("](", "&#93;(")
+    return text.replace("`", r"\`")
+
+
+def _normalize_id_list(raw: object, key_name: str) -> set[str]:
+    if not isinstance(raw, list):
+        _fail("MALFORMED_PREDS", f"split_manifest entry {key_name!r} must be a list")
+    out: set[str] = set()
+    for item in raw:
+        norm = str(item).strip()
+        if not norm:
+            _fail("EMPTY_SPLIT_SET", f"blank sample ID in split_manifest[{key_name!r}]")
+        out.add(norm)
+    return out
+
+
+def _extract_split_manifest_sets(
+    split_manifest: object,
+) -> tuple[set[str] | None, set[str] | None, set[str]]:
+    if not isinstance(split_manifest, dict):
+        _fail("MALFORMED_PREDS", "split_manifest.json must be a JSON object")
+    containers: list[dict] = [split_manifest]
+    nested = split_manifest.get("splits")
+    if nested is not None:
+        if not isinstance(nested, dict):
+            _fail("MALFORMED_PREDS", "split_manifest['splits'] must be a JSON object")
+        containers.append(nested)
+
+    dev_sets: list[set[str]] = []
+    val_sets: list[set[str]] = []
+    test_ids: set[str] = set()
+    for mapping in containers:
+        for raw_key, raw_val in mapping.items():
+            if raw_key == "splits":
+                continue
+            key_norm = str(raw_key).strip().casefold()
+            if key_norm in _TEST_MANIFEST_KEYS or (
+                "test" in key_norm and key_norm not in _DEV_MANIFEST_KEYS
+            ) or "holdout" in key_norm:
+                test_ids |= _normalize_id_list(raw_val, str(raw_key))
+            elif key_norm in _DEV_MANIFEST_KEYS:
+                dev_sets.append(_normalize_id_list(raw_val, str(raw_key)))
+            elif key_norm in _VAL_MANIFEST_KEYS:
+                val_sets.append(_normalize_id_list(raw_val, str(raw_key)))
+
+    if len(dev_sets) > 1 and any(s != dev_sets[0] for s in dev_sets[1:]):
+        _fail("MALFORMED_PREDS", "ambiguous dev-diag entries in split_manifest.json")
+    if len(val_sets) > 1 and any(s != val_sets[0] for s in val_sets[1:]):
+        _fail("MALFORMED_PREDS", "ambiguous val entries in split_manifest.json")
+    dev_allowed = dev_sets[0] if dev_sets else None
+    val_allowed = val_sets[0] if val_sets else None
+
+    if dev_allowed and val_allowed:
+        check_id_sets(sorted(dev_allowed), sorted(val_allowed), sorted(test_ids))
+    elif dev_allowed and test_ids and (dev_allowed & test_ids):
+        _fail("TEST_SET_CONTAMINATION", "dev-diag IDs overlap held-out test IDs")
+    elif val_allowed and test_ids and (val_allowed & test_ids):
+        _fail("TEST_SET_CONTAMINATION", "val IDs overlap held-out test IDs")
+    return dev_allowed, val_allowed, test_ids
 
 
 def _load_validated_split(runs, cfg, run_id: str, split: str) -> tuple[dict[str, dict], str]:
@@ -29,27 +94,28 @@ def _load_validated_split(runs, cfg, run_id: str, split: str) -> tuple[dict[str,
     manifest = _read(run_dir / "manifest.json")
     eval_ver = manifest.get("eval_version", cfg.get("eval_version", TAGGER_VERSION))
     rel = "prepare_and_eval/split_manifest.json"
-    split_manifest = _read(run_dir / "code" / rel) or _read(run_dir / rel)
+    code_sp = _read(run_dir / "code" / rel)
+    root_sp = _read(run_dir / rel)
+    split_manifest = code_sp or root_sp
+    dev_allowed: set[str] | None = None
+    val_allowed: set[str] | None = None
     test_ids: set[str] = set()
     if split_manifest:
-        splits = split_manifest.get("splits", split_manifest)
-        ds, vs, ts = splits.get("dev-diag", []), splits.get("val", []), splits.get("test", [])
-        test_ids = set(map(str, ts))
-        if ds and vs:
-            check_id_sets(ds, vs, ts)
-        elif ds and test_ids:
-            check_id_sets(ds, ts, validation_split="test")
+        dev_allowed, val_allowed, test_ids = _extract_split_manifest_sets(split_manifest)
 
     rows = load_predictions(run_dir, manifest.get("python"))
     for row in rows:
+        sid = str(row["sample_id"]).strip()
+        if not sid:
+            _fail("MALFORMED_PREDS", "blank sample_id in predictions")
         sp_norm = str(row.get("split", "")).strip().casefold()
-        if sp_norm in _FINAL_SPLITS or str(row["sample_id"]) in test_ids:
+        if sp_norm in _FINAL_SPLITS or sid in test_ids:
             _fail("FINAL_TEST_FORBIDDEN", "final-test predictions are forbidden")
         if row.get("split") not in {"train", "dev-diag", "val"}:
             _fail("MALFORMED_PREDS", f"invalid split {row.get('split')!r}")
 
-    dev_ids = [str(row["sample_id"]) for row in rows if row["split"] == "dev-diag"]
-    val_ids = [str(row["sample_id"]) for row in rows if row["split"] == "val"]
+    dev_ids = [str(row["sample_id"]).strip() for row in rows if row["split"] == "dev-diag"]
+    val_ids = [str(row["sample_id"]).strip() for row in rows if row["split"] == "val"]
     if dev_ids and val_ids:
         check_id_sets(dev_ids, val_ids)
 
@@ -58,16 +124,25 @@ def _load_validated_split(runs, cfg, run_id: str, split: str) -> tuple[dict[str,
         for row in rows
         if row.get("split") == split and (split != "dev-diag" or row.get("hard_slice", True))
     ]
+    if split == "dev-diag" and len(selected) < 150:
+        _fail("BLOCKED_INSUFFICIENT_DEV_DIAG", f"BLOCKED: n_hard_dev={len(selected)} < 150")
     if not selected:
         _fail("MALFORMED_PREDS", f"no prediction rows found for split {split!r} in run {run_id}")
 
+    allowed_for_split = dev_allowed if split == "dev-diag" else val_allowed
     by_id: dict[str, dict] = {}
     for row in selected:
-        sid = str(row["sample_id"])
+        sid = str(row["sample_id"]).strip()
         if sid in by_id:
             _fail("MALFORMED_PREDS", f"duplicate sample_id {sid!r} in run {run_id}")
+        if allowed_for_split is not None and sid not in allowed_for_split:
+            _fail(
+                "FINAL_TEST_FORBIDDEN",
+                f"sample_id {sid!r} is not listed in split_manifest[{split!r}]",
+            )
         if not (_is_num(row["y_true"]) and _is_num(row["y_pred"])):
             _fail("MALFORMED_PREDS", f"non-finite prediction values for sample_id {sid!r}")
+        row["sample_id"] = sid
         by_id[sid] = row
     return by_id, eval_ver
 
@@ -121,14 +196,7 @@ def build_error_diff_table(
     if split_norm not in _ALLOWED_DIFF_SPLITS:
         _fail("MALFORMED_PREDS", f"diff table only supports dev-diag or val, got {split!r}")
 
-    receipt_sha = None
-    if split_norm == "dev-diag":
-        receipt = inspect_errors(
-            project, run_id, compare_to=compare_to, runs_root=runs_root, records_root=records_root
-        )
-        receipt_sha = receipt["receipt_sha"]
-
-    runs, _, cfg, *_ = _state(project, runs_root, records_root)
+    runs, records, cfg, *_ = _state(project, runs_root, records_root)
     new_rows, new_ver = _load_validated_split(runs, cfg, run_id, split_norm)
     old_rows, old_ver = _load_validated_split(runs, cfg, compare_to, split_norm)
     if new_ver != old_ver:
@@ -181,8 +249,15 @@ def build_error_diff_table(
         key=lambda d: (d["delta_err"], d["sample_id"]),
     )[:top_k]
 
+    existing_receipt = _read(records / "error_receipts" / f"{run_id}.json")
+    receipt_sha = (
+        existing_receipt.get("receipt_sha") if isinstance(existing_receipt, dict) else None
+    )
+
+    safe_run = _escape_md_cell(run_id)
+    safe_base = _escape_md_cell(compare_to)
     md_lines = [
-        f"## Error Diff Table: {run_id} vs {compare_to} (split={split_norm}, n={len(diffs)})",
+        f"## Error Diff Table: {safe_run} vs {safe_base} (split={split_norm}, n={len(diffs)})",
         "",
         *_render_diff_table(f"Top-{top_k} Regressions (old right -> new wrong)", regressions),
         "",
@@ -285,9 +360,9 @@ def discover_error_slices(
             )
             return
         fname = names[int(t.feature[node])]
-        thresh = float(t.threshold[node])
-        walk(left, [*clauses, f"{fname} <= {thresh:.4g}"])
-        walk(right, [*clauses, f"{fname} > {thresh:.4g}"])
+        thresh = repr(float(t.threshold[node]))
+        walk(left, [*clauses, f"{fname} <= {thresh}"])
+        walk(right, [*clauses, f"{fname} > {thresh}"])
 
     walk(0, [])
     slices.sort(key=lambda item: (-item["mean_error"], -item["n"], item["rule"]))

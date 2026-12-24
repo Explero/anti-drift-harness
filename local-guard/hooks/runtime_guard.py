@@ -403,11 +403,47 @@ def _git_branch(start: Path) -> str | None:
     return head[16:].strip() if head.startswith("ref: refs/heads/") else None
 
 
+def _normalize_win_name(name: str) -> str:
+    return name.split(":", 1)[0].rstrip(". ").lower()
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 def _is_locked_contract(path: Path) -> bool:
-    if path.name.lower() != "contract.json" or not path.is_file():
+    norm_name = _normalize_win_name(path.name)
+    if norm_name != "contract.json":
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return False
+        if _normalize_win_name(resolved.name) != "contract.json":
+            return False
+        candidate = resolved
+    else:
+        canonical = path.parent / "contract.json"
+        if path.name != "contract.json" and canonical.is_file():
+            candidate = canonical
+        elif path.is_file():
+            candidate = path
+        elif canonical.is_file():
+            candidate = canonical
+        else:
+            return False
+    if not candidate.is_file():
         return False
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(candidate.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return True
     if not isinstance(data, dict):
@@ -744,12 +780,12 @@ def _token_matches_git_internal(tok: str) -> bool:
 
 def _is_git_internal_path(p: Path) -> bool:
     def _matches(path_obj: Path) -> bool:
-        parts = [part.rstrip(". ").lower() for part in path_obj.parts]
+        parts = [_normalize_win_name(part) for part in path_obj.parts]
         if ".git" in parts:
             return True
         if any(part != "*" and any(ch in part for ch in "*?[") and fnmatch.fnmatchcase(".git", part) for part in parts):
             return True
-        if path_obj.name.rstrip(". ").lower() == ".gitconfig":
+        if _normalize_win_name(path_obj.name) == ".gitconfig":
             return True
         return len(parts) >= 3 and tuple(parts[-3:]) == (".config", "git", "config")
 
@@ -1560,7 +1596,7 @@ def _handle_pre_tool_use(payload: dict) -> dict:
             if os.environ.get("HUMAN_CONTRACT_UNLOCK") != "1" and (
                 _is_locked_contract(target_path)
                 or (
-                    target_path.name.lower() == "update_contract_status.py"
+                    _normalize_win_name(target_path.name) == "update_contract_status.py"
                     and (
                         target_path.resolve().parent in _trusted_hook_dirs()
                         or _is_locked_contract((_find_git_root(target_path.parent) or base_cwd) / "contract.json")

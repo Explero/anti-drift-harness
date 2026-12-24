@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -252,6 +253,11 @@ def _run_smoke_cmd(cmd: str, cwd: Path, timeout: int = 15) -> tuple[int, str]:
     return proc.returncode, msg
 
 
+_WIN_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+
+
 def _is_link_or_reparse(path: Path) -> bool:
     if path.is_symlink():
         return True
@@ -265,6 +271,22 @@ def _is_link_or_reparse(path: Path) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
+def _parse_json_obj_no_dups(raw: str, label: str) -> tuple[dict | None, str | None]:
+    def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        data = json.loads(raw.lstrip("\ufeff"), object_pairs_hook=_no_dup_pairs)
+    except ValueError as exc:
+        return None, f"invalid JSON in {label}: {exc}"
+    return (data, None) if isinstance(data, dict) else (None, f"{label} must be a JSON object")
+
+
 def _safe_manifest_entry_path(raw: object) -> tuple[str | None, str | None]:
     if not isinstance(raw, str) or not raw.strip():
         return None, "manifest entry path must be a non-empty string"
@@ -272,13 +294,25 @@ def _safe_manifest_entry_path(raw: object) -> tuple[str | None, str | None]:
         return None, f"manifest entry path contains control character: {raw!r}"
     if raw != raw.strip():
         return None, f"manifest entry path has leading/trailing whitespace: {raw!r}"
+    if ":" in raw:
+        return None, f"manifest entry path contains forbidden colon: {raw!r}"
     norm = raw.replace("\\", "/")
-    if norm.startswith(("/", "-")) or norm.endswith("/"):
+    if norm.startswith(("/", "-")) or norm.endswith("/") or "//" in norm:
         return None, f"manifest entry path is unsafe: {raw!r}"
     while norm.startswith("./"):
         norm = norm[2:]
-    if not norm or "//" in norm or ":" in norm.split("/", 1)[0]:
+    if not norm or norm.startswith(("/", "-")) or "//" in norm:
         return None, f"manifest entry path is unsafe: {raw!r}"
+    parts = norm.split("/")
+    for part in parts:
+        if (
+            not part
+            or part in {".", ".."}
+            or part != part.strip()
+            or part.endswith(".")
+            or part.split(".", 1)[0].lower() in _WIN_RESERVED_NAMES
+        ):
+            return None, f"manifest entry path segment is unsafe: {raw!r}"
     p = Path(norm)
     if p.is_absolute() or any(part in {"", ".", ".."} for part in p.parts):
         return None, f"manifest entry path is unsafe: {raw!r}"
@@ -291,9 +325,9 @@ def _parse_data_manifest(raw_bytes: bytes, manifest_rel: str) -> tuple[list[tupl
     except UnicodeDecodeError as exc:
         return [], "BASELINE_CONTRACT_DRIFT", f"data_manifest '{manifest_rel}' is not valid UTF-8: {exc}"
     entries: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    seen_cf: set[str] = set()
     if manifest_rel.lower().endswith(".json"):
-        obj, err = _parse_json_obj(text, manifest_rel)
+        obj, err = _parse_json_obj_no_dups(text, manifest_rel)
         if err or obj is None:
             return [], "BASELINE_CONTRACT_DRIFT", err or "invalid JSON data_manifest"
         if set(obj.keys()) == {"files"} and isinstance(obj["files"], list):
@@ -306,9 +340,9 @@ def _parse_data_manifest(raw_bytes: bytes, manifest_rel: str) -> tuple[list[tupl
                 digest = item["sha256"]
                 if not isinstance(digest, str) or not HEX64_RE.fullmatch(digest):
                     return [], "BASELINE_CONTRACT_DRIFT", f"invalid sha256 digest for {norm}"
-                if norm in seen:
+                if norm.casefold() in seen_cf:
                     return [], "BASELINE_CONTRACT_DRIFT", f"duplicate path in data_manifest: {norm}"
-                seen.add(norm)
+                seen_cf.add(norm.casefold())
                 entries.append((norm, digest.lower()))
         else:
             for raw_path, digest in obj.items():
@@ -317,14 +351,13 @@ def _parse_data_manifest(raw_bytes: bytes, manifest_rel: str) -> tuple[list[tupl
                     return [], "DATA_MANIFEST_UNSAFE_PATH", perr or "unsafe manifest path"
                 if not isinstance(digest, str) or not HEX64_RE.fullmatch(digest):
                     return [], "BASELINE_CONTRACT_DRIFT", f"invalid sha256 digest for {norm}"
-                if norm in seen:
+                if norm.casefold() in seen_cf:
                     return [], "BASELINE_CONTRACT_DRIFT", f"duplicate path in data_manifest: {norm}"
-                seen.add(norm)
+                seen_cf.add(norm.casefold())
                 entries.append((norm, digest.lower()))
     else:
         for line_no, raw_line in enumerate(text.split("\n"), start=1):
-            if raw_line.endswith("\r"):
-                raw_line = raw_line[:-1]
+            raw_line = raw_line.removesuffix("\r")
             if "\r" in raw_line:
                 return [], "BASELINE_CONTRACT_DRIFT", f"bare CR in data_manifest line {line_no}"
             stripped = raw_line.strip()
@@ -337,35 +370,105 @@ def _parse_data_manifest(raw_bytes: bytes, manifest_rel: str) -> tuple[list[tupl
             norm, perr = _safe_manifest_entry_path(raw_path)
             if perr or norm is None:
                 return [], "DATA_MANIFEST_UNSAFE_PATH", perr or "unsafe manifest path"
-            if norm in seen:
+            if norm.casefold() in seen_cf:
                 return [], "BASELINE_CONTRACT_DRIFT", f"duplicate path in data_manifest: {norm}"
-            seen.add(norm)
+            seen_cf.add(norm.casefold())
             entries.append((norm, digest))
     if not entries:
         return [], "BASELINE_CONTRACT_DRIFT", f"data_manifest '{manifest_rel}' must declare at least one file"
     return entries, None, None
 
 
-def _sha256_file_bytes(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+def _open_and_hash_safe(root_resolved: Path, rel: str) -> tuple[str | None, tuple[int, int] | None, str | None, str | None]:
+    parts = Path(rel).parts
+    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        cur_fd = None
+        file_fd = None
+        try:
+            cur_fd = os.open(str(root_resolved), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            for part in parts[:-1]:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+            file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = None
+            st_fd = os.fstat(file_fd)
+            if not stat.S_ISREG(st_fd.st_mode):
+                os.close(file_fd)
+                return None, None, "DATA_MANIFEST_MISSING", f"data_manifest entry is not a regular file: {rel}"
+            h = hashlib.sha256()
+            with os.fdopen(file_fd, "rb") as fh:
+                file_fd = None
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest(), (int(st_fd.st_dev), int(st_fd.st_ino)), None, None
+        except FileNotFoundError:
+            return None, None, "DATA_MANIFEST_MISSING", f"data_manifest file missing: {rel}"
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.ENOTDIR}:
+                return None, None, "DATA_MANIFEST_UNSAFE_PATH", f"symlink/unsafe component in data_manifest path: {rel}"
+            return None, None, "DATA_MANIFEST_MISSING", f"cannot open data_manifest file {rel}: {exc}"
+        finally:
+            if cur_fd is not None:
+                os.close(cur_fd)
+            if file_fd is not None:
+                os.close(file_fd)
+
+    cur = root_resolved
+    for part in parts:
+        cur = cur / part
+        if _is_link_or_reparse(cur):
+            return None, None, "DATA_MANIFEST_UNSAFE_PATH", f"symlink/reparse point disallowed in data_manifest path: {rel}"
+    try:
+        st_lstat = os.lstat(cur)
+    except FileNotFoundError:
+        return None, None, "DATA_MANIFEST_MISSING", f"data_manifest file missing: {rel}"
+    except OSError as exc:
+        return None, None, "DATA_MANIFEST_MISSING", f"cannot stat data_manifest file {rel}: {exc}"
+    if not stat.S_ISREG(st_lstat.st_mode):
+        return None, None, "DATA_MANIFEST_MISSING", f"data_manifest entry is not a regular file: {rel}"
+    try:
+        resolved = cur.resolve()
+    except OSError as exc:
+        return None, None, "DATA_MANIFEST_UNSAFE_PATH", f"cannot resolve data_manifest file {rel}: {exc}"
+    if not resolved.is_relative_to(root_resolved):
+        return None, None, "DATA_MANIFEST_UNSAFE_PATH", f"data_manifest path escapes root: {rel}"
+    file_fd = None
+    try:
+        file_fd = os.open(str(cur), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        st_fd = os.fstat(file_fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            return None, None, "DATA_MANIFEST_MISSING", f"data_manifest entry is not a regular file: {rel}"
+        if (st_fd.st_dev, st_fd.st_ino) != (st_lstat.st_dev, st_lstat.st_ino) or _is_link_or_reparse(cur):
+            return None, None, "DATA_MANIFEST_UNSAFE_PATH", f"file identity changed during open (TOCTOU): {rel}"
+        h = hashlib.sha256()
+        with os.fdopen(file_fd, "rb") as fh:
+            file_fd = None
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest(), (int(st_fd.st_dev), int(st_fd.st_ino)), None, None
+    except OSError as exc:
+        return None, None, "DATA_MANIFEST_MISSING", f"cannot read data_manifest file {rel}: {exc}"
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
 
 
 def _verify_data_manifest(
     repo: Path, sha: str, raw_manifest: object, frozen: list[str], data_root: str | Path | None = None
 ) -> tuple[int, str | None, str | None]:
-    dm_list, dm_err = _safe_rel_paths([raw_manifest], "data_manifest")
-    if dm_err or not dm_list:
-        return 0, "BASELINE_CONTRACT_DRIFT", dm_err or "invalid data_manifest path"
-    dm_rel = dm_list[0].rstrip("/")
-    if not dm_rel or dm_rel.lower() == "contract.json":
-        return 0, "BASELINE_CONTRACT_DRIFT", f"invalid data_manifest path '{raw_manifest}'"
+    dm_rel, dm_err = _safe_manifest_entry_path(raw_manifest)
+    if dm_err or not dm_rel or dm_rel.lower() == "contract.json":
+        return 0, "BASELINE_CONTRACT_DRIFT", dm_err or f"invalid data_manifest path '{raw_manifest}'"
     non_contract = [p.rstrip("/") for p in frozen if p.rstrip("/").lower() != "contract.json"]
     if not any(dm_rel == px or dm_rel.startswith(px + "/") for px in non_contract):
         return 0, "BASELINE_CONTRACT_DRIFT", f"data_manifest '{dm_rel}' must be covered by frozen_paths"
@@ -381,37 +484,30 @@ def _verify_data_manifest(
     if p_code:
         return 0, p_code, p_err
 
-    env_root = os.environ.get("BASELINE_DATA_ROOT")
-    chosen_root = data_root if data_root is not None else (env_root if env_root else repo)
+    if data_root is not None:
+        if not str(data_root).strip():
+            return 0, "DATA_MANIFEST_MISSING", "explicit data_root must not be empty"
+        chosen_root: str | Path = data_root
+    elif "BASELINE_DATA_ROOT" in os.environ:
+        env_root = os.environ["BASELINE_DATA_ROOT"]
+        if not env_root.strip():
+            return 0, "DATA_MANIFEST_MISSING", "BASELINE_DATA_ROOT must not be empty"
+        chosen_root = env_root
+    else:
+        chosen_root = repo
     root_path = Path(chosen_root)
     if not root_path.exists() or not root_path.is_dir():
         return 0, "DATA_MANIFEST_MISSING", f"data_root does not exist or is not a directory: {chosen_root}"
     root_resolved = root_path.resolve()
 
+    seen_identities: set[tuple[int, int]] = set()
     for rel, expected_sha in entries:
-        cur = root_resolved
-        for part in Path(rel).parts:
-            cur = cur / part
-            if _is_link_or_reparse(cur):
-                return 0, "DATA_MANIFEST_UNSAFE_PATH", f"symlink/reparse point disallowed in data_manifest path: {rel}"
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError:
-            return 0, "DATA_MANIFEST_MISSING", f"data_manifest file missing: {rel}"
-        except OSError as exc:
-            return 0, "DATA_MANIFEST_MISSING", f"cannot stat data_manifest file {rel}: {exc}"
-        if not stat.S_ISREG(st.st_mode):
-            return 0, "DATA_MANIFEST_MISSING", f"data_manifest entry is not a regular file: {rel}"
-        try:
-            resolved = cur.resolve()
-        except OSError as exc:
-            return 0, "DATA_MANIFEST_UNSAFE_PATH", f"cannot resolve data_manifest file {rel}: {exc}"
-        if not resolved.is_relative_to(root_resolved):
-            return 0, "DATA_MANIFEST_UNSAFE_PATH", f"data_manifest path escapes root: {rel}"
-        try:
-            actual_sha = _sha256_file_bytes(resolved)
-        except OSError as exc:
-            return 0, "DATA_MANIFEST_MISSING", f"cannot read data_manifest file {rel}: {exc}"
+        actual_sha, ident, err_code, err_msg = _open_and_hash_safe(root_resolved, rel)
+        if err_code or actual_sha is None or ident is None:
+            return 0, err_code or "DATA_MANIFEST_MISSING", err_msg or f"failed verifying {rel}"
+        if ident in seen_identities:
+            return 0, "BASELINE_CONTRACT_DRIFT", f"duplicate underlying file identity in data_manifest: {rel}"
+        seen_identities.add(ident)
         if actual_sha != expected_sha:
             return 0, "DATA_MANIFEST_MISMATCH", f"sha256 mismatch for {rel}: expected {expected_sha[:12]}, got {actual_sha[:12]}"
     return len(entries), None, None

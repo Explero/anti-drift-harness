@@ -75,7 +75,7 @@ if [ "$1" = "prepared" ]; then
                 git rev-parse -q --verify "$trunk_ref" >/dev/null 2>&1 || continue
                 git show "$trunk_ref:contract.json" 2>/dev/null | python3 -c '
 import json, sys
-protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "target_slices", "data_manifest")
+protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest")
 try: value = json.load(sys.stdin)
 except Exception: raise SystemExit(1)
 raise SystemExit(0 if isinstance(value, dict) and (value.get("locked") is True or (value.get("locked") is not False and any(k in value for k in protected))) else 1)
@@ -89,7 +89,7 @@ def eq(a, b):
     if isinstance(a, list): return len(a) == len(b) and all(eq(x, y) for x, y in zip(a, b))
     return a == b
 before=json.load(sys.stdin); new=sys.argv[1:][0]
-protected=("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "target_slices", "data_manifest")
+protected=("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest")
 try: after=json.loads(subprocess.run(["git","show",new+":contract.json"],check=True,capture_output=True,text=True).stdout)
 except Exception: print("BLOCKED BY REFERENCE-TRANSACTION: locked contract deleted or invalid",file=sys.stderr); raise SystemExit(1)
 if not isinstance(after,dict) or any((k in before)!=(k in after) or (k in before and not eq(before[k],after[k])) for k in protected) or (before.get("locked") is True and after.get("locked") is not True):
@@ -120,7 +120,7 @@ def eq(a, b):
 raw = sys.stdin.read()
 if not raw:
     raise SystemExit(0)
-protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "target_slices", "data_manifest")
+protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest")
 try:
     before = json.loads(raw)
 except Exception:
@@ -164,7 +164,7 @@ try:
     before = json.loads(raw)
 except Exception:
     raise SystemExit(0)
-protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "target_slices", "data_manifest")
+protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest")
 locked = isinstance(before, dict) and (before.get("locked") is True or
     (before.get("locked") is not False and any(k in before for k in protected)))
 if not locked:
@@ -225,7 +225,7 @@ def eq(a, b):
     if isinstance(a, dict): return a.keys() == b.keys() and all(eq(a[k], b[k]) for k in a)
     if isinstance(a, list): return len(a) == len(b) and all(eq(x, y) for x, y in zip(a, b))
     return a == b
-protected = ('claim_id', 'core_e2e_goal', 'domain_redlines', 'min_clusters', 'alpha', 'target_slices', 'data_manifest')
+protected = ('claim_id', 'core_e2e_goal', 'domain_redlines', 'min_clusters', 'alpha', 'frozen_paths', 'target_slices', 'data_manifest')
 head_exists, stage_exists = map(int, sys.argv[1:3])
 trunk_dir = Path(sys.argv[3])
 paths = sys.argv[4:]

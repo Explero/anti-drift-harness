@@ -70,8 +70,13 @@ def validate_python(python):
 def validate_contract(root, options, config):
     if options.stage != "confirmatory":
         return None
-    return validate_contract_gate(root, claim=options.claim, config_path=config,
-                                  command=options.command)
+    return validate_contract_gate(
+        root,
+        claim=options.claim,
+        config_path=config,
+        command=options.command,
+        verify_manifest_data=True,
+    )
 
 
 def launch(options):
@@ -271,6 +276,12 @@ def launch(options):
         check=False,
     )
     gpu = [line.strip() for line in gpu_result.stdout.splitlines()] or None
+    contract_path = root / "contract.json"
+    contract_sha = (
+        hashlib.sha256(contract_path.read_bytes()).hexdigest()
+        if contract_path.is_file()
+        else None
+    )
     manifest = {
         **provenance,
         "hyp_type": hyp_type,
@@ -282,6 +293,7 @@ def launch(options):
         "stage": options.stage,
         "launched_by_agent": launched_by_agent,
         "claim_id": options.claim,
+        "contract_sha256": contract_sha,
         "repo_path": str(Path.cwd()),
         "git_branch": git("branch", "--show-current") or None,
         "git_sha": git_sha,
