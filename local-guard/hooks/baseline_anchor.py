@@ -10,18 +10,21 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 
 PROTECTED_KEYS = (
     "claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha",
     "target_slices", "data_manifest", "ablation_policy",
-    "locked", "frozen_paths", "core_paths", "smoke_cmd", "require_signed_tag",
+    "locked", "frozen_paths", "core_paths", "smoke_cmd", "smoke_import_pkg", "require_signed_tag",
 )
+GIT_COMMAND = ["git", "-c", "core.hooksPath=/dev/null", "--no-replace-objects"]
 BASELINE_TAG_RE = re.compile(r"^baseline/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64}) ([ *])(.+)$")
@@ -30,7 +33,7 @@ SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64}) ([ *])(.+)$")
 def _git(repo: Path, *args: str) -> tuple[int, str, str]:
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
     p = subprocess.run(
-        ["git", "--no-replace-objects", *args],
+        [*GIT_COMMAND, *args],
         cwd=repo, text=True, capture_output=True, encoding="utf-8", errors="replace", env=env, check=False,
     )
     return p.returncode, p.stdout.strip(), p.stderr.strip()
@@ -38,7 +41,7 @@ def _git(repo: Path, *args: str) -> tuple[int, str, str]:
 
 def _git_bytes(repo: Path, *args: str) -> tuple[int, bytes, bytes]:
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
-    p = subprocess.run(["git", "--no-replace-objects", *args], cwd=repo, capture_output=True, env=env, check=False)
+    p = subprocess.run([*GIT_COMMAND, *args], cwd=repo, capture_output=True, env=env, check=False)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -79,6 +82,33 @@ def _safe_rel_paths(items: object, field: str) -> tuple[list[str], str | None]:
             return [], f"{field} contains unsafe path '{raw}'"
         cleaned.append(norm)
     return cleaned, None
+
+
+def _validate_contract(contract: dict) -> str | None:
+    for key in ("locked", "passes", "require_signed_tag"):
+        if key in contract and not isinstance(contract[key], bool):
+            return f"{key} must be boolean"
+    for key in ("core_paths", "frozen_paths"):
+        _, error = _safe_rel_paths(contract.get(key), key)
+        if error:
+            return error
+    if "smoke_cmd" in contract and not isinstance(contract["smoke_cmd"], str):
+        return "smoke_cmd must be a string"
+    if "smoke_import_pkg" in contract and (
+        not isinstance(contract["smoke_import_pkg"], str)
+        or not all(part.isidentifier() for part in contract["smoke_import_pkg"].split("."))
+    ):
+        return "smoke_import_pkg must be a Python module name"
+    return None
+
+
+def _exploration() -> dict:
+    return {
+        "ok": True, "status": "EXPLORATION", "tag": None, "commit": None,
+        "anchor_line": "Anchor: NONE (exploration)", "core_e2e_goal": None, "domain_redlines": None,
+        "frozen_paths": [], "core_paths": [], "effort_warning": None,
+        "data_manifest_checked": 0, "probe": "none", "error": None,
+    }
 
 
 def _strict_json_equal(a: object, b: object) -> bool:
@@ -231,24 +261,97 @@ def _core_effort_warning(repo: Path, base_sha: str, tag: str, core_paths: list[s
     return None
 
 
-def _run_smoke_cmd(cmd: str, cwd: Path, timeout: int = 15) -> tuple[int, str]:
-    with tempfile.TemporaryDirectory(prefix="anchor_pycache_") as cache_dir:
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": cache_dir}
-        proc = subprocess.Popen(
-            cmd, cwd=cwd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", env=env,
-        )
+def _run_process_tree(cmd, *, cwd: Path, env: dict, timeout: float, shell: bool = False) -> subprocess.CompletedProcess:
+    with subprocess.Popen(
+        cmd, cwd=cwd, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env, start_new_session=os.name != "nt",
+    ) as proc:
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False)
-            else:
+            try:
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                        capture_output=True, check=False, timeout=2,
+                    )
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if proc.poll() is None:
                 proc.kill()
-            proc.communicate()
+            try:
+                proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def _run_smoke_cmd(
+    cmd: str, cwd: Path, timeout: int = 15, *, import_packages: tuple[str, ...] = (),
+) -> tuple[int, str]:
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryDirectory(prefix="anchor_pycache_") as cache_dir:
+        search_path = [str(cwd / "src"), str(cwd)]
+        if inherited := os.environ.get("PYTHONPATH"):
+            search_path.append(inherited)
+        env = {
+            **os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": cache_dir,
+            "PYTHONPATH": os.pathsep.join(search_path),
+        }
+        try:
+            if import_packages:
+                precheck = _run_process_tree(
+                    [sys.executable, "-B", "-c", _IMPORT_CHECK, *import_packages],
+                    cwd=cwd, env=env, timeout=min(5, timeout),
+                )
+                # Require completion as well as exit 0, since module initialization can exit early.
+                if precheck.returncode != 0 or precheck.stdout.splitlines()[-1:] != [b"LOCAL_IMPORT_OK"]:
+                    detail = precheck.stderr.decode("utf-8", errors="replace").strip()
+                    return 1, f"smoke import check failed: {detail or import_packages}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return -1, f"smoke_cmd timed out ({timeout}s): {cmd}"
+            proc = _run_process_tree(cmd, cwd=cwd, env=env, timeout=remaining, shell=True)
+        except subprocess.TimeoutExpired:
             return -1, f"smoke_cmd timed out ({timeout}s): {cmd}"
-    msg = (err.strip() or out.strip() or f"exit={proc.returncode}").splitlines()[-1][:160]
+    output = (proc.stderr.strip() or proc.stdout.strip()).decode("utf-8", errors="replace")
+    msg = (output or f"exit={proc.returncode}").splitlines()[-1][:160]
     return proc.returncode, msg
+
+
+_IMPORT_CHECK = """
+import importlib
+import sys
+from pathlib import Path
+
+repo = Path.cwd().resolve()
+for name in sys.argv[1:]:
+    origin = getattr(importlib.import_module(name), "__file__", None)
+    if not origin or not Path(origin).resolve().is_relative_to(repo):
+        raise ImportError(f"{name} resolved outside {repo}: {origin}")
+print("LOCAL_IMPORT_OK")
+"""
+
+
+def _smoke_import_packages(repo: Path, contract: dict, cmd: str) -> tuple[str, ...]:
+    if name := contract.get("smoke_import_pkg"):
+        return (name,)
+    src = repo / "src"
+    if not src.is_dir():
+        return ()
+    inherited = {
+        Path(path).resolve() for path in os.environ.get("PYTHONPATH", "").split(os.pathsep) if path
+    } - {repo, src}
+    return tuple(
+        pkg.name for pkg in sorted(src.iterdir())
+        if (pkg / "__init__.py").is_file() and (
+            re.search(rf"\b{re.escape(pkg.name)}\b", cmd)
+            or any((entry / pkg.name / "__init__.py").is_file() or (entry / f"{pkg.name}.py").is_file() for entry in inherited)
+        )
+    )
 
 
 _WIN_RESERVED_RE = re.compile(
@@ -597,7 +700,12 @@ def verify_baseline_anchor(
     run_smoke: bool = True,
     require_signed: bool = False,
     data_root: str | Path | None = None,
+    timeout: int = 15,
+    *,
+    integration_base: str | None = None,
 ) -> dict:
+    if timeout <= 0:
+        raise ValueError("timeout must be positive")
     repo = Path(repo_dir).resolve()
     if _git(repo, "rev-parse", "--is-inside-work-tree")[:2] != (0, "true"):
         if require_signed or tag:
@@ -643,59 +751,86 @@ def verify_baseline_anchor(
             return _fail("BASELINE_FORKED", f"HEAD does not descend from any baseline/* tag (found {all_tags[0]})", all_tags[0])
         if require_signed or cfg_sig:
             return _fail("BASELINE_TAG_MISSING", "signing required but no baseline/* tag exists in repo")
-        return {
-            "ok": True, "status": "EXPLORATION", "tag": None, "commit": None,
-            "anchor_line": "Anchor: NONE (exploration)", "core_e2e_goal": None, "domain_redlines": None,
-            "frozen_paths": [], "core_paths": [], "effort_warning": None,
-            "data_manifest_checked": 0, "probe": "none", "error": None,
-        }
+        base_ref = integration_base or "HEAD"
+        rc, sha, err = _git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
+        if rc != 0:
+            if integration_base or (repo / "contract.json").exists() or _is_link_or_reparse(repo / "contract.json"):
+                return _fail("BASELINE_GIT_ERROR", f"cannot resolve {base_ref}: {err}")
+            return _exploration()
+        rc, entry, err = _git(repo, "ls-tree", sha, "--", "contract.json")
+        if rc != 0:
+            return _fail("BASELINE_GIT_ERROR", f"cannot inspect {base_ref}:contract.json: {err}")
+        tag_c = None
+        if entry:
+            if not entry.startswith(("100644 blob ", "100755 blob ")):
+                return _fail("BASELINE_CONTRACT_DRIFT", f"{base_ref}:contract.json must be a regular file", commit=sha)
+            rc, raw_base, err = _git(repo, "show", f"{sha}:contract.json")
+            if rc != 0:
+                return _fail("BASELINE_CONTRACT_DRIFT", f"cannot read {base_ref}:contract.json: {err}", commit=sha)
+            tag_c, parse_error = _parse_json_obj(raw_base, f"{sha}:contract.json")
+            if parse_error or tag_c is None:
+                return _fail("BASELINE_CONTRACT_DRIFT", parse_error or "invalid committed contract", commit=sha)
+        elif integration_base:
+            return _fail("BASELINE_CONTRACT_DRIFT", f"missing {base_ref}:contract.json", commit=sha)
+        full_ref = base_ref
+    else:
+        full_ref = f"refs/tags/{active_tag}"
+        rc, sha, err = _git(repo, "rev-parse", "--verify", f"{full_ref}^{{commit}}")
+        if rc != 0 or not sha:
+            return _fail("BASELINE_TAG_MISSING", f"cannot peel {full_ref}^{{commit}}: {err or 'not found'}", active_tag)
+        if _git(repo, "merge-base", "--is-ancestor", sha, "HEAD")[0] != 0:
+            return _fail("BASELINE_FORKED", f"HEAD does not descend from {active_tag}@{sha[:7]}", active_tag, sha)
 
-    full_ref = f"refs/tags/{active_tag}"
-    rc, sha, err = _git(repo, "rev-parse", "--verify", f"{full_ref}^{{commit}}")
-    if rc != 0 or not sha:
-        return _fail("BASELINE_TAG_MISSING", f"cannot peel {full_ref}^{{commit}}: {err or 'not found'}", active_tag)
-    if _git(repo, "merge-base", "--is-ancestor", sha, "HEAD")[0] != 0:
-        return _fail("BASELINE_FORKED", f"HEAD does not descend from {active_tag}@{sha[:7]}", active_tag, sha)
+        # Anti-rollback: if a newer tag under the same prefix exists and is NOT merged into HEAD, reject rollback.
+        prefix = _tag_prefix(active_tag)
+        unmerged_same = [t for t in all_tags if _tag_prefix(t) == prefix and t not in merged_tags]
+        if unmerged_same and any(_tag_requires_signing(repo, t) for t in unmerged_same):
+            return _fail("BASELINE_ROLLBACK", f"newer signed-policy tag {unmerged_same[0]} exists outside HEAD history", active_tag, sha)
 
-    # Anti-rollback: if a newer tag under the same prefix exists and is NOT merged into HEAD, reject rollback.
-    prefix = _tag_prefix(active_tag)
-    unmerged_same = [t for t in all_tags if _tag_prefix(t) == prefix and t not in merged_tags]
-    if unmerged_same and any(_tag_requires_signing(repo, t) for t in unmerged_same):
-        return _fail("BASELINE_ROLLBACK", f"newer signed-policy tag {unmerged_same[0]} exists outside HEAD history", active_tag, sha)
+        show_rc, raw_tag, show_err = _git(repo, "show", f"{full_ref}:contract.json")
+        if show_rc != 0:
+            return _fail("BASELINE_CONTRACT_DRIFT", f"missing {full_ref}:contract.json: {show_err}", active_tag, sha)
+        tag_c, terr = _parse_json_obj(raw_tag, f"{full_ref}:contract.json")
+        if terr or tag_c is None:
+            return _fail("BASELINE_CONTRACT_DRIFT", terr or "invalid tag contract", active_tag, sha)
+        if "require_signed_tag" in tag_c and not isinstance(tag_c["require_signed_tag"], bool):
+            return _fail("BASELINE_CONTRACT_DRIFT", "require_signed_tag must be boolean", active_tag, sha)
 
-    show_rc, raw_tag, show_err = _git(repo, "show", f"{full_ref}:contract.json")
-    if show_rc != 0:
-        return _fail("BASELINE_CONTRACT_DRIFT", f"missing {full_ref}:contract.json: {show_err}", active_tag, sha)
-    tag_c, terr = _parse_json_obj(raw_tag, f"{full_ref}:contract.json")
-    if terr or tag_c is None:
-        return _fail("BASELINE_CONTRACT_DRIFT", terr or "invalid tag contract", active_tag, sha)
-    if "require_signed_tag" in tag_c and not isinstance(tag_c["require_signed_tag"], bool):
-        return _fail("BASELINE_CONTRACT_DRIFT", "require_signed_tag must be boolean", active_tag, sha)
-
-    ratchet_sig = any(_tag_requires_signing(repo, t) for t in all_tags if _tag_prefix(t) == prefix)
-    must_sign = require_signed or cfg_sig or (tag_c.get("require_signed_tag") is True) or ratchet_sig
-    if must_sign:
-        vrc, _, verr = _git(repo, "verify-tag", full_ref)
-        if vrc != 0:
-            return _fail("BASELINE_TAG_UNSIGNED", f"signature verification failed for {full_ref}: {verr or 'unsigned'}", active_tag, sha)
+        ratchet_sig = any(_tag_requires_signing(repo, t) for t in all_tags if _tag_prefix(t) == prefix)
+        must_sign = require_signed or cfg_sig or (tag_c.get("require_signed_tag") is True) or ratchet_sig
+        if must_sign:
+            vrc, _, verr = _git(repo, "verify-tag", full_ref)
+            if vrc != 0:
+                return _fail("BASELINE_TAG_UNSIGNED", f"signature verification failed for {full_ref}: {verr or 'unsigned'}", active_tag, sha)
 
     wt_path = repo / "contract.json"
+    if tag_c is None and not wt_path.exists() and not _is_link_or_reparse(wt_path):
+        return _exploration()
     if _is_link_or_reparse(wt_path) or not wt_path.is_file():
         return _fail("BASELINE_CONTRACT_DRIFT", "working-tree contract.json is missing or symlink", active_tag, sha)
     try:
         wt_c, werr = _parse_json_obj(wt_path.read_text(encoding="utf-8-sig"), "working-tree contract.json")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return _fail("BASELINE_CONTRACT_DRIFT", f"cannot read working-tree contract.json: {exc}", active_tag, sha)
     if werr or wt_c is None:
         return _fail("BASELINE_CONTRACT_DRIFT", werr or "invalid working-tree contract", active_tag, sha)
-    if "passes" in wt_c and not isinstance(wt_c["passes"], bool):
-        return _fail("BASELINE_CONTRACT_DRIFT", "working-tree passes must be boolean", active_tag, sha)
+    if error := _validate_contract(wt_c):
+        return _fail("BASELINE_CONTRACT_DRIFT", error, active_tag, sha)
+    if tag_c is None:
+        tag_c = wt_c
+    if not active_tag and tag_c.get("require_signed_tag") is True:
+        return _fail("BASELINE_TAG_MISSING", "contract requires a signed baseline/* tag")
+    if not active_tag and not any(
+        wt_c.get(key) or tag_c.get(key)
+        for key in ("locked", "frozen_paths", "core_paths", "smoke_cmd", "data_manifest", "require_signed_tag")
+    ):
+        return _exploration()
     drifted = [
         k for k in PROTECTED_KEYS
         if (k in tag_c) != (k in wt_c) or (k in tag_c and not _strict_json_equal(tag_c[k], wt_c[k]))
     ]
     if drifted:
-        return _fail("BASELINE_CONTRACT_DRIFT", f"protected keys changed vs {active_tag}: {drifted}", active_tag, sha)
+        return _fail("BASELINE_CONTRACT_DRIFT", f"protected keys changed vs {full_ref}: {drifted}", active_tag, sha)
 
     frozen, ferr = _safe_rel_paths(tag_c.get("frozen_paths"), "frozen_paths")
     core_paths, cerr = _safe_rel_paths(tag_c.get("core_paths"), "core_paths")
@@ -716,23 +851,27 @@ def verify_baseline_anchor(
     meta = {
         "core_e2e_goal": tag_c.get("core_e2e_goal"), "domain_redlines": tag_c.get("domain_redlines"),
         "frozen_paths": frozen, "core_paths": core_paths,
-        "effort_warning": _core_effort_warning(repo, sha, active_tag, core_paths),
+        "effort_warning": _core_effort_warning(repo, sha, active_tag, core_paths) if active_tag else None,
         "data_manifest_checked": dm_count,
     }
-    smoke_cmd = tag_c.get("smoke_cmd")
-    if not isinstance(smoke_cmd, str) or not smoke_cmd.strip():
+    smoke_cmd = tag_c.get("smoke_cmd", "").strip()
+    if active_tag and not smoke_cmd:
         return _fail("BASELINE_SMOKE_MISSING", f"{full_ref}:contract.json must declare a non-empty smoke_cmd (<=15s E2E/golden check)", active_tag, sha, **meta)
-    if not run_smoke:
+    if not smoke_cmd:
+        probe = "none"
+    elif not run_smoke:
         probe = "skip(no-smoke)"
     else:
-        src, smsg = _run_smoke_cmd(smoke_cmd, repo, timeout=15)
+        src, smsg = _run_smoke_cmd(
+            smoke_cmd, repo, timeout=timeout, import_packages=_smoke_import_packages(repo, tag_c, smoke_cmd),
+        )
         if src != 0:
             return _fail("BASELINE_PROBE_FAILED", f"smoke_cmd failed (rc={src}): {smsg}", active_tag, sha, **meta)
         probe = "pass"
     data_sfx = f" | data=ok({dm_count})" if dm_count > 0 else ""
     return {
         "ok": True, "status": "PASS", "tag": active_tag, "commit": sha,
-        "anchor_line": f"Anchor: {active_tag}@{sha[:7]} | frozen=ok | probe={probe}{data_sfx}",
+        "anchor_line": f"Anchor: {active_tag or full_ref}@{sha[:7]} | frozen=ok | probe={probe}{data_sfx}",
         "probe": probe, "error": None, **meta,
     }
 
@@ -744,13 +883,20 @@ def main() -> int:
     ap.add_argument("--repo", default=".")
     ap.add_argument("--tag", default=None)
     ap.add_argument("--data-root", default=None)
+    ap.add_argument("--timeout", type=int, default=15, help="Smoke probe budget in seconds")
+    ap.add_argument("--integration-base", default=None, help="Pinned integration commit for untagged verification")
     ap.add_argument("--no-smoke", action="store_true")
     ap.add_argument("--require-signed", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
+    if args.timeout <= 0:
+        ap.error("--timeout must be positive")
+    if args.integration_base and not re.fullmatch(r"[0-9a-fA-F]{40}", args.integration_base):
+        ap.error("--integration-base must be a full commit SHA")
     res = verify_baseline_anchor(
         args.repo, tag=args.tag, run_smoke=not args.no_smoke,
         require_signed=args.require_signed, data_root=args.data_root,
+        timeout=args.timeout, integration_base=args.integration_base,
     )
     print(json.dumps(res, ensure_ascii=False) if args.json else (res["anchor_line"] if res["ok"] else res["error"]), file=sys.stdout if (args.json or res["ok"]) else sys.stderr)
     return 0 if res["ok"] else 1

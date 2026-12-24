@@ -9,7 +9,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 _HERE = Path(__file__).resolve()
 HOOK_DIR = _HERE.parents[1]
@@ -596,6 +598,8 @@ def main() -> int:
         )
         # Tampering frozen path fails --boot
         (r_ho / "locked" / "eval.py").write_text("SCORE = 0.0\n", encoding="utf-8")
+        _git(r_ho, "add", "locked/eval.py")
+        _git(r_ho, "commit", "-m", "tamper despite clean worktree")
         boot_bad = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--boot", "--no-smoke")
         _expect(
             boot_bad.returncode == 1 and "BASELINE_DRIFT" in boot_bad.stderr,
@@ -868,5 +872,98 @@ def main() -> int:
     return 0
 
 
+def test_timeout_kills_smoke_process_tree() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        _seed_anchored_repo(repo, f'"{sys.executable}" smoke.py')
+        (repo / "smoke.py").write_text(
+            "import subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "with Path('launches').open('a') as stream:\n"
+            "    stream.write('1\\n')\n"
+            "subprocess.Popen([sys.executable, 'grandchild.py'])\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        (repo / "grandchild.py").write_text(
+            "import time\nfrom pathlib import Path\n"
+            "Path('child-started').touch()\n"
+            "time.sleep(4)\n"
+            "Path('child-survived').touch()\n",
+            encoding="utf-8",
+        )
+        start = time.monotonic()
+        cli = _run_cli(ANCHOR_SCRIPT, "--repo", str(repo), "--timeout", "2", "--json")
+        elapsed = time.monotonic() - start
+        result = json.loads(cli.stdout)
+        _expect(cli.returncode == 1 and result["status"] == "BASELINE_PROBE_FAILED", repr(result))
+        _expect("timed out (2s)" in result["error"] and elapsed < 8, f"{elapsed=}, {result=}")
+        _expect((repo / "launches").read_text() == "1\n", "smoke probe must run exactly once")
+        _expect((repo / "child-started").exists(), "grandchild must have started before timeout")
+        time.sleep(max(0, 5 - elapsed))
+        _expect(not (repo / "child-survived").exists(), "grandchild survived the smoke timeout")
+
+
+def test_smoke_import_must_resolve_inside_candidate() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        repo = base / "candidate"
+        external = base / "external"
+        external.mkdir()
+        (external / "shadowpkg.py").write_text("OK = True\n", encoding="utf-8")
+        _init_git_repo(repo)
+        contract = {
+            "smoke_cmd": f'"{sys.executable}" -c "import shadowpkg; print(shadowpkg.OK)"',
+            "smoke_import_pkg": "shadowpkg",
+        }
+        (repo / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "lock import probe")
+        with patch.dict(os.environ, {"PYTHONPATH": str(external)}):
+            outside = ba.verify_baseline_anchor(repo)
+            _expect(
+                outside["status"] == "BASELINE_PROBE_FAILED" and "resolved outside" in outside["error"], repr(outside),
+            )
+            package = repo / "src" / "shadowpkg"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("raise ValueError('broken candidate')\n", encoding="utf-8")
+            broken = ba.verify_baseline_anchor(repo)
+            _expect(broken["status"] == "BASELINE_PROBE_FAILED" and "broken candidate" in broken["error"], repr(broken))
+            (package / "__init__.py").write_text("OK = True\n", encoding="utf-8")
+            passed = ba.verify_baseline_anchor(repo)
+            _expect(passed["status"] == "PASS" and passed["probe"] == "pass", repr(passed))
+
+
+def test_untagged_contract_enforces_protections() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        _init_git_repo(repo)
+        contract = repo / "contract.json"
+        contract.write_text("{}", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "unprotected contract")
+        _expect(ba.verify_baseline_anchor(repo)["status"] == "EXPLORATION", "empty contract must allow exploration")
+        contract.write_text(json.dumps({
+            "locked": True,
+            "frozen_paths": ["locked.txt"],
+            "smoke_cmd": f'"{sys.executable}" -c "raise SystemExit(7)"',
+        }), encoding="utf-8")
+        locked = repo / "locked.txt"
+        locked.write_text("fixed\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "protected contract without a tag")
+        probe = ba.verify_baseline_anchor(repo)
+        _expect(probe["status"] == "BASELINE_PROBE_FAILED" and "rc=7" in probe["error"], repr(probe))
+        locked.write_text("changed\n", encoding="utf-8")
+        frozen = ba.verify_baseline_anchor(repo, run_smoke=False)
+        _expect(frozen["status"] == "BASELINE_DRIFT", repr(frozen))
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    result = main()
+    if result != 0:
+        raise SystemExit(result)
+    test_timeout_kills_smoke_process_tree()
+    test_smoke_import_must_resolve_inside_candidate()
+    test_untagged_contract_enforces_protections()
+    print("ALL BASELINE_ANCHOR V3 REGRESSIONS PASSED!")

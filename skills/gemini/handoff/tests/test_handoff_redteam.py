@@ -460,5 +460,10 @@ def main() -> int:
     return 0
 
 
+def test_handoff_redteam() -> None:
+    if main() != 0:
+        raise RuntimeError("handoff red-team regressions failed")
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

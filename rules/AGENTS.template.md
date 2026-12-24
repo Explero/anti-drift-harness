@@ -15,6 +15,7 @@ Single source of truth for project conventions (`CLAUDE.md` can reference `@AGEN
 - **Root-Cause Over Patches**: When encountering mathematical, physical, or algorithmic defects, consult primary papers/specs and fix the root cause instead of stacking heuristics.
 
 ## 3. Self-Enforcing Code Redlines (Machine-Checked, Minimal Prose)
-- **Universal Runtime Guardrails (Layer 1)**: `local-guard/hooks/runtime_guard.py` automatically blocks context-red-zone delegations, non-worktree write delegations, direct `main`/`master` commits/pushes, concurrent writers on the same repo, and tampering with locked `contract.json`.
+- **Universal Runtime Guardrails (Layer 1)**: `local-guard/hooks/runtime_guard.py` allows only reviews in the red zone, requires isolated worktrees for Git reviews and writers, and blocks concurrent writers and locked contract edits.
+- **Integration branch rule**: Integrate into `main`, `master`, or `release/*` only by human-run `git merge --ff-only <40-hex-sha>` after verification.
 - **Hard Code Rules**: Use explicit `if not ...: raise ...` validation (never bare `assert` — must pass `python -B -O -m pytest` and `ruff`). Forbid silent fallback defaults on scientific conditions/labels, cross-fidelity value copying, variable-denominator evaluation, or non-finite losses. In experimental workspaces, `exp-kit` locks `main`, `contract.json`, `locked/`, and `R2-R4` audit records.
 - **Plain Human Reporting (ELI5 Default)**: Report progress to humans in plain language ("what changed, real numbers/verdicts, decisions needed") while keeping automated checks and audit trails 100% exact (`file:line`, commands, exit codes, raw outputs).

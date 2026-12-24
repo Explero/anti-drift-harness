@@ -184,15 +184,19 @@ def main() -> int:
         _, out2 = _run_hook(p_inv0, state_env)
         _expect(out2 == {}, f"Second inv=0 should be deduped, got {out2}")
 
-        # 2. Red brake on 1 compaction + UTF-8 BOM transcript (P1-03) + bypass + whitelist
+        # 2. One compaction reaches yellow, including in a UTF-8 BOM transcript (P1-03).
         tp_comp = base / "comp1_bom.jsonl"
         _write_transcript(tp_comp, compactions=1, encoding="utf-8-sig")
-        _, out_red = _run_hook(
+        _, out_yellow = _run_hook(
+            {**p_inv0, "transcriptPath": str(tp_comp), "conversationId": "conv-comp1"}, state_env
+        )
+        _, out_comp = _run_hook(
             _delegate_payload(cwd=repo, art=art, tp=tp_comp, conv="conv-r1", tool_id="r1"), state_env
         )
         _expect(
-            out_red.get("decision") == "deny" and "CONTEXT_HANDOFF_REQUIRED" in out_red.get("reason", ""),
-            f"BOM compaction transcript must deny, got {out_red}",
+            "YELLOW" in out_yellow["injectSteps"][0]["systemMessage"]["systemMessage"]
+            and out_comp.get("decision") == "allow",
+            f"BOM compaction must warn and allow, got {out_yellow}, {out_comp}",
         )
         _, out_byp = _run_hook(
             _delegate_payload(cwd=repo, art=art, tp=tp_comp, conv="conv-r1", tool_id="r2", role="research", isolation=None),
@@ -227,7 +231,10 @@ def main() -> int:
             ),
             state_env,
         )
-        _expect(out_ro.get("decision") == "allow", f"Remote review must allow, got {out_ro}")
+        _expect(
+            out_ro.get("decision") == "deny" and "WORKTREE_REQUIRED" in out_ro.get("reason", ""),
+            f"Remote review must require a worktree thread, got {out_ro}",
+        )
 
         # 4. Single-writer lock + P0-03 (failed/unrelated task_cancel), P0-04 (wait timeout & stale history), P0-05 (lock busy -> exit 0 deny)
         _, out_w1 = _run_hook(
@@ -741,7 +748,6 @@ def main() -> int:
             "git fetch origin +refs/heads/*:refs/remotes/origin/*",
             "git fetch origin feat/baseline-anchored-handoff",
             "git push origin feat/baseline-anchored-handoff",
-            "git push origin release/v2.1-final",
             "git config --get remote.origin.fetch",
             "git config get remote.origin.fetch",
             "git show-ref --verify refs/tags/baseline/demo/v1",
@@ -770,6 +776,11 @@ def main() -> int:
         ]:
             r = _cmd(good_tag, feat_repo)
             _expect(r.get("decision") == "allow", f"Allowed cmd `{good_tag}` must allow, got {r}")
+        release_push = _cmd("git push origin release/v2.1-final", feat_repo)
+        _expect(
+            release_push.get("decision") == "deny" and "MAIN_BRANCH_PROTECTED" in release_push.get("reason", ""),
+            f"Protected release push must deny, got {release_push}",
+        )
         if os.name == "nt":
             for win_nl_contract in [
                 "git status -- .\\\ngit restore -s HEAD~1 -- .",

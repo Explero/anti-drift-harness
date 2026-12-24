@@ -18,7 +18,7 @@ from pathlib import Path
 HARD_MAX_LINES = 50
 FENCED_CODE_RE = re.compile(r"^[ \t]*```.*?^[ \t]*```[ \t]*$", flags=re.MULTILINE | re.DOTALL)
 HEADER_RE = re.compile(
-    r"^# HANDOFF · ([^·]+) · mode=(NORMAL|STUCK) · plan=v(\d+\.\d+)（一次性接力棒，≤(\d+) 行）$"
+    r"^# HANDOFF · ([^·]+) · mode=(NORMAL|STUCK) · plan=v(\d+\.\d+)(?: · anchor=pass@(?P<anchor_sha>[0-9a-f]{4,40}))?（一次性接力棒，≤(?P<cap>\d+) 行）$"
 )
 RAW_PLAN_VER_RE = re.compile(r"^[ \t]*\W*plan_version\W*:.*$", flags=re.MULTILINE | re.IGNORECASE)
 STRICT_PLAN_VER_RE = re.compile(r"^plan_version:[ \t]*v?(\d+\.\d+)[ \t]*$", flags=re.MULTILINE)
@@ -110,7 +110,7 @@ def _locate_strict_auto_span(text: str) -> tuple[list[str], int, int]:
 def _git(cwd: Path, *args: str) -> tuple[int, str]:
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", "-c", "core.hooksPath=/dev/null", "--no-replace-objects", *args],
             cwd=cwd,
             text=True,
             capture_output=True,
@@ -241,7 +241,8 @@ def inspect_plan(root: Path) -> dict:
 
 
 def _build_auto_lines(
-    root: Path, gpu01_info: str, mode: str, max_lines: int = 50, timestamp: str | None = None
+    root: Path, gpu01_info: str, mode: str, max_lines: int = 50, timestamp: str | None = None,
+    *, anchor_sha: str | None = None, local_head: str | None = None,
 ) -> list[str]:
     now_str = timestamp or dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
     agents_path = root / "AGENTS.md"
@@ -256,6 +257,7 @@ def _build_auto_lines(
     if rc == 0 and inside == "true":
         _, branch = _git(root, "branch", "--show-current")
         _, head = _git(root, "rev-parse", "--short", "HEAD")
+        head = local_head or head
         _, dirty = _git(root, "status", "--porcelain", "--", ".", ":!00_SESSION_HANDOFF.md")
         _, wt_raw = _git(root, "worktree", "list", "--porcelain")
         wt_count = sum(1 for ln in wt_raw.splitlines() if ln.startswith("worktree "))
@@ -271,8 +273,9 @@ def _build_auto_lines(
         else plan["computed_now"]
     )
     active_total = len(plan["done"]) + len(plan["active_open"])
+    anchor_suffix = f" · anchor=pass@{anchor_sha}" if anchor_sha else ""
     return [
-        f"# HANDOFF · {now_str} · mode={mode.upper()} · plan=v{plan_ver_disp}（一次性接力棒，≤{max_lines} 行）",
+        f"# HANDOFF · {now_str} · mode={mode.upper()} · plan=v{plan_ver_disp}{anchor_suffix}（一次性接力棒，≤{max_lines} 行）",
         "<!-- AUTO extract_handoff_state.py — do not hand-edit -->",
         (
             f"Plan: {plan['name']} (v{plan_ver_disp}) · {len(plan['done'])}/{active_total} active done "
@@ -407,7 +410,16 @@ def _has_valid_test_spec(bullet: str) -> bool:
     return False
 
 
-def lint_or_boot(project_dir: Path, max_lines: int = 50) -> tuple[int, list[str], str]:
+def _matches_handoff_head(root: Path, sha: str) -> bool:
+    if _git(root, "merge-base", "--is-ancestor", sha, "HEAD")[0] != 0:
+        return False
+    rc, diff = _git(root, "diff", "--no-ext-diff", "--no-renames", "--no-relative", "--name-only", "-z", sha, "HEAD", "--")
+    return rc == 0 and diff in {"", "00_SESSION_HANDOFF.md\0"}
+
+
+def lint_or_boot(
+    project_dir: Path, max_lines: int = 50, *, anchor: dict | None = None, no_smoke: bool = False,
+) -> tuple[int, list[str], str]:
     try:
         _validate_max_lines(max_lines)
     except ValueError as exc:
@@ -416,6 +428,9 @@ def lint_or_boot(project_dir: Path, max_lines: int = 50) -> tuple[int, list[str]
     root = project_dir.resolve()
     plan = inspect_plan(root)
     errors: list[str] = list(plan["drift_errors"])
+    probe_failed = bool(anchor and not anchor["ok"] and anchor["status"] == "BASELINE_PROBE_FAILED")
+    if anchor and not anchor["ok"] and not probe_failed:
+        errors.append(anchor["error"])
 
     path = root / "00_SESSION_HANDOFF.md"
     if not path.is_file():
@@ -434,8 +449,17 @@ def lint_or_boot(project_dir: Path, max_lines: int = 50) -> tuple[int, list[str]
         hdr_m.group(1).strip(),
         hdr_m.group(2),
         hdr_m.group(3),
-        hdr_m.group(4),
+        hdr_m.group("cap"),
     )
+    anchor_sha = hdr_m.group("anchor_sha")
+    valid_anchor = bool(
+        anchor_sha and mode_str == "NORMAL" and anchor and anchor["ok"] and anchor["status"] == "PASS"
+        and (anchor["probe"] == "pass" or no_smoke) and _matches_handoff_head(root, anchor_sha)
+    )
+    if anchor_sha and not valid_anchor:
+        errors.append(f"INVALID_HANDOFF_ANCHOR: anchor=pass@{anchor_sha} is not verified for the current HEAD")
+    if probe_failed and mode_str != "STUCK":
+        errors.append(anchor["error"])
     if int(hdr_cap_str) > HARD_MAX_LINES:
         errors.append(f"INVALID_MAX_LINES: baton header cap {hdr_cap_str} > hard cap {HARD_MAX_LINES}")
     if plan["plan_version"] and hdr_plan_ver != plan["plan_version"]:
@@ -458,8 +482,14 @@ def lint_or_boot(project_dir: Path, max_lines: int = 50) -> tuple[int, list[str]
 
     # Full line-by-line live recomputation check (F1: catches stale HEAD, AGENTS.md edits, Now hijacks & hand-edits!)
     expected_auto_lines = _build_auto_lines(
-        root, gpu01_info=gpu01_cell, mode=mode_str, max_lines=max_lines, timestamp=ts_str
+        root, gpu01_info=gpu01_cell, mode=mode_str, max_lines=max_lines, timestamp=ts_str, anchor_sha=anchor_sha,
     )
+    if valid_anchor:
+        local_row_idx = 2 + AUTO_BODY_PREFIXES.index("| local (")
+        previous_head_row = expected_auto_lines[local_row_idx].split(" | ")
+        previous_head_row[2] = anchor_sha
+        if auto_lines[local_row_idx] == " | ".join(previous_head_row):
+            expected_auto_lines[local_row_idx] = auto_lines[local_row_idx]
     if auto_lines != expected_auto_lines:
         for idx, (act, exp) in enumerate(zip(auto_lines, expected_auto_lines, strict=False), start=1):
             if act != exp:
@@ -523,13 +553,21 @@ def lint_or_boot(project_dir: Path, max_lines: int = 50) -> tuple[int, list[str]
     ask_bullets = _parse_bullets_strict("Ask PI", sections["Ask PI"], errors)
     if len(ask_bullets) > 1 and any(NONE_BULLET_RE.fullmatch(" ".join(b)) for b in ask_bullets):
         errors.append("MIXED_NONE_BULLET: Ask PI cannot mix '- 无' with substantive bullets")
-    if mode_str == "STUCK" and all(NONE_BULLET_RE.fullmatch(" ".join(b)) for b in ask_bullets):
+    has_question = any(
+        not NONE_BULLET_RE.fullmatch(item) and item[1:].strip().casefold() not in PLACEHOLDER_TOKENS
+        for item in (" ".join(bullet) for bullet in ask_bullets)
+    )
+    if mode_str == "STUCK" and not has_question:
         errors.append("STUCK_WITHOUT_QUESTION: mode=STUCK requires an explicit question in '## Ask PI'")
+        if probe_failed:
+            errors.append(anchor["error"])
 
     return (1 if errors else 0), errors, gpu01_cell
 
 
-def write_auto_in_place(project_dir: Path, gpu01_info: str, mode: str, max_lines: int = 50) -> None:
+def write_auto_in_place(
+    project_dir: Path, gpu01_info: str, mode: str, max_lines: int = 50, *, anchor_sha: str | None = None,
+) -> None:
     _validate_max_lines(max_lines)
     root = project_dir.resolve()
     plan = inspect_plan(root)
@@ -538,7 +576,9 @@ def write_auto_in_place(project_dir: Path, gpu01_info: str, mode: str, max_lines
             "INVALID_PLAN_VERSION: cannot write AUTO block while master plan has unparseable or missing plan_version"
         )
     path = root / "00_SESSION_HANDOFF.md"
-    auto_lines = _build_auto_lines(root, gpu01_info=gpu01_info, mode=mode, max_lines=max_lines)
+    auto_lines = _build_auto_lines(
+        root, gpu01_info=gpu01_info, mode=mode, max_lines=max_lines, anchor_sha=anchor_sha, local_head=anchor_sha,
+    )
     if path.is_file():
         raw_bytes = path.read_bytes()
         has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
@@ -603,7 +643,7 @@ def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info:
             "plan_version: 1.0\n---\n\n"
             f"# {project_name} 主方案 (v1.0)\n\n"
             "## 一、核心假设与评测锁定口径\n- 待拍板填入。\n\n"
-            "## 二、执行步骤清单（每打一个 `[x]` 敲 `/handoff` 换满血窗口）\n"
+            "## 二、执行步骤清单（里程碑完成后提交）\n"
             + steps_block,
             encoding="utf-8",
         )
@@ -644,7 +684,7 @@ def _check_baseline_anchor(
         rc_t, out_t = _git(root, "for-each-ref", "--format=%(refname)", "refs/tags/baseline")
         rc_s, out_s = _git(root, "config", "--bool", "baseline.requireSigned")
         has_tags_or_err = rc_t != 0 or bool(out_t.strip()) or (rc_s == 0 and out_s == "true")
-        if baseline_tag or require_signed or has_tags_or_err:
+        if baseline_tag or require_signed or has_tags_or_err or (root / "contract.json").exists():
             return {
                 "ok": False,
                 "status": "BASELINE_VERIFIER_MISSING",
@@ -697,6 +737,24 @@ def main() -> int:
         print(f"INIT_OK: scaffolded {root} (AGENTS.md + 01_{args.init}_Master_Plan.md + 00_SESSION_HANDOFF.md)")
         return 0
 
+    anchor = None
+    if args.write_auto or args.lint or args.boot:
+        if _git(root, "rev-parse", "--is-inside-work-tree") == (0, "true"):
+            rc, dirty = _git(root, "status", "--porcelain", "--untracked-files=all", "--", ".", ":!00_SESSION_HANDOFF.md")
+            if rc or dirty:
+                message = (
+                    "DIRTY_WORKTREE: Git could not check worktree status."
+                    if rc else "DIRTY_WORKTREE: Uncommitted changes outside 00_SESSION_HANDOFF.md."
+                )
+                if args.boot:
+                    message += " STOP and report to the user; NEVER stash, reset, or commit changes you did not make."
+                print(message, file=sys.stderr)
+                return 1
+        anchor = _check_baseline_anchor(
+            root.resolve(), baseline_tag=args.baseline_tag, run_smoke=not args.no_smoke,
+            require_signed=args.require_signed,
+        )
+
     if args.write_auto:
         if not GPU01_INFO_RE.fullmatch(args.gpu01_info):
             print(
@@ -705,7 +763,15 @@ def main() -> int:
             )
             return 1
         try:
-            write_auto_in_place(root, gpu01_info=args.gpu01_info, mode=args.mode, max_lines=args.max_lines)
+            mode = "STUCK" if anchor and not anchor["ok"] else args.mode
+            anchor_sha = None
+            if mode == "NORMAL" and anchor and anchor["status"] == "PASS" and anchor["probe"] == "pass":
+                rc, anchor_sha = _git(root, "rev-parse", "--short", "HEAD")
+                if rc != 0 or not re.fullmatch(r"[0-9a-f]{4,40}", anchor_sha):
+                    raise ValueError("INVALID_HANDOFF_ANCHOR: cannot resolve the verified HEAD")
+            write_auto_in_place(
+                root, gpu01_info=args.gpu01_info, mode=mode, max_lines=args.max_lines, anchor_sha=anchor_sha,
+            )
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -713,17 +779,8 @@ def main() -> int:
         return 0
 
     if args.lint or args.boot:
-        rc, errors, gpu01_cell = lint_or_boot(root, max_lines=args.max_lines)
+        rc, errors, gpu01_cell = lint_or_boot(root, max_lines=args.max_lines, anchor=anchor, no_smoke=args.no_smoke)
         plan = inspect_plan(root)
-        anchor = _check_baseline_anchor(
-            root.resolve(),
-            baseline_tag=args.baseline_tag,
-            run_smoke=not args.no_smoke,
-            require_signed=args.require_signed,
-        )
-        if anchor and not anchor.get("ok"):
-            errors.append(anchor["error"])
-            rc = 1
         if errors:
             for err in errors:
                 print(err, file=sys.stderr)

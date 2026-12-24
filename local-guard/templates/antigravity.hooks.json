@@ -4,7 +4,7 @@
       {
         "type": "command",
         "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/local-guard/hooks/runtime_guard.py",
-        "timeout": 15
+        "timeout": 30
       }
     ],
     "PreToolUse": [
@@ -14,7 +14,7 @@
           {
             "type": "command",
             "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/local-guard/hooks/runtime_guard.py",
-            "timeout": 15
+            "timeout": 30
           }
         ]
       }
@@ -26,7 +26,7 @@
           {
             "type": "command",
             "command": "<PYTHON_EXE> -X utf8 <INSTALL_DIR>/local-guard/hooks/runtime_guard.py",
-            "timeout": 15
+            "timeout": 30
           }
         ]
       }
