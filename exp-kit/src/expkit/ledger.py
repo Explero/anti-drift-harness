@@ -9,12 +9,15 @@ from pathlib import Path
 
 from ._strict_io import (
     assert_git_no_replace_or_grafts,
+    canonicalize_cfg_bytes,
     is_link_or_reparse,
     load_json_no_dups,
     normalize_yaml_text_cfg,
+    parse_yaml_strict,
     read_bytes_no_symlink,
     read_strict_json_file,
     resolve_run_dir,
+    strip_benign_cfg,
 )
 from .audit import require_receipt
 from .checks import (
@@ -481,6 +484,43 @@ def _normalize_ablation_text_cfg(text: str) -> bytes:
     return normalize_yaml_text_cfg(text, _BENIGN_CFG_KEYS)
 
 
+def _snapshot_code_hashes(code_root: Path, *, exclude_rels: set[str], label: str) -> dict[str, str]:
+    import hashlib
+
+    if is_link_or_reparse(code_root) or not code_root.is_dir():
+        raise GuardError(
+            "ABLATION_EVIDENCE_MISMATCH", f"{label} missing code snapshot for verification"
+        )
+    hashes: dict[str, str] = {}
+    for entry in sorted(code_root.rglob("*")):
+        if is_link_or_reparse(entry):
+            raise GuardError(
+                "ABLATION_EVIDENCE_MISMATCH",
+                f"{label} symlink disallowed in code snapshot: {entry}",
+            )
+        if entry.is_dir():
+            continue
+        if not entry.is_file():
+            raise GuardError(
+                "ABLATION_EVIDENCE_MISMATCH",
+                f"{label} non-regular file in code snapshot: {entry}",
+            )
+        rel = entry.relative_to(code_root).as_posix()
+        if rel in exclude_rels:
+            continue
+        try:
+            raw, _ = read_bytes_no_symlink(
+                entry, stop_at=code_root, label=f"{label}:{rel}", require_single_link=True
+            )
+        except (OSError, ValueError) as error:
+            raise GuardError(
+                "ABLATION_EVIDENCE_MISMATCH",
+                f"{label} unreadable code snapshot file {rel}: {error}",
+            ) from error
+        hashes[rel] = hashlib.sha256(raw).hexdigest()
+    return hashes
+
+
 def _require_verified_run_config(run_dir, manifest, label):
     import hashlib
 
@@ -533,7 +573,8 @@ def _require_verified_run_config(run_dir, manifest, label):
         raise GuardError(
             "ABLATION_EVIDENCE_MISMATCH", f"{label} config {norm_rel} is not valid UTF-8"
         ) from error
-    if norm_rel.lower().endswith(".json"):
+    low_rel = norm_rel.lower()
+    if low_rel.endswith(".json"):
         try:
             obj = load_json_no_dups(text, norm_rel)
         except ValueError as error:
@@ -542,8 +583,8 @@ def _require_verified_run_config(run_dir, manifest, label):
             ) from error
         if not isinstance(obj, dict):
             raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} JSON config must be object")
-        return obj, _strip_benign_cfg(obj)
-    if norm_rel.lower().endswith(".toml"):
+        return obj, canonicalize_cfg_bytes(obj, _BENIGN_CFG_KEYS), norm_rel
+    if low_rel.endswith(".toml"):
         try:
             obj = tomllib.loads(text)
         except ValueError as error:
@@ -552,32 +593,30 @@ def _require_verified_run_config(run_dir, manifest, label):
             ) from error
         if not isinstance(obj, dict):
             raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} TOML config must be object")
-        return obj, _strip_benign_cfg(obj)
-    return None, _normalize_ablation_text_cfg(text)
+        return obj, canonicalize_cfg_bytes(obj, _BENIGN_CFG_KEYS), norm_rel
+    if low_rel.endswith((".yaml", ".yml")):
+        try:
+            obj = parse_yaml_strict(text)
+        except (ImportError, ValueError) as error:
+            raise GuardError(
+                "ABLATION_EVIDENCE_MISMATCH", f"{label} invalid YAML config: {error}"
+            ) from error
+        if not isinstance(obj, dict):
+            raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} YAML config must be mapping")
+        return obj, canonicalize_cfg_bytes(obj, _BENIGN_CFG_KEYS), norm_rel
+    return None, _normalize_ablation_text_cfg(text), norm_rel
 
 
 def _load_verified_run_config(run_dir, manifest):
     try:
-        parsed, _ = _require_verified_run_config(run_dir, manifest, "ablation")
+        parsed, _, _ = _require_verified_run_config(run_dir, manifest, "ablation")
     except GuardError:
         return None
     return parsed
 
 
 def _strip_benign_cfg(obj, *, depth=0):
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if depth in (0, 1) and k in _BENIGN_CFG_KEYS and not isinstance(v, (dict, list)):
-                continue
-            child_depth = (
-                1 if (depth == 0 and k in ("train", "runtime") and isinstance(v, dict)) else 2
-            )
-            out[k] = _strip_benign_cfg(v, depth=child_depth)
-        return out
-    if isinstance(obj, list):
-        return [_strip_benign_cfg(x, depth=2) for x in obj]
-    return obj
+    return strip_benign_cfg(obj, _BENIGN_CFG_KEYS, depth=depth)
 
 
 def _strict_cfg_eq(a, b):
@@ -631,7 +670,9 @@ def _config_disables_only_module(ref_dir, ref_mf, cand_dir, cand_mf, mod, all_mo
             return False
         if any(norm_ref.get(k) is False for k in (f"use_{other}", f"enable_{other}", other)):
             return False
-    return _strict_cfg_eq(patched_cand, norm_ref)
+    return canonicalize_cfg_bytes(patched_cand, _BENIGN_CFG_KEYS) == canonicalize_cfg_bytes(
+        norm_ref, _BENIGN_CFG_KEYS
+    )
 
 
 def _check_ablation_for_keep(
@@ -835,9 +876,25 @@ def _check_ablation_for_keep(
                 f"ablation {arm_label} run {ref_id} declared val_error="
                 f"{entry['val_error']} != authoritative {auth_err}",
             )
-        _, cand_norm_cfg = _require_verified_run_config(run_dir, manifest, f"cand:{run_id}")
-        _, ref_norm_cfg = _require_verified_run_config(
+        _, cand_norm_cfg, cand_cfg_rel = _require_verified_run_config(
+            run_dir, manifest, f"cand:{run_id}"
+        )
+        _, ref_norm_cfg, ref_cfg_rel = _require_verified_run_config(
             ref_dir, ref_mf, f"{arm_label}:{ref_id}"
+        )
+        if cand_cfg_rel == ref_cfg_rel:
+            exclude_cfgs = {cand_cfg_rel}
+        elif not cand_cfg_rel.casefold().startswith(
+            "modules/"
+        ) and not ref_cfg_rel.casefold().startswith("modules/"):
+            exclude_cfgs = {cand_cfg_rel, ref_cfg_rel}
+        else:
+            exclude_cfgs = set()
+        cand_code_hashes = _snapshot_code_hashes(
+            run_dir / "code", exclude_rels=exclude_cfgs, label=f"cand:{run_id}"
+        )
+        ref_code_hashes = _snapshot_code_hashes(
+            ref_dir / "code", exclude_rels=exclude_cfgs, label=f"{arm_label}:{ref_id}"
         )
         if removed_mod is None:
             if ref_id == run_id:
@@ -855,6 +912,11 @@ def _check_ablation_for_keep(
                     "ABLATION_EVIDENCE_MISMATCH",
                     f"full_runs entry {ref_id} git_sha differs from candidate",
                 )
+            if ref_code_hashes != cand_code_hashes:
+                raise GuardError(
+                    "ABLATION_EVIDENCE_MISMATCH",
+                    f"full_runs entry {ref_id} code snapshot differs from candidate",
+                )
             if not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg):
                 raise GuardError(
                     "ABLATION_EVIDENCE_MISMATCH",
@@ -864,24 +926,40 @@ def _check_ablation_for_keep(
             if discovered_mods:
                 ref_mods = _discover_candidate_modules(ref_dir, ref_mf)
                 expected_minus = sorted(set(discovered_mods) - {removed_mod})
-                removed_by_files = ref_mods == expected_minus and (
-                    not (cand_git_sha and ref_mf.get("git_sha"))
-                    or ref_mf["git_sha"] != cand_git_sha
+                target_mod_rel = f"modules/{removed_mod}.py"
+                expected_minus_hashes = {
+                    k: v for k, v in cand_code_hashes.items() if k != target_mod_rel
+                }
+                removed_by_files = (
+                    ref_mods == expected_minus
+                    and target_mod_rel in cand_code_hashes
+                    and target_mod_rel not in ref_code_hashes
+                    and ref_code_hashes == expected_minus_hashes
+                    and (
+                        not (cand_git_sha and ref_mf.get("git_sha"))
+                        or ref_mf["git_sha"] != cand_git_sha
+                    )
+                    and _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg)
                 )
-                if removed_by_files and not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg):
-                    removed_by_files = False
-                removed_by_cfg = ref_mods == discovered_mods and _config_disables_only_module(
-                    ref_dir, ref_mf, run_dir, manifest, removed_mod, discovered_mods
+                removed_by_cfg = (
+                    ref_mods == discovered_mods
+                    and ref_code_hashes == cand_code_hashes
+                    and _config_disables_only_module(
+                        ref_dir, ref_mf, run_dir, manifest, removed_mod, discovered_mods
+                    )
                 )
                 if not (removed_by_files or removed_by_cfg):
                     raise GuardError(
                         "ABLATION_EVIDENCE_MISMATCH",
                         f"minus_{removed_mod} run {ref_id} did not genuinely remove/disable "
-                        f"module {removed_mod!r} (observed modules={ref_mods})",
+                        f"only module {removed_mod!r} (observed modules={ref_mods})",
                     )
             else:
-                removed_by_cfg = _config_disables_only_module(
-                    ref_dir, ref_mf, run_dir, manifest, removed_mod, sorted(minus_runs.keys())
+                removed_by_cfg = (
+                    ref_code_hashes == cand_code_hashes
+                    and _config_disables_only_module(
+                        ref_dir, ref_mf, run_dir, manifest, removed_mod, sorted(minus_runs.keys())
+                    )
                 )
                 if not removed_by_cfg:
                     raise GuardError(

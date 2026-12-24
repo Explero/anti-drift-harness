@@ -1,6 +1,5 @@
 """Deterministic helpers for V2 run provenance and diagnostic memory."""
 
-import contextlib
 import hashlib
 import json
 import math
@@ -101,22 +100,7 @@ def derive_hyp_type(changed_files):
 
 
 def _normalize_config(config_bytes):
-    raw = config_bytes.decode("utf-8") if isinstance(config_bytes, bytes) else str(config_bytes)
-    for fn in (json.loads, tomllib.loads):
-        with contextlib.suppress(ValueError, TypeError):
-            val = fn(raw)
-            break
-    else:
-        return _sio.normalize_yaml_text_cfg(raw, _IGNORED_CFG)
-
-    def clean(x):
-        if not isinstance(x, dict):
-            return [clean(v) for v in x] if isinstance(x, list) else x
-        is_tr = isinstance(val, dict) and (x is val.get("train") or x is val.get("runtime"))
-        drop_k = _IGNORED_CFG if (x is val or is_tr) else ()
-        return {k: clean(v) for k, v in sorted(x.items()) if k not in drop_k or isinstance(v, (dict, list))}  # noqa: E501
-
-    return json.dumps(clean(val), sort_keys=True, separators=(",", ":")).encode()
+    return _sio.normalize_config_bytes(config_bytes, _IGNORED_CFG)
 
 
 def compute_hyp_fingerprint(diff_signature, config_bytes):

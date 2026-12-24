@@ -385,6 +385,7 @@ def runner(run_dir):
     write_manifest(manifest_path, manifest)
     environment = {
         **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
         "EXPKIT_RUN_DIR": str(run_dir),
         "EXPKIT_SEED": str(manifest["seed"]),
         "EXPKIT_CONFIG": str(run_dir / "code" / manifest["config_path"]),

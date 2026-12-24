@@ -1168,9 +1168,12 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
             },
             rows=_diag_rows(150), final_metrics={"val_mae": rval},
         )
+        (rd / "code/seal").mkdir(parents=True)
         (rd / "code/modules").mkdir(parents=True)
+        (rd / "code/contract.json").write_bytes(main_c2)
+        (rd / "code/seal/train.sha256").write_text("orig\n")
         for m in rmods:
-            (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+            (rd / f"code/modules/{m}.py").write_text("x = 1\n" if m == "alpha" else "y = 2\n")
         (rd / "code/cfg.json").write_bytes(mods_cfg_b)
 
     def _bound_arm(items):
@@ -1644,7 +1647,7 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
         (rd / "code/contract.json").write_bytes(main_c2)
         (rd / "code/seal/train.sha256").write_text("orig\n")
         for m in rmods:
-            (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+            (rd / f"code/modules/{m}.py").write_text("x = 1\n" if m == "alpha" else "y = 2\n")
         (rd / "code/cfg.json").write_bytes(rcfg)
     ab_fr = tmp_path / "ab_fr.json"
     ab_fr.write_text(json.dumps({
@@ -1812,6 +1815,32 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
         == compute_hyp_fingerprint("d", b"train:\n  device: cpu\n  epochs: 10\n"),
         "direct train.device leaf should still collapse",
     )
+    # R8 P1-2 & P2-1: YAML block-scalar chomping ('end' vs 'end\n') MUST NOT collapse,
+    # and quoted '#' inside a flow mapping MUST NOT break normalization of later train.device
+    _req(
+        compute_hyp_fingerprint("d", b"recipe: |\n  end")
+        != compute_hyp_fingerprint("d", b"recipe: |\n  end\n"),
+        "YAML block-scalar trailing newline difference was collapsed",
+    )
+    q_cpu = b'metadata: {note: "x # harmless"}\ntrain:\n  device: cpu\n'
+    q_cuda = b'metadata: {note: "x # harmless"}\ntrain:\n  device: cuda\n'
+    _req(
+        compute_hyp_fingerprint("d", q_cpu) == compute_hyp_fingerprint("d", q_cuda),
+        "quoted '#' broke benign train.device normalization",
+    )
+    if not IS_WINDOWS:
+        from expkit.ledger import _normalize_ablation_text_cfg
+
+        _req(
+            _normalize_ablation_text_cfg("recipe: |\n  end")
+            != _normalize_ablation_text_cfg("recipe: |\n  end\n"),
+            "ablation normalizer collapsed block-scalar trailing newline",
+        )
+        _req(
+            _normalize_ablation_text_cfg(q_cpu.decode())
+            == _normalize_ablation_text_cfg(q_cuda.decode()),
+            "ablation normalizer failed on quoted '#' before train.device",
+        )
     if not IS_WINDOWS:
         from expkit.ledger import _discover_candidate_modules
 
@@ -2227,5 +2256,92 @@ def test_r6_cli_ablation_simplicity_contract_and_launch_regressions(tmp_path, mo
             env={**env, "EXPKIT_RUNS_ROOT": str(outer_runs)},
         )
         _req(r_exp.returncode == 0, f"r7_outer_explicit: rc={r_exp.returncode} err={r_exp.stderr}")
+
+        # R8 P1-1: file-based ablation mutating surviving modules/beta.py MUST fail closed
+        _conf("r8_confounded", "[ablation]\nmin_modules = 2\n")
+        c8_cfg = b"epochs: 100\n"
+        c8_sha = hashlib.sha256(c8_cfg).hexdigest()
+        c8_full, c8_minus = [], {"alpha": [], "beta": []}
+        for grp, bucket, center in [
+            ("full", c8_full, 0.6),
+            ("alpha", c8_minus["alpha"], 0.90),
+            ("beta", c8_minus["beta"], 0.92),
+        ]:
+            for seed, delta in [(7, 0.0), (8, 0.01), (9, -0.01)]:
+                rid = f"{grp}{seed}"
+                mods = ["alpha", "beta"] if grp == "full" else [m for m in ("alpha", "beta") if m != grp]  # noqa: E501
+                gsha = ("1" if grp == "full" else ("2" if grp == "alpha" else "3")) * 40
+                rd = _write_run(
+                    runs, "r8_confounded", rid,
+                    manifest={
+                        "seed": seed, "git_sha": gsha,
+                        "config_path": "cfg.yaml", "config_sha256": c8_sha,
+                    },
+                    final_metrics={"val_mae": center + delta},
+                )
+                (rd / "code/modules").mkdir(parents=True)
+                for m in mods:
+                    body = "x = 999  # mutated\n" if (grp == "alpha" and m == "beta") else "x = 1\n"
+                    (rd / f"code/modules/{m}.py").write_text(body)
+                (rd / "code/cfg.yaml").write_bytes(c8_cfg)
+                bucket.append({
+                    "run_id": rid, "seed": seed, "val_error": center + delta,
+                    "tuning_trials": 2, "search_space_id": "grid", "selected_on": "val",
+                })
+        ab_c8 = tmp_path / "r8_confounded.json"
+        ab_c8.write_text(json.dumps({"full_runs": c8_full, "minus_module_runs": c8_minus}))
+        r_c8 = _cli(
+            "verdict", "full7", "keep", "--project", "r8_confounded", "--reason", "r8",
+            "--ablation-json", str(ab_c8), env=env,
+        )
+        _req(
+            r_c8.returncode == 1
+            and "ABLATION_EVIDENCE_MISMATCH" in r_c8.stderr
+            and not (records / "r8_confounded/verdicts.jsonl").exists(),
+            f"r8_confounded: rc={r_c8.returncode} err={r_c8.stderr}",
+        )
+
+        # R8 P1-2: YAML block-scalar 'end' vs 'end\n' in ablation MUST fail closed
+        _conf("r8_block_scalar", "[ablation]\nmin_modules = 2\n")
+        b8_full, b8_minus = [], {"alpha": [], "beta": []}
+        for grp, bucket, center in [
+            ("full", b8_full, 0.6),
+            ("alpha", b8_minus["alpha"], 0.90),
+            ("beta", b8_minus["beta"], 0.92),
+        ]:
+            for seed, delta in [(7, 0.0), (8, 0.01), (9, -0.01)]:
+                rid = f"{grp}{seed}"
+                mods = ["alpha", "beta"] if grp == "full" else [m for m in ("alpha", "beta") if m != grp]  # noqa: E501
+                gsha = ("1" if grp == "full" else ("2" if grp == "alpha" else "3")) * 40
+                raw_b = b"recipe: |\n  end\n" if grp == "alpha" else b"recipe: |\n  end"
+                rd = _write_run(
+                    runs, "r8_block_scalar", rid,
+                    manifest={
+                        "seed": seed, "git_sha": gsha,
+                        "config_path": "cfg.yaml",
+                        "config_sha256": hashlib.sha256(raw_b).hexdigest(),
+                    },
+                    final_metrics={"val_mae": center + delta},
+                )
+                (rd / "code/modules").mkdir(parents=True)
+                for m in mods:
+                    (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+                (rd / "code/cfg.yaml").write_bytes(raw_b)
+                bucket.append({
+                    "run_id": rid, "seed": seed, "val_error": center + delta,
+                    "tuning_trials": 2, "search_space_id": "grid", "selected_on": "val",
+                })
+        ab_b8 = tmp_path / "r8_block_scalar.json"
+        ab_b8.write_text(json.dumps({"full_runs": b8_full, "minus_module_runs": b8_minus}))
+        r_b8 = _cli(
+            "verdict", "full7", "keep", "--project", "r8_block_scalar", "--reason", "r8",
+            "--ablation-json", str(ab_b8), env=env,
+        )
+        _req(
+            r_b8.returncode == 1
+            and "ABLATION_EVIDENCE_MISMATCH" in r_b8.stderr
+            and not (records / "r8_block_scalar/verdicts.jsonl").exists(),
+            f"r8_block_scalar: rc={r_b8.returncode} err={r_b8.stderr}",
+        )
     finally:
         os.chdir(old_cwd)

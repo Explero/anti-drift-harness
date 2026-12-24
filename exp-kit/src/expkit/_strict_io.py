@@ -1,5 +1,6 @@
 """Shared strict JSON, JSONL, path containment, and split_manifest validation helpers."""
 
+import datetime
 import errno
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 import re
 import stat
 import subprocess
+import tomllib
 import unicodedata
 from pathlib import Path
 
@@ -520,16 +522,157 @@ def load_validated_diag_run(runs_base: Path, project: str, run_id: str, cfg: dic
     return run_dir, manifest, dev_allowed, val_allowed, test_ids
 
 
-def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
-    """Strip benign scalar leaves ONLY at top level or direct children of train/runtime."""
-    lines = text.splitlines()
+def _strip_yaml_comment(line: str) -> str:
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                return line[:i]
+        i += 1
+    return line
+
+
+def parse_yaml_strict(text: str):
+    import yaml
+
+    class _StrictYamlLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_strict_mapping(loader, node, deep=False):
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None, None, f"expected a mapping node, but found {node.id}", node.start_mark
+            )
+        seen_keys: set[object] = set()
+        seen_typed: set[tuple[type, object]] = set()
+        merge_seen = False
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                if merge_seen:
+                    raise ValueError("duplicate YAML merge key '<<'")
+                merge_seen = True
+                continue
+            key = loader.construct_object(key_node, deep=deep)
+            try:
+                key_tag = (type(key), key)
+                hash(key_tag)
+            except TypeError as exc:
+                raise ValueError(f"unhashable YAML mapping key: {key!r}") from exc
+            if key in seen_keys or key_tag in seen_typed:
+                raise ValueError(f"duplicate YAML key: {key!r}")
+            seen_keys.add(key)
+            seen_typed.add(key_tag)
+        loader.flatten_mapping(node)
+        return loader.construct_mapping(node, deep=deep)
+
+    _StrictYamlLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_strict_mapping
+    )
+    try:
+        return yaml.load(text.lstrip("\ufeff"), Loader=_StrictYamlLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid YAML: {exc}") from exc
+
+
+def strip_benign_cfg(obj, ignored_keys: frozenset[str], *, depth: int = 0):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if (
+                depth in (0, 1)
+                and isinstance(k, str)
+                and k in ignored_keys
+                and not isinstance(v, (dict, list, set, tuple))
+            ):
+                continue
+            child_depth = (
+                1
+                if (
+                    depth == 0
+                    and isinstance(k, str)
+                    and k in ("train", "runtime")
+                    and isinstance(v, dict)
+                )
+                else 2
+            )
+            out[k] = strip_benign_cfg(v, ignored_keys, depth=child_depth)
+        return out
+    if isinstance(obj, list):
+        return [strip_benign_cfg(x, ignored_keys, depth=2) for x in obj]
+    if isinstance(obj, set):
+        return {strip_benign_cfg(x, ignored_keys, depth=2) for x in obj}
+    if isinstance(obj, tuple):
+        return tuple(strip_benign_cfg(x, ignored_keys, depth=2) for x in obj)
+    return obj
+
+
+def _canon_cfg_val(obj):
+    if obj is None:
+        return ["null"]
+    if isinstance(obj, bool):
+        return ["bool", obj]
+    if isinstance(obj, int):
+        return ["int", obj]
+    if isinstance(obj, float):
+        return ["float", "nan" if math.isnan(obj) else repr(obj)]
+    if isinstance(obj, str):
+        return ["str", obj]
+    if isinstance(obj, bytes):
+        return ["bytes", obj.hex()]
+    if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
+        return ["dt", type(obj).__name__, obj.isoformat()]
+    if isinstance(obj, list):
+        return ["list", [_canon_cfg_val(x) for x in obj]]
+    if isinstance(obj, tuple):
+        return ["tuple", [_canon_cfg_val(x) for x in obj]]
+    if isinstance(obj, set):
+        items = sorted(
+            (_canon_cfg_val(x) for x in obj),
+            key=lambda v: json.dumps(v, separators=(",", ":")),
+        )
+        return ["set", items]
+    if isinstance(obj, dict):
+        pairs = [(_canon_cfg_val(k), _canon_cfg_val(v)) for k, v in obj.items()]
+        pairs.sort(key=lambda kv: json.dumps(kv[0], separators=(",", ":")))
+        return ["dict", pairs]
+    return ["repr", type(obj).__name__, repr(obj)]
+
+
+def canonicalize_cfg_bytes(obj, ignored_keys: frozenset[str]) -> bytes:
+    cleaned = strip_benign_cfg(obj, ignored_keys, depth=0)
+    return json.dumps(_canon_cfg_val(cleaned), separators=(",", ":")).encode("utf-8")
+
+
+def _normalize_yaml_text_fallback(text: str, ignored_keys: frozenset[str]) -> bytes:
+    lines = text.splitlines(keepends=True)
     stack: list[tuple[int, str]] = []
     flow_depth = 0
     out: list[str] = []
-    for idx, ln in enumerate(lines):
+    for idx, raw_ln in enumerate(lines):
+        ln = raw_ln.rstrip("\r\n")
         stripped = ln.strip()
         if not stripped or stripped.startswith("#"):
-            out.append(ln)
+            out.append(raw_ln)
             continue
         lead = ln[: len(ln) - len(ln.lstrip(" \t"))]
         indent = len(lead)
@@ -538,9 +681,10 @@ def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
                 stack.pop()
         km = re.match(r"^([ ]*)(\w+)\s*:(.*)$", ln) if "\t" not in lead else None
         raw_val = km.group(3) if km else ""
-        val = re.sub(r"(?:^|\s)#.*$", "", raw_val).strip() if km else ""
+        val = _strip_yaml_comment(raw_val).strip() if km else ""
         has_child = False
-        for nxt in lines[idx + 1 :]:
+        for nxt_raw in lines[idx + 1 :]:
+            nxt = nxt_raw.rstrip("\r\n")
             nxt_s = nxt.strip()
             if not nxt_s or nxt_s.startswith("#"):
                 continue
@@ -566,7 +710,7 @@ def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
             and not has_child
         ):
             continue
-        no_comment = re.sub(r"(?:^|\s)#.*$", "", ln)
+        no_comment = _strip_yaml_comment(ln)
         no_quotes = re.sub(r'"(?:\\.|[^"])*"|\'(?:\'\'|[^\'])*\'', "", no_comment)
         flow_delta = (
             no_quotes.count("{")
@@ -581,5 +725,33 @@ def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
             stack.append((indent, km.group(2)))
         else:
             stack.append((indent, "<v>"))
-        out.append(ln)
-    return "\n".join(out).encode("utf-8")
+        out.append(raw_ln)
+    return "".join(out).encode("utf-8")
+
+
+def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
+    """Normalize YAML config via strict PyYAML (falling back safely if unavailable/non-YAML)."""
+    try:
+        parsed = parse_yaml_strict(text)
+    except (ImportError, ValueError):
+        return _normalize_yaml_text_fallback(text, ignored_keys)
+    return canonicalize_cfg_bytes(parsed, ignored_keys)
+
+
+def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[str]) -> bytes:
+    if isinstance(config_bytes, bytes):
+        try:
+            raw = config_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return config_bytes
+    else:
+        raw = str(config_bytes).lstrip("\ufeff")
+    try:
+        return canonicalize_cfg_bytes(load_json_no_dups(raw, "config"), ignored_keys)
+    except (ValueError, TypeError):
+        pass
+    try:
+        return canonicalize_cfg_bytes(tomllib.loads(raw), ignored_keys)
+    except (ValueError, TypeError):
+        pass
+    return normalize_yaml_text_cfg(raw, ignored_keys)
