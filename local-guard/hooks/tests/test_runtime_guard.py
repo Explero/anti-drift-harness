@@ -1017,7 +1017,7 @@ def main() -> int:
             "ap.add_argument('--data-root')\n"
             "ap.add_argument('--json', action='store_true')\n"
             "ap.parse_args()\n"
-            "print(json.dumps({'ok': True, 'status': 'PASS'}))\n",
+            "print(json.dumps({'ok': True, 'status': 'PASS', 'probe': 'pass'}))\n",
             encoding="utf-8",
         )
         (legacy_repo / "contract.json").write_text(
@@ -1038,6 +1038,114 @@ def main() -> int:
         _expect(
             r_leg.get("decision") == "allow",
             f"Protected upgrade merge against legacy v2.3 verifier must succeed, got {r_leg}",
+        )
+
+        # Round-2 review regression probes:
+        # (a) External -m pytest must NOT trigger root-wide or src-wide protection
+        _expect(
+            pp.touches_protected_path(["LICENSE", "src/unrelated.py", "README.md"], {"smoke_cmd": "python -m pytest tests"}) == (False, []),
+            "python -m pytest tests must not protect LICENSE or src/unrelated.py",
+        )
+        _expect(
+            pp.touches_protected_path(["src/unrelated.py"], {"smoke_cmd": "python -m examplecheck"}) == (False, []),
+            "python -m examplecheck must not expand src/ wildcard to src/unrelated.py",
+        )
+        # (b) Quoted prose containing sibling repo name does NOT false-positive, while entry #201 DOES match
+        r_prose = rg.process_event(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(spaced_parent),
+                "toolCall": {
+                    "id": "prose1",
+                    "name": "delegate_task",
+                    "args": {"role": "review", "task": "Proofread the sentence 'our research repo was archived' for grammar only"},
+                },
+            }
+        )
+        _expect(r_prose.get("decision") == "allow", f"Prose mention must allow, got {r_prose}")
+        real_iterdir = Path.iterdir
+        with patch.object(
+            type(spaced_parent),
+            "iterdir",
+            lambda p: iter([spaced_parent / f"other-{i}" for i in range(200)] + [spaced_repo]) if p == spaced_parent else real_iterdir(p),
+        ):
+            r_201 = rg.process_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(spaced_parent),
+                    "toolCall": {
+                        "id": "r201",
+                        "name": "delegate_task",
+                        "args": {"role": "review", "task": "Review research repo"},
+                    },
+                }
+            )
+        _expect(r_201.get("decision") == "deny", f"Repo at entry 201 must deny WORKTREE_REQUIRED, got {r_201}")
+        # (c) Deadline enforcement on write_file, edit_file, and delegate_task
+        for tname, check_name in (
+            ("write_file", "_is_git_internal_path"),
+            ("edit_file", "_is_git_internal_path"),
+            ("delegate_task", "_scan_transcript"),
+        ):
+            clk = [0.0]
+
+            def _stall(*_a, _tn=tname, _clk=clk):
+                _clk[0] = 26.0
+                return {"bytes": 0, "delegates": 0} if _tn == "delegate_task" else False
+
+            with patch.object(rg.time, "monotonic", side_effect=lambda _clk=clk: _clk[0]), patch.object(
+                rg, check_name, side_effect=_stall
+            ):
+                r_st = rg.process_event(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "cwd": str(spaced_parent),
+                        "toolCall": {
+                            "id": f"st-{tname}",
+                            "name": tname,
+                            "args": {"role": "review", "task": "Proofread an unrelated sentence", "path": "notes.txt"},
+                        },
+                    }
+                )
+            _expect(
+                r_st.get("decision") == "deny" and "RUNTIME_GUARD_DEADLINE_EXCEEDED" in r_st.get("reason", ""),
+                f"Stalled {tname} must fail-closed deny, got {r_st}",
+            )
+        # (d) Legacy v2.3 verifier returning EXPLORATION on protected untagged contract MUST DENY
+        legacy_exp = base / "legacy_v23_exploration"
+        legacy_exp.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=legacy_exp, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=legacy_exp, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t"], cwd=legacy_exp, check=True)
+        (legacy_exp / "local-guard" / "hooks").mkdir(parents=True)
+        (legacy_exp / "local-guard" / "hooks" / "baseline_anchor.py").write_text(
+            "import argparse, json\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--repo')\n"
+            "ap.add_argument('--data-root')\n"
+            "ap.add_argument('--json', action='store_true')\n"
+            "ap.parse_args()\n"
+            "print(json.dumps({'ok': True, 'status': 'EXPLORATION', 'probe': 'none'}))\n",
+            encoding="utf-8",
+        )
+        (legacy_exp / "contract.json").write_text(
+            json.dumps({"locked": True, "core_paths": ["local-guard/"], "smoke_cmd": "echo ok"}),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=legacy_exp, check=True)
+        subprocess.run(["git", "commit", "-m", "v23 exp base"], cwd=legacy_exp, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", "feat/exp_upg"], cwd=legacy_exp, check=True, capture_output=True)
+        (legacy_exp / "local-guard" / "hooks" / "runtime_guard.py").write_text("# v3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=legacy_exp, check=True)
+        subprocess.run(["git", "commit", "-m", "v3 exp edit"], cwd=legacy_exp, check=True, capture_output=True)
+        exp_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=legacy_exp, text=True, capture_output=True, check=True
+        ).stdout.strip()
+        subprocess.run(["git", "checkout", "main"], cwd=legacy_exp, check=True, capture_output=True)
+        r_leg_exp = _cmd(f"git merge --ff-only {exp_sha}", legacy_exp)
+        _expect(
+            r_leg_exp.get("decision") == "deny",
+            f"Legacy verifier returning EXPLORATION on protected contract MUST DENY, got {r_leg_exp}",
         )
 
     print("ALL RUNTIME_GUARD DoD-1 & DoD-2 TESTS PASSED (including P0-01..P0-05 & P1-03 red-team probes)!")

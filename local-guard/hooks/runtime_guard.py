@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -1220,6 +1221,18 @@ def _git_merge_hint(repo: Path, sha: str, data_root: Path, worktree: Path) -> st
     return f"Human terminal: {checkout}; run {verify}; if it passes, run {merge}"
 
 
+def _contract_declares_protection(contract: dict | None) -> bool:
+    if not isinstance(contract, dict):
+        return False
+    smoke_cmd = contract.get("smoke_cmd")
+    return bool(
+        contract.get("locked") is True
+        or contract.get("frozen_paths")
+        or contract.get("core_paths")
+        or (isinstance(smoke_cmd, str) and smoke_cmd.strip())
+    )
+
+
 def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None:
     from baseline_anchor import _parse_json_obj, _run_process_tree, _validate_contract
     from protected_paths import touches_protected_path
@@ -1285,6 +1298,7 @@ def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None
         run_dir = Path(tempfile.mkdtemp(prefix=GUARD_TEMP_PREFIX))
         worktree = run_dir / "checkout"
         checkout_started = False
+        verify_failure: str | None = None
         try:
             verifier = run_dir / "verifier"
             verifier.mkdir()
@@ -1328,29 +1342,69 @@ def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None
                 args.extend(["--integration-base", head])
             result = _run_process_tree(args, cwd=worktree, env=child_env, timeout=child_budget)
             report = json.loads(result.stdout)
-            if result.returncode != 0 or report.get("ok") is not True or report.get("status") not in {"PASS", "EXPLORATION"}:
-                reason = report.get("error") or f"baseline verifier failed (exit={result.returncode})"
+            protected_contract = _contract_declares_protection(contract)
+            allowed_statuses = {"PASS"} if protected_contract else {"PASS", "EXPLORATION"}
+            smoke_required = bool(
+                protected_contract
+                and isinstance((contract or {}).get("smoke_cmd"), str)
+                and (contract or {})["smoke_cmd"].strip()
+            )
+            if (
+                result.returncode != 0
+                or report.get("ok") is not True
+                or report.get("status") not in allowed_statuses
+                or (smoke_required and report.get("probe") != "pass")
+            ):
+                reason = report.get("error") or (
+                    f"baseline verifier returned status={report.get('status')!r}, probe={report.get('probe')!r} "
+                    f"for protected integration contract (exit={result.returncode})"
+                )
                 if "timed out" in reason:
                     reason += f". {_git_merge_hint(repo, sha, data_root, worktree)}"
-                return reason
-            return None
+                verify_failure = reason
         finally:
+            cleanup_timeout = max(0.2, min(2.0, deadline - time.monotonic()))
             if checkout_started:
+                removed = False
                 try:
-                    records = git("worktree", "list", "--porcelain", "-z", reserve=1).split(b"\0")
+                    rec_proc = _run_process_tree(
+                        [*git_cmd, "worktree", "list", "--porcelain", "-z"],
+                        cwd=repo, env=env, timeout=cleanup_timeout,
+                    )
+                    records = rec_proc.stdout.split(b"\0") if rec_proc.returncode == 0 else []
                     if any(r.startswith(b"worktree ") and Path(os.fsdecode(r[9:])) == worktree for r in records):
-                        git("worktree", "remove", "--force", str(worktree), reserve=1)
+                        rm_proc = _run_process_tree(
+                            [*git_cmd, "worktree", "remove", "--force", str(worktree)],
+                            cwd=repo, env=env, timeout=max(0.2, min(2.0, deadline - time.monotonic())),
+                        )
+                        removed = rm_proc.returncode == 0
                 except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
+                    pass
+                if not removed:
                     try:
-                        git("worktree", "remove", "--force", str(worktree), reserve=0.5)
+                        _run_process_tree(
+                            [*git_cmd, "worktree", "remove", "--force", str(worktree)],
+                            cwd=repo, env=env, timeout=max(0.2, min(2.0, deadline - time.monotonic())),
+                        )
                     except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
                         pass
             shutil.rmtree(run_dir, ignore_errors=True)
-            if checkout_started and deadline - time.monotonic() > 0.5:
+            if run_dir.exists():
+                time.sleep(0.05)
+                shutil.rmtree(run_dir, ignore_errors=True)
+            if checkout_started:
                 try:
-                    git("worktree", "prune", reserve=0.2)
+                    _run_process_tree(
+                        [*git_cmd, "worktree", "prune"],
+                        cwd=repo, env=env, timeout=max(0.2, min(1.0, deadline - time.monotonic())),
+                    )
                 except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
                     pass
+        if verify_failure:
+            return verify_failure
+        if run_dir.exists():
+            return f"CLEANUP_INCOMPLETE: temporary verification directory could not be removed ({run_dir})."
+        return None
     except (subprocess.TimeoutExpired, TimeoutError) as exc:
         return f"Verification timed out: {exc}. {_git_merge_hint(repo, sha, data_root, worktree)}"
 
@@ -1940,6 +1994,13 @@ def _prune_locks(
     return kept
 
 
+TASK_TARGET_CUE_RE = (
+    r"(?:review|audit|check|inspect|analyze|verify|test|read|open|edit|fix|refactor|"
+    r"in|under|inside|at|on|for|of|repo|repository|dir|directory|folder|project|path|:)"
+)
+QUOTED_SPAN_RE = re.compile(r'''"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`''')
+
+
 def _task_names_git_repo(task: str, cwd: Path) -> bool:
     for match in TASK_PATH_RE.finditer(task):
         named = next(part for part in match.groups() if part is not None)
@@ -1955,14 +2016,15 @@ def _task_names_git_repo(task: str, cwd: Path) -> bool:
             if candidate.exists() and _find_git_root(candidate):
                 return True
     try:
-        task_cf = task.casefold()
-        for idx, child in enumerate(cwd.iterdir()):
-            if idx >= 200:
-                break
-            if (
-                child.is_dir()
-                and (child / ".git").exists()
-                and re.search(rf"(?<![\w.-]){re.escape(child.name.casefold())}(?![\w.-])", task_cf)
+        # Strip quoted multi-word prose sentences (valid quoted paths were already matched above)
+        unquoted_cf = QUOTED_SPAN_RE.sub(" ", task).casefold()
+        for child in cwd.iterdir():
+            if not (child.is_dir() and (child / ".git").exists()):
+                continue
+            escaped = re.escape(child.name.casefold())
+            if re.search(rf"(?<![\w.-]){escaped}[\\/]", unquoted_cf) or re.search(
+                rf"(?:^|[\s(,]){TASK_TARGET_CUE_RE}[\s]+{escaped}(?![\w.-])",
+                unquoted_cf,
             ):
                 return True
     except OSError:
@@ -1970,8 +2032,16 @@ def _task_names_git_repo(task: str, cwd: Path) -> bool:
     return False
 
 
-def _handle_pre_tool_use(payload: dict) -> dict:
-    deadline = time.monotonic() + 25.0
+def _finish_allow(deadline: float) -> dict:
+    if time.monotonic() >= deadline:
+        return {
+            "decision": "deny",
+            "reason": "RUNTIME_GUARD_DEADLINE_EXCEEDED: PreToolUse exceeded the 25s hook budget; failing closed.",
+        }
+    return {"decision": "allow"}
+
+
+def _handle_pre_tool_use_inner(payload: dict, deadline: float) -> dict:
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "")
     tool_id = str(tool_call.get("id") or "")
@@ -2013,7 +2083,7 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                         "Fix: use the sanctioned status updater or ask the user to set HUMAN_CONTRACT_UNLOCK=1."
                     ),
                 }
-        return {"decision": "allow"}
+        return _finish_allow(deadline)
 
     if tool_name == "run_command":
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
@@ -2024,23 +2094,17 @@ def _handle_pre_tool_use(payload: dict) -> dict:
             lambda: _check_git_main_command(cmd, base_cwd, deadline),
         ):
             if time.monotonic() >= deadline:
-                return {
-                    "decision": "deny",
-                    "reason": "RUNTIME_GUARD_DEADLINE_EXCEEDED: PreToolUse exceeded the 25s hook budget; failing closed.",
-                }
+                return _finish_allow(deadline)
             reason = check_fn()
             if reason:
                 return {"decision": "deny", "reason": reason}
-        if time.monotonic() >= deadline:
-            return {
-                "decision": "deny",
-                "reason": "RUNTIME_GUARD_DEADLINE_EXCEEDED: PreToolUse exceeded the 25s hook budget; failing closed.",
-            }
-        return {"decision": "allow"}
+        return _finish_allow(deadline)
 
     if eff_name == "delegate_task":
         state_file = _state_dir(payload) / ".hook_state.json"
         metrics = _scan_transcript(payload.get("transcriptPath"), state_file, conv_id)
+        if time.monotonic() >= deadline:
+            return _finish_allow(deadline)
         role = str(eff_args.get("role") or "").strip().lower()
         if role != "review" and _at_red_watermark(metrics):
             kb = metrics["bytes"] // 1024
@@ -2057,7 +2121,7 @@ def _handle_pre_tool_use(payload: dict) -> dict:
         scratch_envs = {SCRATCH_ENV, *(item.strip() for item in os.environ.get("RUNTIME_GUARD_SCRATCH_ENVS", "").split(","))}
         if env_id:
             if env_id in scratch_envs:
-                return {"decision": "allow"}
+                return _finish_allow(deadline)
             return {
                 "decision": "deny",
                 "reason": (
@@ -2122,7 +2186,32 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                         "Retry shortly or set RUNTIME_GUARD_CLEAR_LOCK=1."
                     ),
                 }
-    return {"decision": "allow"}
+    return _finish_allow(deadline)
+
+
+def _handle_pre_tool_use(payload: dict) -> dict:
+    deadline = time.monotonic() + 24.8
+    result_box: list[dict] = []
+    exc_box: list[Exception] = []
+
+    def _worker() -> None:
+        try:
+            result_box.append(_handle_pre_tool_use_inner(payload, deadline))
+        except Exception as exc:  # noqa: BLE001 - fail-closed on any unexpected exception.
+            exc_box.append(exc)
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        return {
+            "decision": "deny",
+            "reason": "RUNTIME_GUARD_DEADLINE_EXCEEDED: PreToolUse exceeded the 25s hook budget; failing closed.",
+        }
+    if exc_box:
+        exc = exc_box[0]
+        return {"decision": "deny", "reason": f"RUNTIME_GUARD_INTERNAL_ERROR: {type(exc).__name__}: {exc}"}
+    return result_box[0] if result_box else _finish_allow(deadline)
 
 
 def _handle_post_tool_use(payload: dict) -> dict:

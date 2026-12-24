@@ -10,6 +10,11 @@ from collections.abc import Iterable
 HARNESS_FILES = frozenset(
     {"contract.json", "baseline_anchor.py", "protected_paths.py", "runtime_guard.py", "night.py", "budget.py"}
 )
+EXTERNAL_MODULES = frozenset({
+    "pytest", "unittest", "pip", "uv", "ruff", "mypy", "flake8", "black", "isort",
+    "venv", "ensurepip", "doctest", "compileall", "py_compile", "json", "http",
+    "pdb", "timeit", "cprofile", "profile", "trace",
+})
 MODULE_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 BARE_ARGUMENT = re.compile(r"[\w-]+")
 PYTHON_EXE = re.compile(r"(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?", re.IGNORECASE)
@@ -19,14 +24,15 @@ def _normalize(path: str) -> str:
     return posixpath.normpath(path.replace("\\", "/")).casefold()
 
 
-def extract_smoke_cmd_paths(smoke_cmd: str) -> list[str]:
-    """Collect relative path arguments and plausible Python package locations."""
+def _extract_smoke_targets(smoke_cmd: str) -> tuple[list[str], set[str]]:
+    """Collect relative path arguments and plausible local Python module locations."""
     lexer = shlex.shlex(smoke_cmd, posix=True, punctuation_chars=";&|<>")
     lexer.whitespace_split = True
     lexer.commenters = ""
     lexer.escape = ""
     tokens = list(lexer)
     found: dict[str, None] = {}
+    exact_modules: set[str] = set()
     i = 0
     executable = True
     python_script = False
@@ -54,9 +60,11 @@ def extract_smoke_cmd_paths(smoke_cmd: str) -> list[str]:
                 module = token[2:]
             if MODULE_NAME.fullmatch(module):
                 package = module.split(".", 1)[0].casefold()
-                found[f"{package}/"] = found[f"src/{package}/"] = None
-                if "." not in module:
-                    found[f"{package}.py"] = found[f"src/{package}.py"] = None
+                if package not in EXTERNAL_MODULES:
+                    found[f"{package}/"] = found[f"src/{package}/"] = None
+                    if "." not in module:
+                        exact_modules.add(f"{package}.py")
+                        exact_modules.add(f"src/{package}.py")
             python_script = False
             continue
         if token.startswith("-") and "=" not in token:
@@ -77,15 +85,25 @@ def extract_smoke_cmd_paths(smoke_cmd: str) -> list[str]:
                 # positionals can name directories (for example, pytest tests).
                 found[path if python_script else f"{path}/"] = None
         python_script = False
-    return list(found)
+    return list(found), exact_modules
+
+
+def extract_smoke_cmd_paths(smoke_cmd: str) -> list[str]:
+    """Collect relative path arguments and plausible Python package/module locations."""
+    found, exact_modules = _extract_smoke_targets(smoke_cmd)
+    out = dict.fromkeys(found)
+    for mod in sorted(exact_modules):
+        out[mod] = None
+    return list(out)
 
 
 def touches_protected_path(changed_paths: Iterable[str], contract: dict | None) -> tuple[bool, list[str]]:
     contract = contract or {}
+    smoke_paths, exact_modules = _extract_smoke_targets(contract.get("smoke_cmd") or "")
     declared = [
         *(contract.get("core_paths") or []),
         *(contract.get("frozen_paths") or []),
-        *extract_smoke_cmd_paths(contract.get("smoke_cmd") or ""),
+        *smoke_paths,
     ]
     prefixes = set()
     protect_root = False
@@ -104,6 +122,7 @@ def touches_protected_path(changed_paths: Iterable[str], contract: dict | None) 
         if (
             posixpath.basename(path) in HARNESS_FILES
             or "/ops/systemd/" in f"/{path}/"
+            or path in exact_modules
             or (protect_root and "/" not in path and not path.endswith(".md"))
             or any(prefix == "." or path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
         ):
