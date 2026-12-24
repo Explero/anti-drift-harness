@@ -1875,6 +1875,33 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
             parse_yaml_strict("settings: !!set {true: null, 1: null}\n")
         with pytest.raises(ValueError, match="duplicate YAML key"):
             parse_yaml_strict("<<: {epochs: 99, epochs: 10}\n")
+        # R11 P1-2: reusing a merged anchor with legal override MUST still succeed!
+        reused = parse_yaml_strict(
+            "defaults: &d {<<: {epochs: 90}, epochs: 10}\njob: {<<: *d}\n"
+        )
+        _req(
+            reused == {"defaults": {"epochs": 10}, "job": {"epochs": 10}},
+            f"valid reused merged anchor failed: {reused}",
+        )
+        # R11 P1-1: '--' end-of-options and '--label=--seed=17' MUST NOT mask seed!
+        from expkit.ledger import _normalize_ablation_command
+
+        a_dd = [
+            _normalize_ablation_command(
+                tmp_path / "arm", {"seed": s, "command": ["train.py", "--", "--seed", str(s)]},
+                "cfg.yaml", "r11",
+            )
+            for s in (17, 29)
+        ]
+        b_lbl = [
+            _normalize_ablation_command(
+                tmp_path / "arm", {"seed": s, "command": f"train.py --label=--seed={s}"},
+                "cfg.yaml", "r11",
+            )
+            for s in (17, 29)
+        ]
+        _req(a_dd[0] != a_dd[1], f"'-- --seed' was masked: {a_dd}")
+        _req(b_lbl[0] != b_lbl[1], f"'--label=--seed=' was masked: {b_lbl}")
     if not IS_WINDOWS:
         from expkit.ledger import _discover_candidate_modules
 

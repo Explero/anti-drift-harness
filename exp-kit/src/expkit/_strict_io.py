@@ -556,16 +556,20 @@ def parse_yaml_strict(text: str):
     import yaml
 
     class _StrictYamlLoader(yaml.SafeLoader):
-        pass
+        def __init__(self, stream):
+            super().__init__(stream)
+            self._flattened_map_nodes: set[int] = set()
 
     def _validate_mapping_node(loader, node, deep=False, *, visited=None):
         if not isinstance(node, yaml.MappingNode):
             raise yaml.constructor.ConstructorError(
                 None, None, f"expected a mapping node, but found {node.id}", node.start_mark
             )
+        node_id = id(node)
+        if node_id in loader._flattened_map_nodes:
+            return
         if visited is None:
             visited = set()
-        node_id = id(node)
         if node_id in visited:
             return
         visited.add(node_id)
@@ -598,6 +602,7 @@ def parse_yaml_strict(text: str):
     def _construct_strict_mapping(loader, node, deep=False):
         _validate_mapping_node(loader, node, deep=deep)
         loader.flatten_mapping(node)
+        loader._flattened_map_nodes.add(id(node))
         merged_types: dict[object, type] = {}
         for key_node, _ in node.value:
             key = loader.construct_object(key_node, deep=deep)

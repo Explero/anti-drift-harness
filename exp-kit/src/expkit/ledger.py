@@ -523,27 +523,50 @@ def _normalize_ablation_command(run_dir: Path, manifest: dict, norm_cfg_rel: str
             raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} empty command string")
         norm = _norm_paths(cmd)
         if seed_str is not None:
-            norm = re.sub(
-                r"(?i)((?:--seed|--random-seed|--random_seed|-s)(?:=|\s+))"
-                + re.escape(seed_str)
-                + r"(?=\s|$)",
-                r"\1<SEED>",
-                norm,
-            )
+            out_parts = []
+            after_ddash = False
+            prev_seed_flag = False
+            for part in re.split(r"(\s+)", norm):
+                if not part or part.isspace():
+                    out_parts.append(part)
+                    continue
+                if not after_ddash and part == "--":
+                    after_ddash = True
+                    prev_seed_flag = False
+                    out_parts.append(part)
+                    continue
+                if not after_ddash:
+                    if prev_seed_flag and part == seed_str:
+                        out_parts.append("<SEED>")
+                        prev_seed_flag = False
+                        continue
+                    m_eq = _SEED_EQ_RE.fullmatch(part)
+                    if m_eq and m_eq.group(2) == seed_str:
+                        out_parts.append(f"{m_eq.group(1)}=<SEED>")
+                        prev_seed_flag = False
+                        continue
+                    prev_seed_flag = part.lower() in _SEED_FLAGS
+                out_parts.append(part)
+            norm = "".join(out_parts)
         return ("str", norm)
     if isinstance(cmd, list) and cmd and all(isinstance(tok, str) for tok in cmd):
         out_tokens = []
+        after_ddash = False
         prev_seed_flag = False
         for tok in cmd:
             cur = _norm_paths(tok)
-            if prev_seed_flag and seed_str is not None and cur == seed_str:
-                cur = "<SEED>"
+            if not after_ddash and cur == "--":
+                after_ddash = True
                 prev_seed_flag = False
-            else:
-                m_eq = _SEED_EQ_RE.fullmatch(cur)
-                if m_eq and seed_str is not None and m_eq.group(2) == seed_str:
-                    cur = f"{m_eq.group(1)}=<SEED>"
-                prev_seed_flag = cur.lower() in _SEED_FLAGS
+            elif not after_ddash:
+                if prev_seed_flag and seed_str is not None and cur == seed_str:
+                    cur = "<SEED>"
+                    prev_seed_flag = False
+                else:
+                    m_eq = _SEED_EQ_RE.fullmatch(cur)
+                    if m_eq and seed_str is not None and m_eq.group(2) == seed_str:
+                        cur = f"{m_eq.group(1)}=<SEED>"
+                    prev_seed_flag = cur.lower() in _SEED_FLAGS
             out_tokens.append(cur)
         return ("list", tuple(out_tokens))
     raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} invalid command in manifest")
