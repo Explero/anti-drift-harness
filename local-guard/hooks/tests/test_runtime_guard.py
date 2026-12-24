@@ -23,10 +23,10 @@ import runtime_guard as rg
 def _run_hook(
     payload: dict, extra_env: dict[str, str] | None = None, encoding: str = "utf-8"
 ) -> tuple[int, dict]:
-    env = {**os.environ, "PYTHONUTF8": "1"}
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     if extra_env:
         env.update(extra_env)
-    cmd = ["cmd", "/c", f"{sys.executable} -X utf8 {SCRIPT}"] if os.name == "nt" else [sys.executable, "-X", "utf8", str(SCRIPT)]
+    cmd = ["cmd", "/c", f"{sys.executable} -B -X utf8 {SCRIPT}"] if os.name == "nt" else [sys.executable, "-B", "-X", "utf8", str(SCRIPT)]
     proc = subprocess.run(
         cmd,
         input=json.dumps(payload, ensure_ascii=False).encode(encoding),
@@ -1040,17 +1040,34 @@ def main() -> int:
             f"Protected upgrade merge against legacy v2.3 verifier must succeed, got {r_leg}",
         )
 
-        # Round-2 review regression probes:
-        # (a) External -m pytest must NOT trigger root-wide or src-wide protection
+        # Round-2/Round-3 review regression probes:
+        # (a) External -m pytest must NOT trigger root-wide or src-wide protection, while repo-local pytest.py IS protected
         _expect(
             pp.touches_protected_path(["LICENSE", "src/unrelated.py", "README.md"], {"smoke_cmd": "python -m pytest tests"}) == (False, []),
             "python -m pytest tests must not protect LICENSE or src/unrelated.py",
         )
         _expect(
+            pp.touches_protected_path(["pytest.py"], {"smoke_cmd": "python -m pytest tests"}) == (True, ["pytest.py"]),
+            "Repo-local shadowing pytest.py must be protected for python -m pytest tests",
+        )
+        _expect(
             pp.touches_protected_path(["src/unrelated.py"], {"smoke_cmd": "python -m examplecheck"}) == (False, []),
             "python -m examplecheck must not expand src/ wildcard to src/unrelated.py",
         )
-        # (b) Quoted prose containing sibling repo name does NOT false-positive, while entry #201 DOES match
+        # (b) Quoted prose containing sibling repo name does NOT false-positive, while bare wording & entry #201 DO match
+        for wording in ("Review the research repo", "Summarize research repo"):
+            r_word = rg.process_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(spaced_parent),
+                    "toolCall": {
+                        "id": f"w-{wording[:6]}",
+                        "name": "delegate_task",
+                        "args": {"role": "review", "task": wording},
+                    },
+                }
+            )
+            _expect(r_word.get("decision") == "deny", f"{wording!r} must deny WORKTREE_REQUIRED, got {r_word}")
         r_prose = rg.process_event(
             {
                 "hookEventName": "PreToolUse",

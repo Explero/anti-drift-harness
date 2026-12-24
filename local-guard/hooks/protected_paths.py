@@ -10,11 +10,6 @@ from collections.abc import Iterable
 HARNESS_FILES = frozenset(
     {"contract.json", "baseline_anchor.py", "protected_paths.py", "runtime_guard.py", "night.py", "budget.py"}
 )
-EXTERNAL_MODULES = frozenset({
-    "pytest", "unittest", "pip", "uv", "ruff", "mypy", "flake8", "black", "isort",
-    "venv", "ensurepip", "doctest", "compileall", "py_compile", "json", "http",
-    "pdb", "timeit", "cprofile", "profile", "trace",
-})
 MODULE_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 BARE_ARGUMENT = re.compile(r"[\w-]+")
 PYTHON_EXE = re.compile(r"(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?", re.IGNORECASE)
@@ -60,11 +55,10 @@ def _extract_smoke_targets(smoke_cmd: str) -> tuple[list[str], set[str]]:
                 module = token[2:]
             if MODULE_NAME.fullmatch(module):
                 package = module.split(".", 1)[0].casefold()
-                if package not in EXTERNAL_MODULES:
-                    found[f"{package}/"] = found[f"src/{package}/"] = None
-                    if "." not in module:
-                        exact_modules.add(f"{package}.py")
-                        exact_modules.add(f"src/{package}.py")
+                found[f"{package}/"] = found[f"src/{package}/"] = None
+                if "." not in module:
+                    exact_modules.add(f"{package}.py")
+                    exact_modules.add(f"src/{package}.py")
             python_script = False
             continue
         if token.startswith("-") and "=" not in token:

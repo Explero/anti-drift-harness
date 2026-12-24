@@ -1364,6 +1364,7 @@ def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None
                 verify_failure = reason
         finally:
             cleanup_timeout = max(0.2, min(2.0, deadline - time.monotonic()))
+            still_registered = False
             if checkout_started:
                 removed = False
                 try:
@@ -1374,7 +1375,7 @@ def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None
                     records = rec_proc.stdout.split(b"\0") if rec_proc.returncode == 0 else []
                     if any(r.startswith(b"worktree ") and Path(os.fsdecode(r[9:])) == worktree for r in records):
                         rm_proc = _run_process_tree(
-                            [*git_cmd, "worktree", "remove", "--force", str(worktree)],
+                            [*git_cmd, "worktree", "remove", "--force", "--force", str(worktree)],
                             cwd=repo, env=env, timeout=max(0.2, min(2.0, deadline - time.monotonic())),
                         )
                         removed = rm_proc.returncode == 0
@@ -1382,10 +1383,11 @@ def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None
                     pass
                 if not removed:
                     try:
-                        _run_process_tree(
-                            [*git_cmd, "worktree", "remove", "--force", str(worktree)],
+                        rm2 = _run_process_tree(
+                            [*git_cmd, "worktree", "remove", "--force", "--force", str(worktree)],
                             cwd=repo, env=env, timeout=max(0.2, min(2.0, deadline - time.monotonic())),
                         )
+                        removed = rm2.returncode == 0
                     except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
                         pass
             shutil.rmtree(run_dir, ignore_errors=True)
@@ -1400,10 +1402,25 @@ def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None
                     )
                 except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
                     pass
+                if not removed:
+                    try:
+                        chk = _run_process_tree(
+                            [*git_cmd, "worktree", "list", "--porcelain", "-z"],
+                            cwd=repo, env=env, timeout=max(0.2, min(1.0, deadline - time.monotonic())),
+                        )
+                        if chk.returncode == 0:
+                            still_registered = any(
+                                r.startswith(b"worktree ") and Path(os.fsdecode(r[9:])) == worktree
+                                for r in chk.stdout.split(b"\0")
+                            )
+                        else:
+                            still_registered = True
+                    except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
+                        still_registered = True
         if verify_failure:
             return verify_failure
-        if run_dir.exists():
-            return f"CLEANUP_INCOMPLETE: temporary verification directory could not be removed ({run_dir})."
+        if run_dir.exists() or still_registered:
+            return f"CLEANUP_INCOMPLETE: temporary verification worktree could not be fully removed ({run_dir})."
         return None
     except (subprocess.TimeoutExpired, TimeoutError) as exc:
         return f"Verification timed out: {exc}. {_git_merge_hint(repo, sha, data_root, worktree)}"
@@ -1994,10 +2011,6 @@ def _prune_locks(
     return kept
 
 
-TASK_TARGET_CUE_RE = (
-    r"(?:review|audit|check|inspect|analyze|verify|test|read|open|edit|fix|refactor|"
-    r"in|under|inside|at|on|for|of|repo|repository|dir|directory|folder|project|path|:)"
-)
 QUOTED_SPAN_RE = re.compile(r'''"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`''')
 
 
@@ -2022,10 +2035,7 @@ def _task_names_git_repo(task: str, cwd: Path) -> bool:
             if not (child.is_dir() and (child / ".git").exists()):
                 continue
             escaped = re.escape(child.name.casefold())
-            if re.search(rf"(?<![\w.-]){escaped}[\\/]", unquoted_cf) or re.search(
-                rf"(?:^|[\s(,]){TASK_TARGET_CUE_RE}[\s]+{escaped}(?![\w.-])",
-                unquoted_cf,
-            ):
+            if re.search(rf"(?<![\w.-]){escaped}(?![\w.-])", unquoted_cf):
                 return True
     except OSError:
         pass
