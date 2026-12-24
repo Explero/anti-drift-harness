@@ -836,11 +836,11 @@ def encode_v2_compat_cfg(obj, ignored_keys: frozenset[str]) -> bytes:
 def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[str]) -> bytes:
     if isinstance(config_bytes, bytes):
         try:
-            raw = config_bytes.decode("utf-8-sig")
+            raw = config_bytes.decode("utf-8")
         except UnicodeDecodeError:
             return config_bytes
     else:
-        raw = str(config_bytes).lstrip("\ufeff")
+        raw = str(config_bytes)
     try:
         return encode_v2_compat_cfg(json.loads(raw), ignored_keys)
     except (ValueError, TypeError):
@@ -849,7 +849,9 @@ def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[st
         return encode_v2_compat_cfg(tomllib.loads(raw), ignored_keys)
     except (ValueError, TypeError):
         pass
-    try:
-        return encode_v2_compat_cfg(parse_yaml_strict(raw), ignored_keys)
-    except (ImportError, ValueError):
-        return _normalize_yaml_text_fallback(raw, ignored_keys)
+    if not raw.startswith("\ufeff"):
+        try:
+            return encode_v2_compat_cfg(parse_yaml_strict(raw), ignored_keys)
+        except (ImportError, ValueError):
+            pass
+    return _normalize_yaml_text_fallback(raw, ignored_keys)

@@ -5,6 +5,7 @@ import math
 import statistics
 from collections.abc import Sequence
 from decimal import Decimal
+from fractions import Fraction
 
 from ._strict_io import (
     FINAL_SPLITS,
@@ -84,9 +85,14 @@ def _load_validated_split(
     return by_id, eval_ver
 
 
-def _to_finite_num(val: Decimal) -> float | Decimal:
-    as_float = float(val)
-    return as_float if math.isfinite(as_float) else val
+def _to_finite_num(val: Fraction) -> float | Decimal:
+    try:
+        as_float = float(val)
+    except OverflowError:
+        as_float = math.inf if val >= 0 else -math.inf
+    if math.isfinite(as_float):
+        return as_float
+    return Decimal(val.numerator) / Decimal(val.denominator)
 
 
 def _render_diff_table(title: str, items: Sequence[dict]) -> list[str]:
@@ -169,22 +175,22 @@ def build_error_diff_table(
             )
         y_old = float(prev["y_pred"])
         y_new = float(cur["y_pred"])
-        d_err_old = abs(Decimal(y_old) - Decimal(y_true_old))
-        d_err_new = abs(Decimal(y_new) - Decimal(y_true_new))
-        d_delta = d_err_new - d_err_old
+        f_err_old = abs(Fraction(y_old) - Fraction(y_true_old))
+        f_err_new = abs(Fraction(y_new) - Fraction(y_true_new))
+        f_delta = f_err_new - f_err_old
         smiles = cur.get("smiles") if cur.get("smiles") is not None else prev.get("smiles")
         diffs.append(
             (
-                d_delta,
+                f_delta,
                 {
                     "sample_id": sid,
                     "smiles": smiles,
                     "y_true": y_true_new,
                     "y_old": y_old,
                     "y_new": y_new,
-                    "err_old": _to_finite_num(d_err_old),
-                    "err_new": _to_finite_num(d_err_new),
-                    "delta_err": _to_finite_num(d_delta),
+                    "err_old": _to_finite_num(f_err_old),
+                    "err_new": _to_finite_num(f_err_new),
+                    "delta_err": _to_finite_num(f_delta),
                 },
             )
         )

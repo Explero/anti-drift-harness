@@ -661,6 +661,22 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
         and ov_res["regressions"][0]["delta_err"] > 0,
         f"overflow regression dropped: {ov_res}",
     )
+    # R15 P2-1: catastrophic cancellation (-1e308 vs 1.0/2.0) MUST preserve exact delta_err == +1
+    _write_run(
+        runs_root, "p", "r15_can_old",
+        rows=[{"sample_id": "c1", "split": "val", "y_true": -1e308, "y_pred": 1.0}],
+    )
+    _write_run(
+        runs_root, "p", "r15_can_new",
+        rows=[{"sample_id": "c1", "split": "val", "y_true": -1e308, "y_pred": 2.0}],
+    )
+    can_res = build_error_diff_table("p", "r15_can_new", "r15_can_old", split="val")
+    _req(
+        len(can_res["regressions"]) == 1
+        and can_res["regressions"][0]["sample_id"] == "c1"
+        and can_res["regressions"][0]["delta_err"] == 1.0,
+        f"cancellation regression dropped: {can_res}",
+    )
 
     # R5 P2-2: C1 Unicode control characters U+0080..U+009F rejected
     from expkit._strict_io import validate_single_name
@@ -1919,6 +1935,13 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
     _req(
         compute_hyp_fingerprint("diff-sig", b'{"upper_bound":1e400,"lr":0.1}') == expected_inf_fp,
         "v2.1 JSON 1e400 hyp_fingerprint backward compatibility broken",
+    )
+    # R15 P1-1: UTF-8 BOM-prefixed legacy JSON matches exact v2.1 fingerprint 3edd48c64595d1c9
+    bom_json = bytes.fromhex("efbbbf") + b'{"lr":0.1, "seed":1}'
+    _req(
+        compute_hyp_fingerprint("diff-sig", bom_json)
+        == hashlib.sha256(b"diff-sig\0" + bom_json).hexdigest()[:16],
+        "v2.1 UTF-8 BOM JSON hyp_fingerprint backward compatibility broken",
     )
     # R10 P2-1: YAML bool key {true: 9} MUST NOT collide with string key {"true": 9}
     _req(
