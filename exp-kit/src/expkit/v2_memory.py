@@ -37,7 +37,7 @@ def _fail(code, msg):
 
 
 def _is_num(val):
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+    return _sio.is_finite_float_num(val)
 
 
 def _sha(data, n=16):

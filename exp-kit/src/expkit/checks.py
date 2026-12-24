@@ -620,6 +620,18 @@ def assert_domain_bounds_and_baseline_parity(
     return True
 
 
+def _normalize_seed(seed, label: str):
+    if isinstance(seed, bool) or type(seed).__name__ == "bool_":
+        raise ValueError(f"INVALID_SEED: seed in {label} must not be bool")
+    if isinstance(seed, numbers.Integral):
+        return int(seed)
+    if isinstance(seed, str):
+        if not seed.strip():
+            raise ValueError(f"INVALID_SEED: seed in {label} must not be blank")
+        return seed
+    raise ValueError(f"INVALID_SEED: seed in {label} must be an integer or non-empty string")
+
+
 def compare_arms(
     baseline_runs,
     candidate_runs,
@@ -641,24 +653,15 @@ def compare_arms(
         candidate = list(candidate_runs)
     except TypeError as error:
         raise ValueError("arms must be sequences") from error
+    arm_seed_sets = {}
     for label, arm in (("baseline", baseline), ("candidate", candidate)):
         if len(arm) < min_seeds:
             raise ValueError(f"UNDER_SEEDED: {label} has {len(arm)} runs, need {min_seeds}")
-        seeds = []
-        for run in arm:
-            seed = _run_field(run, "seed")
-            if (
-                isinstance(seed, bool)
-                or type(seed).__name__ == "bool_"
-                or not isinstance(seed, numbers.Integral)
-            ):
-                raise ValueError(f"INVALID_SEED: seed in {label} must be an integer (not bool)")
-            seeds.append(int(seed))
+        seeds = [_normalize_seed(_run_field(run, "seed"), label) for run in arm]
         if len(seeds) != len(set(seeds)):
             raise ValueError(f"duplicate seed in {label}")
-    if {int(_run_field(r, "seed")) for r in baseline} != {
-        int(_run_field(r, "seed")) for r in candidate
-    }:
+        arm_seed_sets[label] = set(seeds)
+    if arm_seed_sets["baseline"] != arm_seed_sets["candidate"]:
         raise ValueError("SEED_MISMATCH: baseline and candidate must evaluate identical seeds")
     nuisance = None
     values = []

@@ -11,15 +11,17 @@ from pathlib import Path
 
 from ._strict_io import (
     FINAL_SPLITS,
+    is_link_or_reparse,
     load_validated_diag_run,
     read_bytes_no_symlink,
+    read_strict_json_file,
     validate_single_name,
 )
+from .checks import validate_safe_relative_path
 from .v1_guards import GuardError, check_id_sets
 from .v2_memory import (
     TAGGER_VERSION,
     _fail,
-    _is_num,
     _read,
     _state,
     load_predictions,
@@ -31,7 +33,16 @@ _DIFF_PROV_KEYS = (
     "split_manifest_hash",
     "split_manifest_sha256",
     "split_manifest_present",
+    "data_manifest_sha256",
 )
+
+
+def _is_exact_num(val: object) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    return isinstance(val, float) and math.isfinite(val)
 
 
 def _escape_md_cell(value: object) -> str:
@@ -68,11 +79,64 @@ def _provenance_sig(run_dir: Path, manifest: dict) -> dict[str, object]:
             _fail("INVALID_ERROR_RECEIPT", "conflicting split_manifest.json digests in run_dir")
         split_sha = digests[0] if digests else None
     present = manifest.get("split_manifest_present", split_sha is not None)
+
+    raw_dm = manifest.get("data_manifest_sha256")
+    if "data_manifest_sha256" in manifest and raw_dm is not None:
+        if not isinstance(raw_dm, str) or not raw_dm.strip():
+            _fail("INVALID_ERROR_RECEIPT", "invalid data_manifest_sha256 in manifest")
+        mf_dm_sha: str | None = str(_norm_prov_val(raw_dm))
+    else:
+        mf_dm_sha = None
+    dm_sha = mf_dm_sha
+    code_dir = run_dir / "code"
+    contract_path = code_dir / "contract.json"
+    if (
+        is_link_or_reparse(code_dir)
+        or contract_path.is_symlink()
+        or is_link_or_reparse(contract_path)
+    ):
+        _fail("INVALID_ERROR_RECEIPT", "symlink/reparse disallowed in archived contract.json")
+    if contract_path.exists():
+        if not contract_path.is_file():
+            _fail("INVALID_ERROR_RECEIPT", "archived contract.json is not a regular file")
+        try:
+            c_obj, _, _ = read_strict_json_file(
+                contract_path, str(contract_path), stop_at=run_dir, require_single_link=True
+            )
+        except (OSError, ValueError) as error:
+            _fail("INVALID_ERROR_RECEIPT", f"invalid archived contract.json: {error}")
+        if (
+            isinstance(c_obj, dict)
+            and "data_manifest" in c_obj
+            and c_obj["data_manifest"] is not None
+        ):
+            try:
+                dm_rel = validate_safe_relative_path(c_obj["data_manifest"], "data_manifest")
+            except ValueError as error:
+                _fail("INVALID_ERROR_RECEIPT", f"invalid archived data_manifest path: {error}")
+            dm_file = code_dir / dm_rel
+            if dm_file.is_symlink() or is_link_or_reparse(dm_file) or not dm_file.is_file():
+                _fail("INVALID_ERROR_RECEIPT", f"archived data_manifest missing: {dm_rel}")
+            try:
+                dm_bytes, _ = read_bytes_no_symlink(
+                    dm_file, stop_at=code_dir, label=dm_rel, require_single_link=True
+                )
+            except (OSError, ValueError) as error:
+                _fail("INVALID_ERROR_RECEIPT", f"unreadable archived data_manifest: {error}")
+            disk_dm_sha = hashlib.sha256(dm_bytes).hexdigest()
+            if mf_dm_sha is not None and mf_dm_sha != disk_dm_sha:
+                _fail(
+                    "INVALID_ERROR_RECEIPT",
+                    "data_manifest_sha256 disagrees with archived data_manifest",
+                )
+            dm_sha = disk_dm_sha
+
     return {
         "data_hash": _norm_prov_val(manifest.get("data_hash")),
         "split_manifest_hash": _norm_prov_val(manifest.get("split_manifest_hash")),
         "split_manifest_sha256": split_sha,
         "split_manifest_present": present,
+        "data_manifest_sha256": dm_sha,
     }
 
 
@@ -122,15 +186,15 @@ def _load_validated_split(
                 "FINAL_TEST_FORBIDDEN",
                 f"sample_id {sid!r} is not listed in split_manifest[{split!r}]",
             )
-        if not (_is_num(row["y_true"]) and _is_num(row["y_pred"])):
+        if not (_is_exact_num(row["y_true"]) and _is_exact_num(row["y_pred"])):
             _fail("MALFORMED_PREDS", f"non-finite prediction values for sample_id {sid!r}")
         row["sample_id"] = sid
         by_id[sid] = row
     return by_id, eval_ver, prov
 
 
-def _to_finite_num(val: Fraction) -> int | float | Decimal:
-    if val.denominator == 1 and abs(val.numerator) >= (1 << 53):
+def _to_finite_num(val: Fraction, *, prefer_int: bool = False) -> int | float | Decimal:
+    if prefer_int and val.denominator == 1:
         return val.numerator
     try:
         as_float = float(val)
@@ -142,9 +206,9 @@ def _to_finite_num(val: Fraction) -> int | float | Decimal:
 
 
 def _fmt_cell(val: float | Decimal, *, signed: bool = False) -> str:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return f"{val:+d}" if signed else f"{val:d}"
     spec = "+.4g" if signed else ".4g"
-    if isinstance(val, int) and abs(val) >= (1 << 53):
-        return format(Decimal(val), spec)
     return format(val, spec)
 
 
@@ -250,6 +314,10 @@ def build_error_diff_table(
         f_err_old = abs(f_y_old - f_yt_old)
         f_err_new = abs(f_y_new - f_yt_new)
         f_delta = f_err_new - f_err_old
+        yt_new_int = isinstance(raw_yt_new, int) and not isinstance(raw_yt_new, bool)
+        yt_old_int = isinstance(raw_yt_old, int) and not isinstance(raw_yt_old, bool)
+        yo_int = isinstance(prev["y_pred"], int) and not isinstance(prev["y_pred"], bool)
+        yn_int = isinstance(cur["y_pred"], int) and not isinstance(cur["y_pred"], bool)
         smiles = cur.get("smiles") if cur.get("smiles") is not None else prev.get("smiles")
         diffs.append(
             (
@@ -257,12 +325,14 @@ def build_error_diff_table(
                 {
                     "sample_id": sid,
                     "smiles": smiles,
-                    "y_true": _to_finite_num(f_yt_new),
-                    "y_old": _to_finite_num(f_y_old),
-                    "y_new": _to_finite_num(f_y_new),
-                    "err_old": _to_finite_num(f_err_old),
-                    "err_new": _to_finite_num(f_err_new),
-                    "delta_err": _to_finite_num(f_delta),
+                    "y_true": _to_finite_num(f_yt_new, prefer_int=yt_new_int),
+                    "y_old": _to_finite_num(f_y_old, prefer_int=yo_int),
+                    "y_new": _to_finite_num(f_y_new, prefer_int=yn_int),
+                    "err_old": _to_finite_num(f_err_old, prefer_int=yo_int or yt_old_int),
+                    "err_new": _to_finite_num(f_err_new, prefer_int=yn_int or yt_new_int),
+                    "delta_err": _to_finite_num(
+                        f_delta, prefer_int=yo_int or yn_int or (yt_old_int and yt_new_int)
+                    ),
                 },
             )
         )
@@ -340,15 +410,27 @@ def discover_error_slices(
     for row in rows:
         clean_row = []
         for val in row:
-            if not _is_num(val):
+            if not _is_exact_num(val):
                 raise ValueError(f"feature value must be a finite number, got {val!r}")
-            clean_row.append(float(val))
+            try:
+                fval = float(val)
+            except OverflowError as error:
+                raise ValueError(f"feature value overflows float: {val!r}") from error
+            if not math.isfinite(fval):
+                raise ValueError(f"feature value must be a finite number, got {val!r}")
+            clean_row.append(fval)
         clean_x.append(clean_row)
     clean_y = []
     for val in errs:
-        if not _is_num(val):
+        if not _is_exact_num(val):
             raise ValueError(f"error value must be a finite number, got {val!r}")
-        clean_y.append(float(val))
+        try:
+            fval = float(val)
+        except OverflowError as error:
+            raise ValueError(f"error value overflows float: {val!r}") from error
+        if not math.isfinite(fval):
+            raise ValueError(f"error value must be a finite number, got {val!r}")
+        clean_y.append(fval)
 
     if feature_names is not None:
         names = list(feature_names)

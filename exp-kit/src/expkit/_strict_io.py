@@ -780,6 +780,15 @@ def _normalize_yaml_text_fallback(text: str, ignored_keys: frozenset[str]) -> by
     return "".join(out).encode("utf-8")
 
 
+def is_finite_float_num(val: object) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
+
+
 def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
     """Normalize YAML config via strict PyYAML (falling back safely if unavailable/non-YAML)."""
     try:

@@ -323,10 +323,21 @@ def test_ablation_single_hypothesis_and_target_slices():
     with pytest.raises(GuardError, match="ABLATION_INSUFFICIENT_MODULES"):
         assert_leave_one_out_ablation(full, {"mod_a": minus_a})
 
-    # P0-04: bool / None / string seeds rejected in compare_arms
-    bad_seeds = [{**full[0], "seed": False}, full[1], full[2]]
-    with pytest.raises(ValueError, match="INVALID_SEED"):
-        compare_arms(bad_seeds, full)
+    # R18 P2-2: bool / None / blank / float seeds rejected, legacy string seeds ("0","1","2")
+    # preserved 100% identically to v2.1/v2.2 while int-vs-str mismatches still fail SEED_MISMATCH!
+    for bad_seed in (False, True, None, "", "   ", 0.5):
+        bad_seeds = [{**full[0], "seed": bad_seed}, full[1], full[2]]
+        with pytest.raises(ValueError, match="INVALID_SEED"):
+            compare_arms(bad_seeds, full)
+    str_base = [{**r, "seed": str(i)} for i, r in enumerate(_arm([0.5, 0.6, 0.7]))]
+    str_cand = [{**r, "seed": str(i)} for i, r in enumerate(_arm([0.1, 0.2, 0.3]))]
+    str_res = compare_arms(str_base, str_cand)
+    _req(
+        str_res["verdict"] == "WIN" and abs(str_res["delta"] - 0.4) < 1e-12,
+        f"legacy string seeds broken: {str_res}",
+    )
+    with pytest.raises(ValueError, match="SEED_MISMATCH"):
+        compare_arms(_arm([0.5, 0.6, 0.7]), str_cand)
 
     # Single-hypothesis scope (including P2-02 case & R3 POSIX case-sensitive distinct files)
     _req(assert_single_hypothesis_scope(["modules/mod_a.py", "configs/a.yaml", "docs/x.md"])["ok"])
@@ -694,9 +705,69 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
         and int_res["regressions"][0]["y_new"] == 9007199254740993
         and int_res["regressions"][0]["err_old"] == 9007199254740992
         and int_res["regressions"][0]["err_new"] == 9007199254740993
-        and int_res["regressions"][0]["delta_err"] == 1.0,
+        and int_res["regressions"][0]["delta_err"] == 1
+        and "9007199254740992" in int_res["markdown"]
+        and "9007199254740993" in int_res["markdown"]
+        and "9.007e+15" not in int_res["markdown"],
         f"large-int regression dropped or rounded: {int_res}",
     )
+    # R18 P2-1: huge finite integer 10**400 MUST NOT raise OverflowError in diff table or _is_num
+    huge_val = 10**400
+    _write_run(
+        runs_root, "p", "r18_huge_int",
+        rows=[{"sample_id": "s", "split": "val", "y_true": 0, "y_pred": huge_val}],
+    )
+    huge_res = build_error_diff_table("p", "r18_huge_int", "r16_int_old", split="val")
+    _req(
+        len(huge_res["regressions"]) == 1
+        and huge_res["regressions"][0]["y_new"] == huge_val
+        and huge_res["regressions"][0]["err_new"] == huge_val
+        and huge_res["regressions"][0]["delta_err"] == huge_val - 9007199254740992
+        and str(huge_val) in huge_res["markdown"],
+        f"10**400 diff table failed: {huge_res}",
+    )
+    from expkit.v2_memory import _is_num as _v2_is_num
+
+    _req(_v2_is_num(huge_val) is False, "v2_memory._is_num must return False without OverflowError")
+    # R18 P1: diff table MUST reject differing data_manifest_sha256 (manifest or archived file)!
+    dm_sha_a = hashlib.sha256(b"frozen-list-A").hexdigest()
+    dm_sha_b = hashlib.sha256(b"frozen-list-B").hexdigest()
+    _write_run(
+        runs_root, "p", "r18_dm_old",
+        manifest={"data_hash": "a" * 64, "data_manifest_sha256": dm_sha_a},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0, "y_pred": 0}],
+    )
+    _write_run(
+        runs_root, "p", "r18_dm_new",
+        manifest={"data_hash": "a" * 64, "data_manifest_sha256": dm_sha_b},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0, "y_pred": 1}],
+    )
+    with pytest.raises(GuardError, match="INVALID_ERROR_RECEIPT"):
+        build_error_diff_table("p", "r18_dm_new", "r18_dm_old", split="val")
+    _write_run(
+        runs_root, "p", "r18_dm_none",
+        manifest={"data_hash": "a" * 64},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0, "y_pred": 1}],
+    )
+    with pytest.raises(GuardError, match="INVALID_ERROR_RECEIPT"):
+        build_error_diff_table("p", "r18_dm_none", "r18_dm_old", split="val")
+    _write_run(
+        runs_root, "p", "r18_dm_same_upper",
+        manifest={"data_hash": "a" * 64, "data_manifest_sha256": dm_sha_a.upper()},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0, "y_pred": 1}],
+    )
+    dm_ok = build_error_diff_table("p", "r18_dm_same_upper", "r18_dm_old", split="val")
+    _req(len(dm_ok["regressions"]) == 1, f"matching data_manifest_sha256 failed: {dm_ok}")
+    d_arc_a = _write_run(
+        runs_root, "p", "r18_arc_a",
+        manifest={"data_hash": "a" * 64, "data_manifest_sha256": dm_sha_a},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0, "y_pred": 0}],
+    )
+    (d_arc_a / "code/locked").mkdir(parents=True)
+    (d_arc_a / "code/contract.json").write_text(json.dumps({"data_manifest": "locked/data.sha256"}))
+    (d_arc_a / "code/locked/data.sha256").write_bytes(b"frozen-list-B")
+    with pytest.raises(GuardError, match="INVALID_ERROR_RECEIPT"):
+        build_error_diff_table("p", "r18_arc_a", "r18_dm_old", split="val")
     # R17 P1-2: diff table MUST reject differing data_hash OR differing SMILES for same sample_id!
     _write_run(
         runs_root, "p", "r17_dh_old",
