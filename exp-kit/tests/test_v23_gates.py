@@ -574,7 +574,10 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
     )
     with pytest.raises(GuardError, match="MALFORMED_PREDS"):
         build_error_diff_table("p", "../q/q_new", "../q/q_old", split="val")
-    # (e) R4 P0-2 & P1-3: split_manifest_present=True with null SHA rejected; dup manifest rejected
+    # (e) R4 P0-2 & P1-3 + R5 P0-B, P1-5, P2-1, P2-2:
+    # split_manifest_present=True requires explicit split_manifest_sha256;
+    # project.toml split_manifest_hash cannot be cleared by empty/null manifest hash;
+    # explicit null project/run_id rejected; C1 Unicode control chars (U+0080..U+009F) rejected!
     p02_b = _write_run(
         runs_root, "p", "p02_b",
         manifest={"split_manifest_present": True, "split_manifest_sha256": None},
@@ -590,6 +593,53 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
         (d / "prepare_and_eval/split_manifest.json").write_text('{"val":["T"]}')
     with pytest.raises(GuardError, match="FINAL_TEST_FORBIDDEN"):
         build_error_diff_table("p", "p02_c", "p02_b", split="val")
+
+    # R5 P2-1: split_manifest_present=True WITHOUT explicit split_manifest_sha256 rejected
+    no_dedicated_b = _write_run(
+        runs_root, "p", "nod_b",
+        manifest={"split_manifest_present": True, "split_manifest_hash": sm_sha},
+        rows=[{"sample_id": "V", "split": "val", "y_true": 1.0, "y_pred": 1.0}],
+    )
+    no_dedicated_c = _write_run(
+        runs_root, "p", "nod_c",
+        manifest={"split_manifest_present": True, "split_manifest_hash": sm_sha},
+        rows=[{"sample_id": "V", "split": "val", "y_true": 1.0, "y_pred": 2.0}],
+    )
+    for d in (no_dedicated_b, no_dedicated_c):
+        (d / "prepare_and_eval").mkdir(exist_ok=True)
+        (d / "prepare_and_eval/split_manifest.json").write_bytes(sm_bytes)
+    with pytest.raises(GuardError, match="FINAL_TEST_FORBIDDEN"):
+        build_error_diff_table("p", "nod_c", "nod_b", split="val")
+
+    # R5 P0-B: empty/null manifest split_manifest_hash cannot override project.toml hash!
+    (Path(records_root) / "p_r5").mkdir(parents=True, exist_ok=True)
+    (Path(records_root) / "p_r5" / "project.toml").write_text(
+        f'split_manifest_hash = "{sm_sha}"\n'
+    )
+    for rid, pred_v in (("r5_old", 43.0), ("r5_new", 0.0)):
+        r5d = _write_run(
+            runs_root, "p_r5", rid,
+            manifest={"split_manifest_hash": ""},
+            rows=[{"sample_id": "T", "split": "val", "y_true": 43.0, "y_pred": pred_v}],
+        )
+        (r5d / "prepare_and_eval").mkdir(exist_ok=True)
+        (r5d / "prepare_and_eval/split_manifest.json").write_text('{"val":["T"]}')
+    with pytest.raises(GuardError, match="FINAL_TEST_FORBIDDEN"):
+        build_error_diff_table("p_r5", "r5_new", "r5_old", split="val")
+
+    # R5 P1-5: explicit null project or run_id rejected
+    null_id_dir = _write_run(runs_root, "p", "null_id", rows=base_rows)
+    (null_id_dir / "manifest.json").write_text(json.dumps({"run_id": None, "project": None}))
+    with pytest.raises(GuardError, match="MALFORMED_PREDS"):
+        inspect_errors("p", "null_id")
+
+    # R5 P2-2: C1 Unicode control characters U+0080..U+009F rejected
+    from expkit._strict_io import validate_single_name
+
+    for codept in range(0x80, 0xA0):
+        with pytest.raises(ValueError, match="invalid"):
+            validate_single_name(f"proj{chr(codept)}x", "project")
+
     dup_mf_dir = _write_run(runs_root, "p", "dup_mf", rows=base_rows)
     (dup_mf_dir / "manifest.json").write_text(
         '{"run_id":"dup_mf","project":"p","split_manifest_hash":"a","split_manifest_hash":"b"}'
@@ -1557,6 +1607,120 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
     (records / "化学/project.toml").write_text('require_audit = false\n')
     k_uni = _cli("verdict", "uni_r1", "keep", "--project", "化学", "--reason", "ok", env=env)
     _req(k_uni.returncode == 0, k_uni.stderr)
+
+    # R5 P0-A: file-removal ablation with tampered/missing config OR full_runs seed2 epochs=1
+    # MUST ALL FAIL!
+    fc_cfg = json.dumps({"epochs": 100}).encode()
+    fc_bad = json.dumps({"epochs": 1}).encode()
+    fc_sha = hashlib.sha256(fc_cfg).hexdigest()
+    for rname, rseed, rval, rmods, rsha, rcfg in [
+        ("fr_s7", 7, 0.60, ("alpha", "beta"), head_sha, fc_cfg),
+        ("fr_s8", 8, 0.61, ("alpha", "beta"), head_sha, fc_cfg),
+        ("fr_s9", 9, 0.59, ("alpha", "beta"), head_sha, fc_cfg),
+        ("fma_7", 7, 0.90, ("beta",), alt_sha_a, fc_cfg),
+        ("fma_8", 8, 0.91, ("beta",), alt_sha_a, fc_cfg),
+        ("fma_9", 9, 0.89, ("beta",), alt_sha_a, fc_cfg),
+        ("fmb_7", 7, 0.92, ("alpha",), alt_sha_b, fc_cfg),
+        ("fmb_8", 8, 0.91, ("alpha",), alt_sha_b, fc_cfg),
+        ("fmb_9", 9, 0.93, ("alpha",), alt_sha_b, fc_cfg),
+    ]:
+        rd = _write_run(
+            runs, "chem_proj", rname,
+            manifest={
+                "repo_path": str(repo), "git_sha": rsha, "command": "predict yield mae",
+                "seed": rseed, "config_path": "cfg.json", "config_sha256": fc_sha,
+            },
+            rows=_diag_rows(150), slice_metrics={"ood": {"n": 25, "mae": 0.60}},
+            final_metrics={"val_mae": rval},
+        )
+        (rd / "code/seal").mkdir(parents=True)
+        (rd / "code/modules").mkdir(parents=True)
+        (rd / "code/contract.json").write_bytes(main_c2)
+        (rd / "code/seal/train.sha256").write_text("orig\n")
+        for m in rmods:
+            (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+        (rd / "code/cfg.json").write_bytes(rcfg)
+    ab_fr = tmp_path / "ab_fr.json"
+    ab_fr.write_text(json.dumps({
+        "full_runs": _bound_arm([("fr_s7", 7, 0.60), ("fr_s8", 8, 0.61), ("fr_s9", 9, 0.59)]),
+        "minus_module_runs": {
+            "alpha": _bound_arm([("fma_7", 7, 0.90), ("fma_8", 8, 0.91), ("fma_9", 9, 0.89)]),
+            "beta": _bound_arm([("fmb_7", 7, 0.92), ("fmb_8", 8, 0.91), ("fmb_9", 9, 0.93)]),
+        },
+    }))
+    # (a) Tamper fma_7 cfg on disk keeping old hash -> FAIL
+    (runs / "chem_proj/fma_7/code/cfg.json").write_bytes(fc_bad)
+    k_fr1 = _cli("verdict", "fr_s7", "keep", "--project", "chem_proj", "--reason", "t1", "--ablation-json", str(ab_fr), env=env)  # noqa: E501
+    _req(k_fr1.returncode != 0 and "ABLATION_EVIDENCE_MISMATCH" in k_fr1.stderr, k_fr1.stderr)
+    # (b) Delete fma_7 cfg completely -> FAIL
+    (runs / "chem_proj/fma_7/code/cfg.json").unlink()
+    k_fr2 = _cli("verdict", "fr_s7", "keep", "--project", "chem_proj", "--reason", "t2", "--ablation-json", str(ab_fr), env=env)  # noqa: E501
+    _req(k_fr2.returncode != 0 and "ABLATION_EVIDENCE_MISMATCH" in k_fr2.stderr, k_fr2.stderr)
+    (runs / "chem_proj/fma_7/code/cfg.json").write_bytes(fc_cfg)
+    # (c) Full model seed 2 (fr_s8) changes epochs=1 with updated hash -> FAIL
+    (runs / "chem_proj/fr_s8/code/cfg.json").write_bytes(fc_bad)
+    mf_s8 = json.loads((runs / "chem_proj/fr_s8/manifest.json").read_text())
+    mf_s8["config_sha256"] = hashlib.sha256(fc_bad).hexdigest()
+    (runs / "chem_proj/fr_s8/manifest.json").write_text(json.dumps(mf_s8))
+    k_fr3 = _cli("verdict", "fr_s7", "keep", "--project", "chem_proj", "--reason", "t3", "--ablation-json", str(ab_fr), env=env)  # noqa: E501
+    _req(k_fr3.returncode != 0 and "ABLATION_EVIDENCE_MISMATCH" in k_fr3.stderr, k_fr3.stderr)
+
+    # R5 P1-4: unlocked trunk contract with invalid target_slices MUST fail closed!
+    unl_bad = tmp_path / "unl_bad_trunk"
+    unl_bad.mkdir()
+    _git(unl_bad, "init", "-b", "main")
+    _git(unl_bad, "config", "user.email", "t@e.com")
+    _git(unl_bad, "config", "user.name", "T")
+    (unl_bad / "contract.json").write_text(json.dumps({**hc, "locked": False, "target_slices": "wrong"}))  # noqa: E501
+    _git(unl_bad, "add", "contract.json")
+    _git(unl_bad, "commit", "-m", "unlocked bad ts")
+    _git(unl_bad, "checkout", "-b", "feat/valid")
+    (unl_bad / "contract.json").write_text(json.dumps(hc))
+    _git(unl_bad, "add", "contract.json")
+    _git(unl_bad, "commit", "-m", "valid branch")
+    with pytest.raises(ValueError, match="CONTRACT_INVALID"):
+        validate_contract_gate(unl_bad, claim="C-H", command="h goal")
+
+    # R5 P1-2: historical archived snapshot without repo_path (retaining 40-char git_sha) passes!
+    arch_run = _write_run(
+        runs, "leg_proj", "arch_r1",
+        manifest={
+            "claim_id": "C-LEG", "core_e2e_goal": "legacy goal", "git_sha": "1" * 40,
+            "command": "legacy goal", "diff_vs_base": {"added_lines": 10, "deleted_lines": 0},
+        },
+        final_metrics={"val_mae": 0.4},
+    )
+    (arch_run / "code").mkdir()
+    (arch_run / "code/contract.json").write_text(json.dumps({
+        "claim_id": "C-LEG", "core_e2e_goal": "legacy goal", "domain_redlines": [],
+        "min_clusters": 5, "alpha": 0.05, "locked": True, "passes": False,
+    }))
+    (records / "leg_proj").mkdir(parents=True, exist_ok=True)
+    (records / "leg_proj/project.toml").write_text('require_audit = false\n')
+    k_arch = _cli(
+        "verdict", "arch_r1", "keep", "--project", "leg_proj", "--reason", "arch", env=env
+    )
+    _req(k_arch.returncode == 0, k_arch.stderr)
+
+    # R5 P1-3: strict_simplicity (no target_slices) rejects hardlinked baseline manifest.json!
+    _write_run(runs, "leg_proj", "leg_b1", final_metrics={"val_mae": 0.5})
+    (records / "leg_proj/project.toml").write_text(
+        'primary_metric = "val_mae"\nhigher_is_better = false\nrequire_audit = false\n'
+        'baseline_runs = ["leg_b1"]\n'
+    )
+    hl_base_link = tmp_path / "hl_base_manifest.json"
+    os.link(runs / "leg_proj/leg_b1/manifest.json", hl_base_link)
+    k_ss_hl = _cli(
+        "verdict", "arch_r1", "keep", "--project", "leg_proj", "--reason", "shl",
+        "--strict-simplicity", env=env,
+    )
+    _req(
+        k_ss_hl.returncode != 0
+        and "SIMPLICITY_EVIDENCE_MISSING" in k_ss_hl.stderr
+        and "hardlink disallowed" in k_ss_hl.stderr,
+        k_ss_hl.stderr,
+    )
+    hl_base_link.unlink()
 
     # R3 P1-08: Backward compat — legacy v2.1/v2.2 contract (no ablation_policy) with 2 modules
     # still passes verdict keep without --ablation-json!

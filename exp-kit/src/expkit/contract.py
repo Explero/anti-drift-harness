@@ -84,7 +84,9 @@ def _validate_ablation_policy(policy):
         raise ValueError("CONTRACT_INVALID: invalid ablation_policy.variance_mode")
 
 
-def _validate_contract_fields(contract, *, label="contract.json", require_all=True):
+def _validate_contract_fields(
+    contract, *, label="contract.json", require_all=True, validate_redlines=True
+):
     required = (
         "claim_id",
         "core_e2e_goal",
@@ -112,11 +114,12 @@ def _validate_contract_fields(contract, *, label="contract.json", require_all=Tr
     if "domain_redlines" in contract:
         if not isinstance(contract["domain_redlines"], list):
             raise ValueError(f"CONTRACT_INVALID: {label} domain_redlines must be a list")
-        for rule in contract["domain_redlines"]:
-            try:
-                validate_redline_rule(rule)
-            except ValueError as error:
-                raise ValueError(f"CONTRACT_INVALID: {error}") from error
+        if validate_redlines:
+            for rule in contract["domain_redlines"]:
+                try:
+                    validate_redline_rule(rule)
+                except ValueError as error:
+                    raise ValueError(f"CONTRACT_INVALID: {error}") from error
     if "min_clusters" in contract and (
         isinstance(contract["min_clusters"], bool)
         or not isinstance(contract["min_clusters"], int)
@@ -192,23 +195,30 @@ def validate_contract_gate(
             gsha = manifest.get("git_sha")
             if isinstance(gsha, str) and _HEX40_RE.fullmatch(gsha.strip()):
                 inside = _git_clean(anchor_repo, "rev-parse", "--is-inside-work-tree", text=True)
-                if inside.returncode != 0 or inside.stdout.strip() != "true":
-                    raise ValueError(
-                        "CONTRACT_TAMPERED: recorded trunk repository is not a git repo"
-                    )
-                has_sha = _git_clean(anchor_repo, "cat-file", "-e", f"{gsha.strip()}^{{commit}}")
-                if has_sha.returncode != 0:
-                    raise ValueError(
-                        "CONTRACT_TAMPERED: recorded git_sha not found in trunk repository"
-                    )
-                has_cc = _git_clean(anchor_repo, "cat-file", "-e", f"{gsha.strip()}:contract.json")
-                if has_cc.returncode == 0:
-                    cc_res = _git_clean(anchor_repo, "show", f"{gsha.strip()}:contract.json")
-                    if cc_res.returncode != 0:
+                is_git_repo = inside.returncode == 0 and inside.stdout.strip() == "true"
+                if not is_git_repo:
+                    if trunk_repo is not None:
                         raise ValueError(
-                            "CONTRACT_TAMPERED: failed reading contract.json from recorded git_sha"
+                            "CONTRACT_TAMPERED: recorded trunk repository is not a git repo"
                         )
-                    commit_contract_bytes = cc_res.stdout
+                else:
+                    has_sha = _git_clean(
+                        anchor_repo, "cat-file", "-e", f"{gsha.strip()}^{{commit}}"
+                    )
+                    if has_sha.returncode != 0:
+                        raise ValueError(
+                            "CONTRACT_TAMPERED: recorded git_sha not found in trunk repository"
+                        )
+                    has_cc = _git_clean(
+                        anchor_repo, "cat-file", "-e", f"{gsha.strip()}:contract.json"
+                    )
+                    if has_cc.returncode == 0:
+                        cc_res = _git_clean(anchor_repo, "show", f"{gsha.strip()}:contract.json")
+                        if cc_res.returncode != 0:
+                            raise ValueError(
+                                "CONTRACT_TAMPERED: failed reading contract.json from git_sha"
+                            )
+                        commit_contract_bytes = cc_res.stdout
 
     source = None
     if repo_path.is_dir():
@@ -278,10 +288,9 @@ def validate_contract_gate(
             raise ValueError(  # noqa: TRY004
                 f"CONTRACT_INVALID: {ref}:contract.json must be a JSON object"
             )
-        if "locked" in candidate and not isinstance(candidate["locked"], bool):
-            raise ValueError(f"CONTRACT_INVALID: {ref}:contract.json locked must be boolean")
-        if "passes" in candidate and not isinstance(candidate["passes"], bool):
-            raise ValueError(f"CONTRACT_INVALID: {ref}:contract.json passes must be boolean")
+        _validate_contract_fields(
+            candidate, label=f"{ref}:contract.json", require_all=False, validate_redlines=False
+        )
         if candidate.get("locked") is True or (
             candidate.get("locked") is not False and any(k in candidate for k in PROTECTED_KEYS)
         ):

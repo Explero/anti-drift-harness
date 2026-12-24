@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import statistics
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -724,7 +725,7 @@ def compare_arms(
 def validate_safe_relative_path(raw_path, field_name="path"):
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ValueError(f"{field_name} must be a non-empty relative path string")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+    if any(unicodedata.category(ch) == "Cc" for ch in raw_path):
         raise ValueError(f"{field_name} contains control characters: {raw_path!r}")
     if raw_path != raw_path.strip():
         raise ValueError(f"{field_name} must not have leading/trailing whitespace: {raw_path!r}")

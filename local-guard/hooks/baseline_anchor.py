@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 PROTECTED_KEYS = (
@@ -310,7 +311,7 @@ def _parse_json_obj_no_dups(raw: str, label: str) -> tuple[dict | None, str | No
 def _safe_manifest_entry_path(raw: object) -> tuple[str | None, str | None]:
     if not isinstance(raw, str) or not raw.strip():
         return None, "manifest entry path must be a non-empty string"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+    if any(unicodedata.category(ch) == "Cc" for ch in raw):
         return None, f"manifest entry path contains control character: {raw!r}"
     if raw != raw.strip():
         return None, f"manifest entry path has leading/trailing whitespace: {raw!r}"

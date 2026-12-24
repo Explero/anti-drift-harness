@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import subprocess
+import unicodedata
 from pathlib import Path
 
 from .v1_guards import GuardError, check_id_sets
@@ -42,7 +43,9 @@ def validate_single_name(value: object, label: str = "name") -> str:
         raise ValueError(f"invalid {label}: must be a single non-empty directory name")
     if value in {".", ".."} or value.startswith("-"):
         raise ValueError(f"invalid {label}: {value!r}")
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_NAME_CHARS for ch in value):
+    if any(
+        unicodedata.category(ch) == "Cc" or ch in _FORBIDDEN_NAME_CHARS for ch in value
+    ):
         raise ValueError(f"invalid {label}: {value!r}")
     stem = value.split(".", 1)[0].rstrip(" ")
     if value.endswith(".") or _WIN_RESERVED_RE.fullmatch(stem):
@@ -344,6 +347,8 @@ def _parse_single_manifest(
 def load_run_split_manifest(
     run_dir: Path,
     manifest: dict | None = None,
+    *,
+    project_split_hash: object = None,
 ) -> tuple[set[str] | None, set[str] | None, set[str]]:
     rel = "prepare_and_eval/split_manifest.json"
     probe_paths = (run_dir / "code" / rel, run_dir / rel)
@@ -371,6 +376,12 @@ def load_run_split_manifest(
 
     expected_sha: str | None = None
     must_exist = False
+    proj_sha: str | None = None
+    if isinstance(project_split_hash, str) and _HEX64_RE.fullmatch(project_split_hash.strip()):
+        proj_sha = project_split_hash.strip().lower()
+        expected_sha = proj_sha
+        must_exist = True
+
     if isinstance(manifest, dict):
         has_present = "split_manifest_present" in manifest
         sm_present = manifest.get("split_manifest_present")
@@ -378,10 +389,22 @@ def load_run_split_manifest(
             raise GuardError("FINAL_TEST_FORBIDDEN", "split_manifest_present must be boolean")
         has_sha_key = "split_manifest_sha256" in manifest
         sm_sha = manifest.get("split_manifest_sha256")
+        has_hash_key = "split_manifest_hash" in manifest
         sm_hash = manifest.get("split_manifest_hash")
+        if sm_present is True:
+            if (
+                not has_sha_key
+                or not isinstance(sm_sha, str)
+                or not _HEX64_RE.fullmatch(sm_sha.strip())
+            ):
+                raise GuardError(
+                    "FINAL_TEST_FORBIDDEN",
+                    "split_manifest_present=true requires explicit 64-hex split_manifest_sha256",
+                )
+            must_exist = True
         if has_sha_key:
             if sm_sha is None:
-                if sm_present is not False:
+                if sm_present is not False or proj_sha is not None:
                     raise GuardError(
                         "FINAL_TEST_FORBIDDEN",
                         "split_manifest_sha256 cannot be null unless split_manifest_present=false",
@@ -391,23 +414,35 @@ def load_run_split_manifest(
                     raise GuardError(
                         "FINAL_TEST_FORBIDDEN", "invalid split_manifest_sha256 in manifest"
                     )
-                expected_sha = sm_sha.strip().lower()
+                norm_sm_sha = sm_sha.strip().lower()
+                if expected_sha is not None and norm_sm_sha != expected_sha:
+                    raise GuardError(
+                        "FINAL_TEST_FORBIDDEN",
+                        "split_manifest_sha256 disagrees with project split_manifest_hash",
+                    )
+                expected_sha = norm_sm_sha
                 must_exist = True
-        if sm_present is True:
-            must_exist = True
-        if isinstance(sm_hash, str) and _HEX64_RE.fullmatch(sm_hash.strip()):
-            if expected_sha is not None and sm_hash.strip().lower() != expected_sha:
+        if has_hash_key:
+            if sm_hash is None or (isinstance(sm_hash, str) and not sm_hash.strip()):
+                if proj_sha is not None or expected_sha is not None:
+                    raise GuardError(
+                        "FINAL_TEST_FORBIDDEN",
+                        "run manifest cannot clear recorded split_manifest_hash with empty/null",
+                    )
+            elif isinstance(sm_hash, str) and _HEX64_RE.fullmatch(sm_hash.strip()):
+                norm_sm_hash = sm_hash.strip().lower()
+                if expected_sha is not None and norm_sm_hash != expected_sha:
+                    raise GuardError(
+                        "FINAL_TEST_FORBIDDEN",
+                        "run split_manifest_hash disagrees with recorded split_manifest digest",
+                    )
+                expected_sha = norm_sm_hash
+                must_exist = True
+            elif proj_sha is not None:
                 raise GuardError(
                     "FINAL_TEST_FORBIDDEN",
-                    "split_manifest_sha256 disagrees with split_manifest_hash",
+                    "run split_manifest_hash disagrees with project 64-hex split_manifest_hash",
                 )
-            expected_sha = sm_hash.strip().lower()
-            must_exist = True
-        if sm_present is True and expected_sha is None:
-            raise GuardError(
-                "FINAL_TEST_FORBIDDEN",
-                "split_manifest_present=true requires a valid 64-hex SHA-256 digest",
-            )
 
     if not candidates:
         if must_exist:
@@ -474,21 +509,12 @@ def load_validated_diag_run(runs_base: Path, project: str, run_id: str, cfg: dic
             raise GuardError("MALFORMED_PREDS", f"manifest.json for {run_id} must be an object")
     else:
         manifest = {}
-    if manifest.get("run_id") is not None and manifest.get("run_id") != run_id:
+    if "run_id" in manifest and manifest["run_id"] != run_id:
         raise GuardError("MALFORMED_PREDS", f"manifest run_id mismatch for {run_id!r}")
-    if manifest.get("project") is not None and manifest.get("project") != project:
+    if "project" in manifest and manifest["project"] != project:
         raise GuardError("MALFORMED_PREDS", f"manifest project mismatch for {run_id!r}")
-    merged_mf = (
-        {
-            **(
-                {"split_manifest_hash": cfg["split_manifest_hash"]}
-                if "split_manifest_hash" in cfg
-                else {}
-            ),
-            **manifest,
-        }
-        if isinstance(cfg, dict)
-        else manifest
+    proj_hash = cfg.get("split_manifest_hash") if isinstance(cfg, dict) else None
+    dev_allowed, val_allowed, test_ids = load_run_split_manifest(
+        run_dir, manifest, project_split_hash=proj_hash
     )
-    dev_allowed, val_allowed, test_ids = load_run_split_manifest(run_dir, merged_mf)
     return run_dir, manifest, dev_allowed, val_allowed, test_ids

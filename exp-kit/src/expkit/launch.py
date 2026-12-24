@@ -10,7 +10,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from ._strict_io import is_link_or_reparse, read_bytes_no_symlink
+from ._strict_io import is_link_or_reparse, load_json_no_dups, read_bytes_no_symlink
 from .audit import AuditError, audit_required, require_receipt
 from .budget import check_night_budget
 from .common import (
@@ -287,7 +287,18 @@ def launch(options):
     contract_path = root / "contract.json"
     contract_extra = {}
     if contract_path.is_file():
-        contract_extra["contract_sha256"] = hashlib.sha256(contract_path.read_bytes()).hexdigest()
+        c_bytes = contract_path.read_bytes()
+        try:
+            c_obj = (
+                validated_contract
+                if isinstance(validated_contract, dict)
+                else load_json_no_dups(c_bytes.decode("utf-8-sig"), "contract.json")
+            )
+        except (UnicodeDecodeError, ValueError):
+            c_obj = None
+        v23_keys = ("target_slices", "data_manifest", "ablation_policy", "frozen_paths")
+        if isinstance(c_obj, dict) and any(k in c_obj for k in v23_keys):
+            contract_extra["contract_sha256"] = hashlib.sha256(c_bytes).hexdigest()
     if isinstance(validated_contract, dict) and "data_manifest" in validated_contract:
         dm_path = root / str(validated_contract["data_manifest"])
         if dm_path.is_file():
