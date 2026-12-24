@@ -351,6 +351,7 @@ def load_run_split_manifest(
     manifest: dict | None = None,
     *,
     project_split_hash: object = None,
+    require_local_split_if_hashed: bool = True,
 ) -> tuple[set[str] | None, set[str] | None, set[str]]:
     rel = "prepare_and_eval/split_manifest.json"
     probe_paths = (run_dir / "code" / rel, run_dir / rel)
@@ -382,7 +383,8 @@ def load_run_split_manifest(
     if isinstance(project_split_hash, str) and _HEX64_RE.fullmatch(project_split_hash.strip()):
         proj_sha = project_split_hash.strip().lower()
         expected_sha = proj_sha
-        must_exist = True
+        if require_local_split_if_hashed:
+            must_exist = True
 
     if isinstance(manifest, dict):
         has_present = "split_manifest_present" in manifest
@@ -439,7 +441,8 @@ def load_run_split_manifest(
                         "run split_manifest_hash disagrees with recorded split_manifest digest",
                     )
                 expected_sha = norm_sm_hash
-                must_exist = True
+                if require_local_split_if_hashed:
+                    must_exist = True
             elif proj_sha is not None:
                 raise GuardError(
                     "FINAL_TEST_FORBIDDEN",
@@ -495,7 +498,14 @@ def load_run_split_manifest(
     return dev_allowed, val_allowed, test_ids
 
 
-def load_validated_diag_run(runs_base: Path, project: str, run_id: str, cfg: dict | None = None):
+def load_validated_diag_run(
+    runs_base: Path,
+    project: str,
+    run_id: str,
+    cfg: dict | None = None,
+    *,
+    require_local_split_if_hashed: bool = True,
+):
     _, run_dir = resolve_diag_run_dir(runs_base, project, run_id)
     manifest_path = run_dir / "manifest.json"
     if manifest_path.exists() or manifest_path.is_symlink():
@@ -517,7 +527,10 @@ def load_validated_diag_run(runs_base: Path, project: str, run_id: str, cfg: dic
         raise GuardError("MALFORMED_PREDS", f"manifest project mismatch for {run_id!r}")
     proj_hash = cfg.get("split_manifest_hash") if isinstance(cfg, dict) else None
     dev_allowed, val_allowed, test_ids = load_run_split_manifest(
-        run_dir, manifest, project_split_hash=proj_hash
+        run_dir,
+        manifest,
+        project_split_hash=proj_hash,
+        require_local_split_if_hashed=require_local_split_if_hashed,
     )
     return run_dir, manifest, dev_allowed, val_allowed, test_ids
 
@@ -814,9 +827,7 @@ def encode_v2_compat_cfg(obj, ignored_keys: frozenset[str]) -> bytes:
     cleaned = _strip_legacy_v2_cfg(obj, ignored_keys, depth=0)
     if _all_dict_keys_str(cleaned):
         try:
-            return json.dumps(
-                cleaned, sort_keys=True, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8")
+            return json.dumps(cleaned, sort_keys=True, separators=(",", ":")).encode("utf-8")
         except (TypeError, ValueError):
             pass
     return json.dumps(_canon_cfg_val(cleaned), separators=(",", ":")).encode("utf-8")
@@ -831,7 +842,7 @@ def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[st
     else:
         raw = str(config_bytes).lstrip("\ufeff")
     try:
-        return encode_v2_compat_cfg(load_json_no_dups(raw, "config"), ignored_keys)
+        return encode_v2_compat_cfg(json.loads(raw), ignored_keys)
     except (ValueError, TypeError):
         pass
     try:

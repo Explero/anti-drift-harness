@@ -245,7 +245,7 @@ def inspect_errors(project, run_id, compare_to=None, runs_root=None, records_roo
 
     def load_hard(rid):
         d, mf, dev_allowed, _, test_ids = _sio.load_validated_diag_run(
-            runs.parent, project, rid, cfg
+            runs.parent, project, rid, cfg, require_local_split_if_hashed=False
         )
         ver = mf.get("eval_version", cfg.get("eval_version", TAGGER_VERSION))
         rows = load_predictions(d, mf.get("python"))

@@ -4,6 +4,7 @@ import html
 import math
 import statistics
 from collections.abc import Sequence
+from decimal import Decimal
 
 from ._strict_io import (
     FINAL_SPLITS,
@@ -81,6 +82,11 @@ def _load_validated_split(
         row["sample_id"] = sid
         by_id[sid] = row
     return by_id, eval_ver
+
+
+def _to_finite_num(val: Decimal) -> float | Decimal:
+    as_float = float(val)
+    return as_float if math.isfinite(as_float) else val
 
 
 def _render_diff_table(title: str, items: Sequence[dict]) -> list[str]:
@@ -163,31 +169,40 @@ def build_error_diff_table(
             )
         y_old = float(prev["y_pred"])
         y_new = float(cur["y_pred"])
-        err_old = abs(y_old - y_true_old)
-        err_new = abs(y_new - y_true_new)
-        delta_err = err_new - err_old
+        d_err_old = abs(Decimal(y_old) - Decimal(y_true_old))
+        d_err_new = abs(Decimal(y_new) - Decimal(y_true_new))
+        d_delta = d_err_new - d_err_old
         smiles = cur.get("smiles") if cur.get("smiles") is not None else prev.get("smiles")
         diffs.append(
-            {
-                "sample_id": sid,
-                "smiles": smiles,
-                "y_true": y_true_new,
-                "y_old": y_old,
-                "y_new": y_new,
-                "err_old": err_old,
-                "err_new": err_new,
-                "delta_err": delta_err,
-            }
+            (
+                d_delta,
+                {
+                    "sample_id": sid,
+                    "smiles": smiles,
+                    "y_true": y_true_new,
+                    "y_old": y_old,
+                    "y_new": y_new,
+                    "err_old": _to_finite_num(d_err_old),
+                    "err_new": _to_finite_num(d_err_new),
+                    "delta_err": _to_finite_num(d_delta),
+                },
+            )
         )
 
-    regressions = sorted(
-        (d for d in diffs if d["delta_err"] > 0.0),
-        key=lambda d: (-d["delta_err"], d["sample_id"]),
-    )[:top_k]
-    improvements = sorted(
-        (d for d in diffs if d["delta_err"] < 0.0),
-        key=lambda d: (d["delta_err"], d["sample_id"]),
-    )[:top_k]
+    regressions = [
+        item
+        for _, item in sorted(
+            (pair for pair in diffs if pair[0] > 0),
+            key=lambda pair: (-pair[0], pair[1]["sample_id"]),
+        )[:top_k]
+    ]
+    improvements = [
+        item
+        for _, item in sorted(
+            (pair for pair in diffs if pair[0] < 0),
+            key=lambda pair: (pair[0], pair[1]["sample_id"]),
+        )[:top_k]
+    ]
 
     existing_receipt = _read(records / "error_receipts" / f"{run_id}.json")
     receipt_sha = (

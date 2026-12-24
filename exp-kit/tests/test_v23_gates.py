@@ -633,6 +633,35 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
     with pytest.raises(GuardError, match="MALFORMED_PREDS"):
         inspect_errors("p", "null_id")
 
+    # R14 P1-2: legacy run with external 64-hex split_manifest_hash and NO local split_manifest.json
+    # passes legacy inspect_errors cleanly; R14 P2-1: extreme float diff table does not overflow!
+    ext_sha = "c" * 64
+    _write_run(
+        runs_root, "p", "r14_ext_hash",
+        manifest={"split_manifest_hash": ext_sha},
+        rows=[
+            {"sample_id": f"e{i:03}", "split": "dev-diag", "y_true": 1.0, "y_pred": 1.5}
+            for i in range(150)
+        ],
+    )
+    res_ext = inspect_errors("p", "r14_ext_hash")
+    _req(len(res_ext["receipt_sha"]) == 16, f"legacy external split hash failed: {res_ext}")
+    _write_run(
+        runs_root, "p", "r14_ov_old",
+        rows=[{"sample_id": "big1", "split": "val", "y_true": -1e308, "y_pred": 1e308}],
+    )
+    _write_run(
+        runs_root, "p", "r14_ov_new",
+        rows=[{"sample_id": "big1", "split": "val", "y_true": -1e308, "y_pred": 1.1e308}],
+    )
+    ov_res = build_error_diff_table("p", "r14_ov_new", "r14_ov_old", split="val")
+    _req(
+        len(ov_res["regressions"]) == 1
+        and ov_res["regressions"][0]["sample_id"] == "big1"
+        and ov_res["regressions"][0]["delta_err"] > 0,
+        f"overflow regression dropped: {ov_res}",
+    )
+
     # R5 P2-2: C1 Unicode control characters U+0080..U+009F rejected
     from expkit._strict_io import validate_single_name
 
@@ -1878,6 +1907,18 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
         compute_hyp_fingerprint("diff-sig", json.dumps({"lr": 0.1, "seed": [7, 8]}))
         == expected_v21_fp,
         "v2.1 list-valued seed hyp_fingerprint backward compatibility broken",
+    )
+    # R14 P1-1: exact v2.1/v2.2 compatibility for TOML inf and JSON 1e400
+    expected_inf_fp = hashlib.sha256(
+        b"diff-sig\0" + b'{"lr":0.1,"upper_bound":Infinity}'
+    ).hexdigest()[:16]
+    _req(
+        compute_hyp_fingerprint("diff-sig", b"upper_bound = inf\nlr=0.1\n") == expected_inf_fp,
+        "v2.1 TOML inf hyp_fingerprint backward compatibility broken",
+    )
+    _req(
+        compute_hyp_fingerprint("diff-sig", b'{"upper_bound":1e400,"lr":0.1}') == expected_inf_fp,
+        "v2.1 JSON 1e400 hyp_fingerprint backward compatibility broken",
     )
     # R10 P2-1: YAML bool key {true: 9} MUST NOT collide with string key {"true": 9}
     _req(
