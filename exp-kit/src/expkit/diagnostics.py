@@ -166,17 +166,19 @@ def build_error_diff_table(
     for sid in sorted(new_rows):
         cur = new_rows[sid]
         prev = old_rows[sid]
-        y_true_new = float(cur["y_true"])
-        y_true_old = float(prev["y_true"])
-        if not math.isclose(y_true_new, y_true_old, rel_tol=0.0, abs_tol=1e-12):
+        raw_yt_new = cur["y_true"]
+        raw_yt_old = prev["y_true"]
+        f_yt_new = Fraction(raw_yt_new)
+        f_yt_old = Fraction(raw_yt_old)
+        if abs(f_yt_new - f_yt_old) > Fraction(1, 10**12):
             _fail(
                 "MALFORMED_PREDS",
-                f"y_true mismatch for sample_id {sid!r}: {y_true_old} vs {y_true_new}",
+                f"y_true mismatch for sample_id {sid!r}: {raw_yt_old} vs {raw_yt_new}",
             )
-        y_old = float(prev["y_pred"])
-        y_new = float(cur["y_pred"])
-        f_err_old = abs(Fraction(y_old) - Fraction(y_true_old))
-        f_err_new = abs(Fraction(y_new) - Fraction(y_true_new))
+        f_y_old = Fraction(prev["y_pred"])
+        f_y_new = Fraction(cur["y_pred"])
+        f_err_old = abs(f_y_old - f_yt_old)
+        f_err_new = abs(f_y_new - f_yt_new)
         f_delta = f_err_new - f_err_old
         smiles = cur.get("smiles") if cur.get("smiles") is not None else prev.get("smiles")
         diffs.append(
@@ -185,9 +187,9 @@ def build_error_diff_table(
                 {
                     "sample_id": sid,
                     "smiles": smiles,
-                    "y_true": y_true_new,
-                    "y_old": y_old,
-                    "y_new": y_new,
+                    "y_true": _to_finite_num(f_yt_new),
+                    "y_old": _to_finite_num(f_y_old),
+                    "y_new": _to_finite_num(f_y_new),
                     "err_old": _to_finite_num(f_err_old),
                     "err_new": _to_finite_num(f_err_new),
                     "delta_err": _to_finite_num(f_delta),

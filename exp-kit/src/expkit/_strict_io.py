@@ -833,6 +833,18 @@ def encode_v2_compat_cfg(obj, ignored_keys: frozenset[str]) -> bytes:
     return json.dumps(_canon_cfg_val(cleaned), separators=(",", ":")).encode("utf-8")
 
 
+def _normalize_v21_legacy_text(raw: str, ignored_keys: frozenset[str]) -> bytes:
+    """Exact v2.1/v2.2 line-based fallback (preserves legacy fingerprints for BOM configs)."""
+    sec, out = "", []
+    for ln in raw.splitlines():
+        m = re.match(r"^(\w+)\s*:\s*$", ln)
+        sec = m[1] if m else (sec if ln[:1].isspace() else "")
+        km = re.match(r"^(\s*)(\w+)\s*:", ln)
+        if not (km and km[2] in ignored_keys and (not km[1] or sec in ("train", "runtime"))):
+            out.append(ln)
+    return "\n".join(out).encode("utf-8")
+
+
 def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[str]) -> bytes:
     if isinstance(config_bytes, bytes):
         try:
@@ -849,9 +861,9 @@ def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[st
         return encode_v2_compat_cfg(tomllib.loads(raw), ignored_keys)
     except (ValueError, TypeError):
         pass
-    if not raw.startswith("\ufeff"):
-        try:
-            return encode_v2_compat_cfg(parse_yaml_strict(raw), ignored_keys)
-        except (ImportError, ValueError):
-            pass
-    return _normalize_yaml_text_fallback(raw, ignored_keys)
+    if raw.startswith("\ufeff"):
+        return _normalize_v21_legacy_text(raw, ignored_keys)
+    try:
+        return encode_v2_compat_cfg(parse_yaml_strict(raw), ignored_keys)
+    except (ImportError, ValueError):
+        return _normalize_yaml_text_fallback(raw, ignored_keys)

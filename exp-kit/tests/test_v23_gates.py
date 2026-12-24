@@ -677,6 +677,22 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
         and can_res["regressions"][0]["delta_err"] == 1.0,
         f"cancellation regression dropped: {can_res}",
     )
+    # R16 P2-1: large exact integers (> 2^53) MUST NOT round to float before Fraction subtraction!
+    _write_run(
+        runs_root, "p", "r16_int_old",
+        rows=[{"sample_id": "s", "split": "val", "y_true": 0, "y_pred": 9007199254740992}],
+    )
+    _write_run(
+        runs_root, "p", "r16_int_new",
+        rows=[{"sample_id": "s", "split": "val", "y_true": 0, "y_pred": 9007199254740993}],
+    )
+    int_res = build_error_diff_table("p", "r16_int_new", "r16_int_old", split="val")
+    _req(
+        len(int_res["regressions"]) == 1
+        and int_res["regressions"][0]["sample_id"] == "s"
+        and int_res["regressions"][0]["delta_err"] == 1.0,
+        f"large-int regression dropped: {int_res}",
+    )
 
     # R5 P2-2: C1 Unicode control characters U+0080..U+009F rejected
     from expkit._strict_io import validate_single_name
@@ -1936,12 +1952,21 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
         compute_hyp_fingerprint("diff-sig", b'{"upper_bound":1e400,"lr":0.1}') == expected_inf_fp,
         "v2.1 JSON 1e400 hyp_fingerprint backward compatibility broken",
     )
-    # R15 P1-1: UTF-8 BOM-prefixed legacy JSON matches exact v2.1 fingerprint 3edd48c64595d1c9
+    # R15 P1-1 & R16 P1-1: UTF-8 BOM configs (no trailing LF, LF, CRLF) match exact v2.1 hashes
     bom_json = bytes.fromhex("efbbbf") + b'{"lr":0.1, "seed":1}'
+    exp_bom_fp = hashlib.sha256(b"diff-sig\0" + bom_json).hexdigest()[:16]
     _req(
-        compute_hyp_fingerprint("diff-sig", bom_json)
-        == hashlib.sha256(b"diff-sig\0" + bom_json).hexdigest()[:16],
-        "v2.1 UTF-8 BOM JSON hyp_fingerprint backward compatibility broken",
+        compute_hyp_fingerprint("diff-sig", bom_json) == exp_bom_fp
+        and compute_hyp_fingerprint("diff-sig", bom_json + b"\n") == exp_bom_fp
+        and compute_hyp_fingerprint("diff-sig", bom_json + b"\r\n") == exp_bom_fp,
+        "v2.1 UTF-8 BOM JSON (LF/CRLF) hyp_fingerprint backward compatibility broken",
+    )
+    bom_multi = bytes.fromhex("efbbbf") + b'{\r\n  "lr": 0.1,\r\n  "seed": 1\r\n}\r\n'
+    bom_multi_norm = "\n".join(bom_multi.decode("utf-8").splitlines()).encode("utf-8")
+    _req(
+        compute_hyp_fingerprint("diff-sig", bom_multi)
+        == hashlib.sha256(b"diff-sig\0" + bom_multi_norm).hexdigest()[:16],
+        "v2.1 multiline UTF-8 BOM CRLF hyp_fingerprint backward compatibility broken",
     )
     # R10 P2-1: YAML bool key {true: 9} MUST NOT collide with string key {"true": 9}
     _req(
