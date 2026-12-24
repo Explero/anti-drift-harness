@@ -1275,8 +1275,9 @@ def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None
                 and run_dir.name.startswith(GUARD_TEMP_PREFIX)
                 and (not run_dir.exists() or time.time() - run_dir.stat().st_mtime > 60)
             ):
-                git("worktree", "remove", "--force", str(stale))
+                git("worktree", "remove", "--force", "--force", str(stale))
                 shutil.rmtree(run_dir, ignore_errors=True)
+                git("worktree", "prune")
 
         head = git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
         git("merge-base", "--is-ancestor", head, sha)
