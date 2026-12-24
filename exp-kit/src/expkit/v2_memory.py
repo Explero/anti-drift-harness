@@ -107,14 +107,7 @@ def _normalize_config(config_bytes):
             val = fn(raw)
             break
     else:
-        sec, out = "", []
-        for ln in raw.splitlines():
-            m = re.match(r"^(\w+)\s*:\s*$", ln)
-            sec = m[1] if m else (sec if ln[:1].isspace() else "")
-            km = re.match(r"^(\s*)(\w+)\s*:\s*([^\s{\[#].*)?$", ln)
-            if not (km and km[2] in _IGNORED_CFG and km[3] and (not km[1] or sec in ("train", "runtime"))):  # noqa: E501
-                out.append(ln)
-        return "\n".join(out).encode()
+        return _sio.normalize_yaml_text_cfg(raw, _IGNORED_CFG)
 
     def clean(x):
         if not isinstance(x, dict):

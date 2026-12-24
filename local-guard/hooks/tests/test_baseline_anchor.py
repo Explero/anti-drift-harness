@@ -840,8 +840,28 @@ def main() -> int:
         _git(r_gnu, "tag", "-a", "baseline/demo/v1", "-m", "v1")
         res_gnu = ba.verify_baseline_anchor(r_gnu, run_smoke=False, data_root=gnu_root)
         _expect(
-            not res_gnu["ok"] and res_gnu["status"] in {"DATA_MANIFEST_MISSING", "DATA_MANIFEST_MISMATCH"},
+            not res_gnu["ok"]
+            and res_gnu["data_manifest_checked"] == 0
+            and res_gnu["status"] in {"DATA_MANIFEST_MISSING", "DATA_MANIFEST_MISMATCH", "DATA_MANIFEST_UNSAFE_PATH"},
             f"R3 P1-07 two-space '*data' must NOT match 'data': {res_gnu}",
+        )
+        # Positive companion: GNU sha256sum single-space binary mode '<hash> *data' DOES match 'data'
+        r_gnu_bin = base / "r3_gnu_bin"
+        _init_git_repo(r_gnu_bin)
+        (r_gnu_bin / "locked").mkdir()
+        (r_gnu_bin / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        (r_gnu_bin / "prepare_and_eval").mkdir()
+        (r_gnu_bin / "prepare_and_eval" / "data.sha256").write_text(
+            f"{h_tracked} *data\n", encoding="utf-8"
+        )
+        (r_gnu_bin / "contract.json").write_text(json.dumps(c_gnu, indent=2) + "\n", encoding="utf-8")
+        _git(r_gnu_bin, "add", ".")
+        _git(r_gnu_bin, "commit", "-m", "gnu binary star")
+        _git(r_gnu_bin, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+        res_gnu_bin = ba.verify_baseline_anchor(r_gnu_bin, run_smoke=False, data_root=gnu_root)
+        _expect(
+            res_gnu_bin["ok"] and res_gnu_bin["data_manifest_checked"] == 1,
+            f"GNU binary-mode '*data' must verify 'data': {res_gnu_bin}",
         )
 
     print("ALL BASELINE_ANCHOR DoD-1 & DoD-2 TESTS PASSED!")

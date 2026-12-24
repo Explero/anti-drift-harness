@@ -1097,11 +1097,14 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
         rows=_diag_rows(150), slice_metrics={"ood": {"n": 25, "mae": 0.99}},
         final_metrics={"val_mae": 0.99},
     )
+    mods_cfg_b = json.dumps({"epochs": 50}).encode()
+    mods_cfg_sha = hashlib.sha256(mods_cfg_b).hexdigest()
     mod_run = _write_run(
         runs, "chem_proj", "run_mods",
         manifest={
             "repo_path": str(repo), "git_branch": "feat/x", "git_sha": head_sha,
             "command": "predict yield mae", "seed": 7, "diff_vs_base": {},
+            "config_path": "cfg.json", "config_sha256": mods_cfg_sha,
         },
         rows=_diag_rows(150), slice_metrics={"ood": {"n": 25, "mae": 0.60}},
         final_metrics={"val_mae": 0.60},
@@ -1112,6 +1115,7 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
     (mod_run / "code/seal/train.sha256").write_text("orig\n")
     (mod_run / "code/modules/alpha.py").write_text("x = 1\n")
     (mod_run / "code/modules/beta.py").write_text("y = 2\n")
+    (mod_run / "code/cfg.json").write_bytes(mods_cfg_b)
     k_unreg = _cli(
         "verdict", "run_mods", "keep", "--project", "chem_proj", "--reason", "u",
         "--baseline-run", "unreg_base", env=env,
@@ -1160,12 +1164,14 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
             manifest={
                 "repo_path": str(repo), "git_branch": "feat/x", "git_sha": rsha,
                 "command": "predict yield mae", "seed": rseed,
+                "config_path": "cfg.json", "config_sha256": mods_cfg_sha,
             },
             rows=_diag_rows(150), final_metrics={"val_mae": rval},
         )
         (rd / "code/modules").mkdir(parents=True)
         for m in rmods:
             (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+        (rd / "code/cfg.json").write_bytes(mods_cfg_b)
 
     def _bound_arm(items):
         return [
@@ -1784,6 +1790,28 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
         ),
         "benign runtime.host/seed should still match",
     )
+    # R7 P1-2: deeply nested YAML/JSON keys (train.optimizer.device, train.train.device)
+    # MUST NOT collapse, while direct train.device still collapses
+    _req(
+        compute_hyp_fingerprint("d", b"train:\n  optimizer:\n    device: cuda\n")
+        != compute_hyp_fingerprint("d", b"train:\n  optimizer:\n    device: cpu\n"),
+        "YAML nested train.optimizer.device was collapsed",
+    )
+    _req(
+        compute_hyp_fingerprint("d", b"train:\n  train:\n    device: cuda\n")
+        != compute_hyp_fingerprint("d", b"train:\n  train:\n    device: cpu\n"),
+        "YAML nested train.train.device was collapsed",
+    )
+    _req(
+        compute_hyp_fingerprint("d", json.dumps({"train": {"train": {"device": "cuda"}}}))
+        != compute_hyp_fingerprint("d", json.dumps({"train": {"train": {"device": "cpu"}}})),
+        "JSON nested train.train.device was collapsed",
+    )
+    _req(
+        compute_hyp_fingerprint("d", b"train:\n  device: cuda\n  epochs: 10\n")
+        == compute_hyp_fingerprint("d", b"train:\n  device: cpu\n  epochs: 10\n"),
+        "direct train.device leaf should still collapse",
+    )
     if not IS_WINDOWS:
         from expkit.ledger import _discover_candidate_modules
 
@@ -2042,5 +2070,162 @@ def test_r6_cli_ablation_simplicity_contract_and_launch_regressions(tmp_path, mo
             "--reason", "real main base", "--ablation-json", str(ab_real), env=env,
         )
         _req(r_real.returncode == 0, r_real.stderr)
+
+        # R7 P1-1: all 9 ablation manifests omitting config_path/config_sha256 MUST fail closed
+        _conf("r7_no_cfg", "[ablation]\nmin_modules = 2\n")
+        nc_full, nc_minus = [], {"alpha": [], "beta": []}
+        for grp, bucket, center in [
+            ("full", nc_full, 0.6),
+            ("alpha", nc_minus["alpha"], 0.90),
+            ("beta", nc_minus["beta"], 0.92),
+        ]:
+            for seed, delta in [(7, 0.0), (8, 0.01), (9, -0.01)]:
+                rid = f"{grp}{seed}"
+                mods = ["alpha", "beta"] if grp == "full" else [m for m in ("alpha", "beta") if m != grp]  # noqa: E501
+                gsha = ("1" if grp == "full" else ("2" if grp == "alpha" else "3")) * 40
+                rd = _write_run(
+                    runs, "r7_no_cfg", rid,
+                    manifest={"seed": seed, "git_sha": gsha},
+                    final_metrics={"val_mae": center + delta},
+                )
+                (rd / "code/modules").mkdir(parents=True)
+                for m in mods:
+                    (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+                (rd / "code/cfg.yaml").write_text(
+                    "epochs: 1\n" if grp == "alpha" else "epochs: 100\n"
+                )
+                bucket.append({
+                    "run_id": rid, "seed": seed, "val_error": center + delta,
+                    "tuning_trials": 2, "search_space_id": "grid", "selected_on": "val",
+                })
+        ab_nc = tmp_path / "r7_no_cfg.json"
+        ab_nc.write_text(json.dumps({"full_runs": nc_full, "minus_module_runs": nc_minus}))
+        r_nc = _cli(
+            "verdict", "full7", "keep", "--project", "r7_no_cfg", "--reason", "r7",
+            "--ablation-json", str(ab_nc), env=env,
+        )
+        _req(
+            r_nc.returncode == 1
+            and "ABLATION_EVIDENCE_MISMATCH" in r_nc.stderr
+            and not (records / "r7_no_cfg/verdicts.jsonl").exists(),
+            f"r7_no_cfg: rc={r_nc.returncode} err={r_nc.stderr}",
+        )
+
+        # R7 P1-2: nested YAML train.optimizer.device cuda->cpu in ablation MUST fail closed
+        _conf("r7_nested_yaml", "[ablation]\nmin_modules = 2\n")
+        ny_full, ny_minus = [], {"alpha": [], "beta": []}
+        for grp, bucket, center in [
+            ("full", ny_full, 0.6),
+            ("alpha", ny_minus["alpha"], 0.90),
+            ("beta", ny_minus["beta"], 0.92),
+        ]:
+            for seed, delta in [(7, 0.0), (8, 0.01), (9, -0.01)]:
+                rid = f"{grp}{seed}"
+                mods = ["alpha", "beta"] if grp == "full" else [m for m in ("alpha", "beta") if m != grp]  # noqa: E501
+                gsha = ("1" if grp == "full" else ("2" if grp == "alpha" else "3")) * 40
+                raw_y = (
+                    b"train:\n  optimizer:\n    device: cpu\n"
+                    if grp == "alpha"
+                    else b"train:\n  optimizer:\n    device: cuda\n"
+                )
+                rd = _write_run(
+                    runs, "r7_nested_yaml", rid,
+                    manifest={
+                        "seed": seed, "git_sha": gsha,
+                        "config_path": "cfg.yaml",
+                        "config_sha256": hashlib.sha256(raw_y).hexdigest(),
+                    },
+                    final_metrics={"val_mae": center + delta},
+                )
+                (rd / "code/modules").mkdir(parents=True)
+                for m in mods:
+                    (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+                (rd / "code/cfg.yaml").write_bytes(raw_y)
+                bucket.append({
+                    "run_id": rid, "seed": seed, "val_error": center + delta,
+                    "tuning_trials": 2, "search_space_id": "grid", "selected_on": "val",
+                })
+        ab_ny = tmp_path / "r7_nested_yaml.json"
+        ab_ny.write_text(json.dumps({"full_runs": ny_full, "minus_module_runs": ny_minus}))
+        r_ny = _cli(
+            "verdict", "full7", "keep", "--project", "r7_nested_yaml", "--reason", "r7",
+            "--ablation-json", str(ab_ny), env=env,
+        )
+        _req(
+            r_ny.returncode == 1
+            and "ABLATION_EVIDENCE_MISMATCH" in r_ny.stderr
+            and not (records / "r7_nested_yaml/verdicts.jsonl").exists(),
+            f"r7_nested_yaml: rc={r_ny.returncode} err={r_ny.stderr}",
+        )
+
+        # R7 P1-3: legacy contract + frozen_paths + split_manifest.json stays 37 keys;
+        # v2.3 contract + split_manifest.json adds contract_sha256 + split_manifest_present/sha256
+        for mode, extra_c, expect_len, expect_sm in [
+            ("legacy_split", {"frozen_paths": ["contract.json"]}, 37, False),
+            ("v23_split", {"ablation_policy": {"min_seeds": 3}}, 40, True),
+        ]:
+            sp_parent = tmp_path / f"launch_{mode}"
+            sp_parent.mkdir()
+            sp_repo = make_repo(sp_parent)
+            (sp_repo / "prepare_and_eval").mkdir()
+            (sp_repo / "prepare_and_eval/split_manifest.json").write_text('{"val":["s1"]}\n')
+            (sp_repo / "contract.json").write_text(json.dumps({**legacy_c, **extra_c}))
+            _git(sp_repo, "add", ".")
+            _git(sp_repo, "commit", "-m", mode)
+            os.chdir(sp_repo)
+            sp_runs = tmp_path / f"lruns_{mode}"
+            monkeypatch.setenv("EXPKIT_RUNS_ROOT", str(sp_runs))
+            opt = options(sp_repo, sp_runs)
+            opt.project = f"lp_{mode}"
+            opt.claim = "C"
+            opt.stage = "confirmatory"
+            opt.command = [*opt.command, "legacy goal"]
+            launch(opt)
+            mf_sp = json.loads(next((sp_runs / opt.project).glob("*/manifest.json")).read_text())
+            _req(len(mf_sp) == expect_len, f"{mode}: len={len(mf_sp)} keys={sorted(mf_sp)}")
+            _req(("split_manifest_present" in mf_sp) is expect_sm, f"{mode}: present mismatch")
+            _req(("split_manifest_sha256" in mf_sp) is expect_sm, f"{mode}: sha256 mismatch")
+
+        # R7 P2-1: archived snapshot inside an UNRELATED outer Git repo with DIFFERENT HEAD contract
+        # MUST validate against recorded original repo_path, NOT the outer archive repo!
+        monkeypatch.setenv("EXPKIT_RUNS_ROOT", str(runs))
+        orig_repo = tmp_path / "r7_orig_repo"
+        orig_repo.mkdir()
+        _git(orig_repo, "init", "-b", "main")
+        _git(orig_repo, "config", "user.email", "t@e.com")
+        _git(orig_repo, "config", "user.name", "T")
+        (orig_repo / "contract.json").write_text(json.dumps(legacy_c))
+        _git(orig_repo, "add", "contract.json")
+        _git(orig_repo, "commit", "-m", "orig contract")
+        orig_sha = _git(orig_repo, "rev-parse", "HEAD").stdout.strip()
+
+        outer_arch = tmp_path / "r7_outer_archive_git"
+        outer_arch.mkdir()
+        _git(outer_arch, "init", "-b", "main")
+        _git(outer_arch, "config", "user.email", "t@e.com")
+        _git(outer_arch, "config", "user.name", "T")
+        (outer_arch / "contract.json").write_text(
+            json.dumps({**legacy_c, "claim_id": "DIFFERENT_OUTER"})
+        )
+        _git(outer_arch, "add", "contract.json")
+        _git(outer_arch, "commit", "-m", "outer unrelated contract")
+
+        outer_runs = outer_arch / "runs"
+        _conf("r7_outer_proj")
+        rd_exp = _write_run(
+            outer_runs, "r7_outer_proj", "explicit_snap",
+            manifest={
+                "claim_id": "C", "command": "legacy goal",
+                "repo_path": str(orig_repo), "git_sha": orig_sha,
+            },
+            final_metrics={"val_mae": 0.5},
+        )
+        (rd_exp / "code").mkdir(parents=True)
+        (rd_exp / "code/contract.json").write_bytes((orig_repo / "contract.json").read_bytes())
+        r_exp = _cli(
+            "verdict", "explicit_snap", "keep", "--project", "r7_outer_proj", "--reason", "r7",
+            env={**env, "EXPKIT_RUNS_ROOT": str(outer_runs)},
+        )
+        _req(r_exp.returncode == 0, f"r7_outer_explicit: rc={r_exp.returncode} err={r_exp.stderr}")
     finally:
         os.chdir(old_cwd)

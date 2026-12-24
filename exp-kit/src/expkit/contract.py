@@ -191,9 +191,9 @@ def validate_contract_gate(
         inside = _git_clean(trunk_path, "rev-parse", "--is-inside-work-tree", text=True)
         if inside.returncode != 0 or inside.stdout.strip() != "true":
             raise ValueError("CONTRACT_TAMPERED: recorded trunk repository is not a git repo")
-    is_archived_snapshot = (
-        trunk_repo is None and isinstance(manifest, dict) and not (repo_path / ".git").exists()
-    )
+    if is_link_or_reparse(repo_path / ".git"):
+        raise ValueError("CONTRACT_TAMPERED: .git symlink is disallowed")
+    is_archived_snapshot = isinstance(manifest, dict) and not (repo_path / ".git").exists()
     if repo_path.is_dir() and not is_archived_snapshot:
         assert_git_no_replace_or_grafts(repo_path)
     anchor_repo = (

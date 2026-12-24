@@ -11,6 +11,7 @@ from ._strict_io import (
     assert_git_no_replace_or_grafts,
     is_link_or_reparse,
     load_json_no_dups,
+    normalize_yaml_text_cfg,
     read_bytes_no_symlink,
     read_strict_json_file,
     resolve_run_dir,
@@ -477,25 +478,7 @@ def _discover_candidate_modules(run_dir, manifest):
 
 
 def _normalize_ablation_text_cfg(text: str) -> bytes:
-    lines = text.splitlines()
-    sec = ""
-    out = []
-    for idx, ln in enumerate(lines):
-        m = re.match(r"^(\w+)\s*:\s*(?:#.*)?$", ln)
-        sec = m[1] if m else (sec if ln[:1].isspace() else "")
-        km = re.match(r"^([ \t]*)(\w+)\s*:(.*)$", ln)
-        if km and km[2] in _BENIGN_CFG_KEYS and (not km[1] or sec in ("train", "runtime")):
-            val = km[3].split("#", 1)[0].strip()
-            has_child = False
-            for nxt in lines[idx + 1 :]:
-                if not nxt.strip() or nxt.lstrip().startswith("#"):
-                    continue
-                has_child = len(nxt) - len(nxt.lstrip(" \t")) > len(km[1])
-                break
-            if val and val[0] not in ("{", "[", "|", ">", "&", "*") and not has_child:
-                continue
-        out.append(ln)
-    return "\n".join(out).encode("utf-8")
+    return normalize_yaml_text_cfg(text, _BENIGN_CFG_KEYS)
 
 
 def _require_verified_run_config(run_dir, manifest, label):
@@ -581,17 +564,19 @@ def _load_verified_run_config(run_dir, manifest):
     return parsed
 
 
-def _strip_benign_cfg(obj, *, allow_strip=True):
+def _strip_benign_cfg(obj, *, depth=0):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if allow_strip and k in _BENIGN_CFG_KEYS and not isinstance(v, (dict, list)):
+            if depth in (0, 1) and k in _BENIGN_CFG_KEYS and not isinstance(v, (dict, list)):
                 continue
-            child_allow = allow_strip and k in ("train", "runtime") and isinstance(v, dict)
-            out[k] = _strip_benign_cfg(v, allow_strip=child_allow)
+            child_depth = (
+                1 if (depth == 0 and k in ("train", "runtime") and isinstance(v, dict)) else 2
+            )
+            out[k] = _strip_benign_cfg(v, depth=child_depth)
         return out
     if isinstance(obj, list):
-        return [_strip_benign_cfg(x, allow_strip=False) for x in obj]
+        return [_strip_benign_cfg(x, depth=2) for x in obj]
     return obj
 
 
@@ -850,15 +835,10 @@ def _check_ablation_for_keep(
                 f"ablation {arm_label} run {ref_id} declared val_error="
                 f"{entry['val_error']} != authoritative {auth_err}",
             )
-        cand_has_cfg = bool(manifest.get("config_path")) or ("config_sha256" in manifest)
-        ref_has_cfg = bool(ref_mf.get("config_path")) or ("config_sha256" in ref_mf)
-        cand_norm_cfg = None
-        ref_norm_cfg = None
-        if cand_has_cfg or ref_has_cfg:
-            _, cand_norm_cfg = _require_verified_run_config(run_dir, manifest, f"cand:{run_id}")
-            _, ref_norm_cfg = _require_verified_run_config(
-                ref_dir, ref_mf, f"{arm_label}:{ref_id}"
-            )
+        _, cand_norm_cfg = _require_verified_run_config(run_dir, manifest, f"cand:{run_id}")
+        _, ref_norm_cfg = _require_verified_run_config(
+            ref_dir, ref_mf, f"{arm_label}:{ref_id}"
+        )
         if removed_mod is None:
             if ref_id == run_id:
                 cand_found_in_full = True
@@ -875,7 +855,7 @@ def _check_ablation_for_keep(
                     "ABLATION_EVIDENCE_MISMATCH",
                     f"full_runs entry {ref_id} git_sha differs from candidate",
                 )
-            if (cand_has_cfg or ref_has_cfg) and not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg):
+            if not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg):
                 raise GuardError(
                     "ABLATION_EVIDENCE_MISMATCH",
                     f"full_runs entry {ref_id} normalized config differs from candidate",
@@ -888,11 +868,7 @@ def _check_ablation_for_keep(
                     not (cand_git_sha and ref_mf.get("git_sha"))
                     or ref_mf["git_sha"] != cand_git_sha
                 )
-                if (
-                    removed_by_files
-                    and (cand_has_cfg or ref_has_cfg)
-                    and not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg)
-                ):
+                if removed_by_files and not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg):
                     removed_by_files = False
                 removed_by_cfg = ref_mods == discovered_mods and _config_disables_only_module(
                     ref_dir, ref_mf, run_dir, manifest, removed_mod, discovered_mods

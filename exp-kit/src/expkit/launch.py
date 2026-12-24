@@ -247,9 +247,6 @@ def launch(options):
             provenance_config.get("data_source_id"), provenance_config.get("lineage_root")
         ),
     }
-    if split_sha is not None:
-        provenance["split_manifest_present"] = True
-        provenance["split_manifest_sha256"] = split_sha
     check_novelty_gate(
         options.project,
         hyp_fingerprint,
@@ -299,6 +296,9 @@ def launch(options):
         v23_keys = ("target_slices", "data_manifest", "ablation_policy")
         if isinstance(c_obj, dict) and any(k in c_obj for k in v23_keys):
             contract_extra["contract_sha256"] = hashlib.sha256(c_bytes).hexdigest()
+            if split_sha is not None:
+                contract_extra["split_manifest_present"] = True
+                contract_extra["split_manifest_sha256"] = split_sha
     if isinstance(validated_contract, dict) and "data_manifest" in validated_contract:
         dm_path = root / str(validated_contract["data_manifest"])
         if dm_path.is_file():

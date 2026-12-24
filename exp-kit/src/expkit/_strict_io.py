@@ -518,3 +518,68 @@ def load_validated_diag_run(runs_base: Path, project: str, run_id: str, cfg: dic
         run_dir, manifest, project_split_hash=proj_hash
     )
     return run_dir, manifest, dev_allowed, val_allowed, test_ids
+
+
+def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
+    """Strip benign scalar leaves ONLY at top level or direct children of train/runtime."""
+    lines = text.splitlines()
+    stack: list[tuple[int, str]] = []
+    flow_depth = 0
+    out: list[str] = []
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            out.append(ln)
+            continue
+        lead = ln[: len(ln) - len(ln.lstrip(" \t"))]
+        indent = len(lead)
+        if "\t" not in lead:
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+        km = re.match(r"^([ ]*)(\w+)\s*:(.*)$", ln) if "\t" not in lead else None
+        raw_val = km.group(3) if km else ""
+        val = re.sub(r"(?:^|\s)#.*$", "", raw_val).strip() if km else ""
+        has_child = False
+        for nxt in lines[idx + 1 :]:
+            nxt_s = nxt.strip()
+            if not nxt_s or nxt_s.startswith("#"):
+                continue
+            nxt_lead = nxt[: len(nxt) - len(nxt.lstrip(" \t"))]
+            has_child = ("\t" in nxt_lead) or (len(nxt_lead) > indent)
+            break
+        parent_path = [name for _, name in stack]
+        can_strip_parent = parent_path in ([], ["train"], ["runtime"])
+        safe_scalar = (
+            bool(val)
+            and val[0] not in "{[|>&*!?"
+            and not any(ch in val for ch in "{}[]")
+            and val.count('"') % 2 == 0
+            and val.count("'") % 2 == 0
+        )
+        if (
+            flow_depth == 0
+            and "\t" not in lead
+            and km is not None
+            and km.group(2) in ignored_keys
+            and can_strip_parent
+            and safe_scalar
+            and not has_child
+        ):
+            continue
+        no_comment = re.sub(r"(?:^|\s)#.*$", "", ln)
+        no_quotes = re.sub(r'"(?:\\.|[^"])*"|\'(?:\'\'|[^\'])*\'', "", no_comment)
+        flow_delta = (
+            no_quotes.count("{")
+            + no_quotes.count("[")
+            - no_quotes.count("}")
+            - no_quotes.count("]")
+        )
+        flow_depth = max(0, flow_depth + flow_delta)
+        if "\t" in lead:
+            stack.append((indent, "<tab>"))
+        elif km is not None and not val and flow_depth == 0:
+            stack.append((indent, km.group(2)))
+        else:
+            stack.append((indent, "<v>"))
+        out.append(ln)
+    return "\n".join(out).encode("utf-8")
