@@ -633,14 +633,10 @@ def parse_yaml_strict(text: str):
         raise ValueError(f"invalid YAML: {exc}") from exc
 
 
-def strip_benign_cfg(
-    obj, ignored_keys: frozenset[str], *, depth: int = 0, drop_legacy_runtime: bool = False
-):
+def strip_benign_cfg(obj, ignored_keys: frozenset[str], *, depth: int = 0):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if drop_legacy_runtime and depth == 0 and isinstance(k, str) and k == "runtime":
-                continue
             if (
                 depth in (0, 1)
                 and isinstance(k, str)
@@ -658,9 +654,7 @@ def strip_benign_cfg(
                 )
                 else 2
             )
-            out[k] = strip_benign_cfg(
-                v, ignored_keys, depth=child_depth, drop_legacy_runtime=False
-            )
+            out[k] = strip_benign_cfg(v, ignored_keys, depth=child_depth)
         return out
     if isinstance(obj, list):
         return [strip_benign_cfg(x, ignored_keys, depth=2) for x in obj]
@@ -668,6 +662,30 @@ def strip_benign_cfg(
         return {strip_benign_cfg(x, ignored_keys, depth=2) for x in obj}
     if isinstance(obj, tuple):
         return tuple(strip_benign_cfg(x, ignored_keys, depth=2) for x in obj)
+    return obj
+
+
+def _strip_legacy_v2_cfg(obj, ignored_keys: frozenset[str], *, depth: int = 0):
+    """Exact v2.1/v2.2 novelty-gate cleaner (depth 0 root and depth 1 train/runtime)."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if depth in (0, 1) and isinstance(k, str) and k in ignored_keys:
+                continue
+            child_depth = (
+                1
+                if (
+                    depth == 0
+                    and isinstance(k, str)
+                    and k in ("train", "runtime")
+                    and isinstance(v, dict)
+                )
+                else 2
+            )
+            out[k] = _strip_legacy_v2_cfg(v, ignored_keys, depth=child_depth)
+        return out
+    if isinstance(obj, list):
+        return [_strip_legacy_v2_cfg(x, ignored_keys, depth=2) for x in obj]
     return obj
 
 
@@ -793,7 +811,7 @@ def _all_dict_keys_str(obj) -> bool:
 
 def encode_v2_compat_cfg(obj, ignored_keys: frozenset[str]) -> bytes:
     """Encode cleaned config identically to v2.1 JSON canonical form when JSON-representable."""
-    cleaned = strip_benign_cfg(obj, ignored_keys, depth=0, drop_legacy_runtime=True)
+    cleaned = _strip_legacy_v2_cfg(obj, ignored_keys, depth=0)
     if _all_dict_keys_str(cleaned):
         try:
             return json.dumps(

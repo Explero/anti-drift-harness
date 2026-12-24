@@ -3,7 +3,6 @@ import json
 import math
 import os
 import re
-import shlex
 import tomllib
 from importlib.resources import files
 from pathlib import Path
@@ -489,6 +488,57 @@ _SEED_FLAGS = frozenset({"--seed", "-s", "--random-seed", "--random_seed"})
 _SEED_EQ_RE = re.compile(r"^(--seed|--random-seed|--random_seed|-s)=(.+)$", re.IGNORECASE)
 
 
+def _split_shell_words_preserve_quotes(text: str) -> list[str] | None:
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+        elif in_dq:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(text[i + 1])
+                i += 2
+            else:
+                buf.append(ch)
+                if ch == '"':
+                    in_dq = False
+                i += 1
+        elif ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+        elif ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+        elif ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+        elif ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    if in_sq or in_dq:
+        return None
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
 def _normalize_ablation_command(run_dir: Path, manifest: dict, norm_cfg_rel: str, label: str):
     if "command" not in manifest:
         return None
@@ -544,9 +594,8 @@ def _normalize_ablation_command(run_dir: Path, manifest: dict, norm_cfg_rel: str
         if not cmd.strip():
             raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} empty command string")
         norm = _norm_paths(cmd)
-        try:
-            tokens = shlex.split(norm, posix=False)
-        except ValueError:
+        tokens = _split_shell_words_preserve_quotes(norm)
+        if tokens is None:
             return ("raw_str", norm)
         return ("str", _norm_token_list(tokens))
     if isinstance(cmd, list) and cmd and all(isinstance(tok, str) for tok in cmd):

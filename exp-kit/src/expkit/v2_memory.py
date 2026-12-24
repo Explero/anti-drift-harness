@@ -20,7 +20,7 @@ from .v1_guards import GuardError, check_id_sets
 TAGGER_VERSION = "v1"
 _TAG_S = "ring3 ring4 hyperval_PS formal_charge metal atom_map_mismatch"
 VALID_TAGS = frozenset(re.findall(r"\S+", f"{_TAG_S} heavy_le15 heavy_16_30 heavy_gt30"))
-_CFG_S = "seed num_workers output_dir run_dir python device timestamp host"
+_CFG_S = "seed num_workers output_dir run_dir python device runtime timestamp host"
 _IGNORED_CFG = frozenset(re.findall(r"\S+", _CFG_S))
 _M1 = "LiBeNaMgAlKCaScTiVCrMnFeCoNiCuZnGaRbSrYZrNbMoTcRuRhPdAgCdInSnCsBa"
 _M2 = "LaCePrNdPmSmEuGdTbDyHoErTmYbLuHfTaWReOsIrPtAuHgTlPbBi"

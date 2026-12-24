@@ -1866,6 +1866,19 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
         == expected_v21_fp,
         "v2.1 runtime.epochs hyp_fingerprint backward compatibility broken",
     )
+    # R13 P1-2: exact v2.1/v2.2 compatibility for train.runtime and list-valued seed
+    _req(
+        compute_hyp_fingerprint(
+            "diff-sig", json.dumps({"lr": 0.1, "train": {"runtime": "fixture"}})
+        )
+        == hashlib.sha256(b"diff-sig\0" + b'{"lr":0.1,"train":{}}').hexdigest()[:16],
+        "v2.1 train.runtime hyp_fingerprint backward compatibility broken",
+    )
+    _req(
+        compute_hyp_fingerprint("diff-sig", json.dumps({"lr": 0.1, "seed": [7, 8]}))
+        == expected_v21_fp,
+        "v2.1 list-valued seed hyp_fingerprint backward compatibility broken",
+    )
     # R10 P2-1: YAML bool key {true: 9} MUST NOT collide with string key {"true": 9}
     _req(
         compute_hyp_fingerprint("diff-sig", "a: {true: 9}\n")
@@ -1927,9 +1940,19 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
             )
             for s in (17, 29)
         ]
+        # R13 P1-1: --label='label --seed <seed> tail' MUST NOT mask seed inside quoted value!
+        d_qeq = [
+            _normalize_ablation_command(
+                tmp_path / "arm",
+                {"seed": s, "command": f"train.py --label='label --seed {s} tail' --seed {s}"},
+                "cfg.yaml", "r13",
+            )
+            for s in (7, 8)
+        ]
         _req(a_dd[0] != a_dd[1], f"'-- --seed' was masked: {a_dd}")
         _req(b_lbl[0] != b_lbl[1], f"'--label=--seed=' was masked: {b_lbl}")
         _req(c_quoted[0] != c_quoted[1], f"quoted '--seed' inside label was masked: {c_quoted}")
+        _req(d_qeq[0] != d_qeq[1], f"--label='... --seed ...' was masked: {d_qeq}")
         # R12 P1-4: contract ablation_policy.min_modules=3 MUST be rejected (cannot skip 2-mod)!
         from expkit.contract import validate_contract_gate
 
