@@ -1772,18 +1772,20 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
 
 
 def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
+    # R6 P0-2 & R12 P1-3:
+    # - v2.1/v2.2 novelty-gate hyp_fingerprint preserves exact v2.1 runtime stripping so legacy
+    #   discard ledgers keep matching across upgrades.
+    # - v2.3 ablation config normalizer strictly preserves runtime.epochs in JSON and YAML!
+    from expkit._strict_io import canonicalize_cfg_bytes
     from expkit.v2_memory import compute_hyp_fingerprint
 
-    # P0-2: nested runtime.epochs MUST NOT be stripped in JSON or YAML flow mappings
-    _req(
-        compute_hyp_fingerprint("d", json.dumps({"runtime": {"epochs": 100}}))
-        != compute_hyp_fingerprint("d", json.dumps({"runtime": {"epochs": 1}})),
-        "JSON nested runtime.epochs was collapsed",
+    _benign = frozenset(
+        {"seed", "num_workers", "output_dir", "run_dir", "python", "device", "timestamp", "host"}
     )
     _req(
-        compute_hyp_fingerprint("d", b"runtime: {epochs: 100}\n")
-        != compute_hyp_fingerprint("d", b"runtime: {epochs: 1}\n"),
-        "YAML flow runtime.epochs was collapsed",
+        canonicalize_cfg_bytes({"runtime": {"epochs": 100}}, _benign)
+        != canonicalize_cfg_bytes({"runtime": {"epochs": 1}}, _benign),
+        "ablation canonicalizer collapsed JSON runtime.epochs",
     )
     # Benign leaf runtime.host and seed still collapse identically
     _req(
@@ -1859,6 +1861,11 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
         == expected_v21_fp,
         "v2.1 list-valued runtime hyp_fingerprint backward compatibility broken",
     )
+    _req(
+        compute_hyp_fingerprint("diff-sig", json.dumps({"lr": 0.1, "runtime": {"epochs": 100}}))
+        == expected_v21_fp,
+        "v2.1 runtime.epochs hyp_fingerprint backward compatibility broken",
+    )
     # R10 P2-1: YAML bool key {true: 9} MUST NOT collide with string key {"true": 9}
     _req(
         compute_hyp_fingerprint("diff-sig", "a: {true: 9}\n")
@@ -1875,7 +1882,7 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
             parse_yaml_strict("settings: !!set {true: null, 1: null}\n")
         with pytest.raises(ValueError, match="duplicate YAML key"):
             parse_yaml_strict("<<: {epochs: 99, epochs: 10}\n")
-        # R11 P1-2: reusing a merged anchor with legal override MUST still succeed!
+        # R11 P1-2 & R12 P1-2: reusing merged anchors (standalone or inline) MUST succeed!
         reused = parse_yaml_strict(
             "defaults: &d {<<: {epochs: 90}, epochs: 10}\njob: {<<: *d}\n"
         )
@@ -1883,7 +1890,19 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
             reused == {"defaults": {"epochs": 10}, "job": {"epochs": 10}},
             f"valid reused merged anchor failed: {reused}",
         )
-        # R11 P1-1: '--' end-of-options and '--label=--seed=17' MUST NOT mask seed!
+        inline_reused = parse_yaml_strict(
+            "job: {<<: &d {<<: {epochs: 90}, epochs: 10}}\nnext_job: {<<: *d}\n"
+        )
+        _req(
+            inline_reused == {"job": {"epochs": 10}, "next_job": {"epochs": 10}},
+            f"valid inline reused merged anchor failed: {inline_reused}",
+        )
+        _req(
+            _normalize_ablation_text_cfg("runtime: {epochs: 100}\n")
+            != _normalize_ablation_text_cfg("runtime: {epochs: 1}\n"),
+            "ablation YAML normalizer collapsed runtime.epochs",
+        )
+        # R11 P1-1 & R12 P1-1: '--', '--label=--seed=', and quoted '--seed' MUST NOT mask seed!
         from expkit.ledger import _normalize_ablation_command
 
         a_dd = [
@@ -1900,8 +1919,38 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
             )
             for s in (17, 29)
         ]
+        c_quoted = [
+            _normalize_ablation_command(
+                tmp_path / "arm",
+                {"seed": s, "command": f"train.py --label 'label --seed {s} tail'"},
+                "cfg.yaml", "r12",
+            )
+            for s in (17, 29)
+        ]
         _req(a_dd[0] != a_dd[1], f"'-- --seed' was masked: {a_dd}")
         _req(b_lbl[0] != b_lbl[1], f"'--label=--seed=' was masked: {b_lbl}")
+        _req(c_quoted[0] != c_quoted[1], f"quoted '--seed' inside label was masked: {c_quoted}")
+        # R12 P1-4: contract ablation_policy.min_modules=3 MUST be rejected (cannot skip 2-mod)!
+        from expkit.contract import validate_contract_gate
+
+        bad_mm_dir = tmp_path / "bad_mm_contract"
+        bad_mm_dir.mkdir()
+        (bad_mm_dir / "contract.json").write_text(
+            json.dumps(
+                {
+                    "claim_id": "C",
+                    "core_e2e_goal": "goal",
+                    "domain_redlines": [],
+                    "min_clusters": 5,
+                    "alpha": 0.05,
+                    "locked": True,
+                    "passes": False,
+                    "ablation_policy": {"min_modules": 3},
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="CONTRACT_INVALID"):
+            validate_contract_gate(bad_mm_dir, claim="C", command="goal")
     if not IS_WINDOWS:
         from expkit.ledger import _discover_candidate_modules
 

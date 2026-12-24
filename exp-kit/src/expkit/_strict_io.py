@@ -560,6 +560,22 @@ def parse_yaml_strict(text: str):
             super().__init__(stream)
             self._flattened_map_nodes: set[int] = set()
 
+        def flatten_mapping(self, node):
+            _validate_mapping_node(self, node, deep=True)
+            super().flatten_mapping(node)
+            self._flattened_map_nodes.add(id(node))
+            merged_types: dict[object, type] = {}
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    hash((type(key), key))
+                except TypeError as exc:
+                    raise ValueError(f"unhashable YAML mapping key: {key!r}") from exc
+                prev_type = merged_types.get(key)
+                if prev_type is not None and prev_type is not type(key):
+                    raise ValueError(f"colliding YAML key types across merge: {key!r}")
+                merged_types[key] = type(key)
+
     def _validate_mapping_node(loader, node, deep=False, *, visited=None):
         if not isinstance(node, yaml.MappingNode):
             raise yaml.constructor.ConstructorError(
@@ -600,20 +616,7 @@ def parse_yaml_strict(text: str):
             seen_typed.add(key_tag)
 
     def _construct_strict_mapping(loader, node, deep=False):
-        _validate_mapping_node(loader, node, deep=deep)
         loader.flatten_mapping(node)
-        loader._flattened_map_nodes.add(id(node))
-        merged_types: dict[object, type] = {}
-        for key_node, _ in node.value:
-            key = loader.construct_object(key_node, deep=deep)
-            try:
-                hash((type(key), key))
-            except TypeError as exc:
-                raise ValueError(f"unhashable YAML mapping key: {key!r}") from exc
-            prev_type = merged_types.get(key)
-            if prev_type is not None and prev_type is not type(key):
-                raise ValueError(f"colliding YAML key types across merge: {key!r}")
-            merged_types[key] = type(key)
         return loader.construct_mapping(node, deep=deep)
 
     def _construct_strict_set(loader, node):
@@ -637,12 +640,6 @@ def strip_benign_cfg(
         out = {}
         for k, v in obj.items():
             if drop_legacy_runtime and depth == 0 and isinstance(k, str) and k == "runtime":
-                if isinstance(v, dict):
-                    cleaned_rt = strip_benign_cfg(
-                        v, ignored_keys, depth=1, drop_legacy_runtime=False
-                    )
-                    if cleaned_rt:
-                        out[k] = cleaned_rt
                 continue
             if (
                 depth in (0, 1)

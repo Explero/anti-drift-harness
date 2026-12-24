@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import shlex
 import tomllib
 from importlib.resources import files
 from pathlib import Path
@@ -518,42 +519,11 @@ def _normalize_ablation_command(run_dir: Path, manifest: dict, norm_cfg_rel: str
                 out = out.replace(src, dst)
         return out
 
-    if isinstance(cmd, str):
-        if not cmd.strip():
-            raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} empty command string")
-        norm = _norm_paths(cmd)
-        if seed_str is not None:
-            out_parts = []
-            after_ddash = False
-            prev_seed_flag = False
-            for part in re.split(r"(\s+)", norm):
-                if not part or part.isspace():
-                    out_parts.append(part)
-                    continue
-                if not after_ddash and part == "--":
-                    after_ddash = True
-                    prev_seed_flag = False
-                    out_parts.append(part)
-                    continue
-                if not after_ddash:
-                    if prev_seed_flag and part == seed_str:
-                        out_parts.append("<SEED>")
-                        prev_seed_flag = False
-                        continue
-                    m_eq = _SEED_EQ_RE.fullmatch(part)
-                    if m_eq and m_eq.group(2) == seed_str:
-                        out_parts.append(f"{m_eq.group(1)}=<SEED>")
-                        prev_seed_flag = False
-                        continue
-                    prev_seed_flag = part.lower() in _SEED_FLAGS
-                out_parts.append(part)
-            norm = "".join(out_parts)
-        return ("str", norm)
-    if isinstance(cmd, list) and cmd and all(isinstance(tok, str) for tok in cmd):
+    def _norm_token_list(tokens: list[str]) -> tuple[str, ...]:
         out_tokens = []
         after_ddash = False
         prev_seed_flag = False
-        for tok in cmd:
+        for tok in tokens:
             cur = _norm_paths(tok)
             if not after_ddash and cur == "--":
                 after_ddash = True
@@ -568,7 +538,19 @@ def _normalize_ablation_command(run_dir: Path, manifest: dict, norm_cfg_rel: str
                         cur = f"{m_eq.group(1)}=<SEED>"
                     prev_seed_flag = cur.lower() in _SEED_FLAGS
             out_tokens.append(cur)
-        return ("list", tuple(out_tokens))
+        return tuple(out_tokens)
+
+    if isinstance(cmd, str):
+        if not cmd.strip():
+            raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} empty command string")
+        norm = _norm_paths(cmd)
+        try:
+            tokens = shlex.split(norm, posix=False)
+        except ValueError:
+            return ("raw_str", norm)
+        return ("str", _norm_token_list(tokens))
+    if isinstance(cmd, list) and cmd and all(isinstance(tok, str) for tok in cmd):
+        return ("list", _norm_token_list(cmd))
     raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} invalid command in manifest")
 
 
@@ -807,10 +789,8 @@ def _check_ablation_for_keep(
             raise ValueError(f"invalid {label} ablation z")
     min_seeds = max(3, proj_pol.get("min_seeds", 3), cont_pol.get("min_seeds", 3))
     z = max(2.0, float(proj_pol.get("z", 2.0)), float(cont_pol.get("z", 2.0)))
-    mm_candidates = [
-        pol["min_modules"] for pol in (cont_pol, proj_pol) if "min_modules" in pol
-    ]
-    min_modules = max(2, min(mm_candidates)) if mm_candidates else 2
+    # Plan B hard invariant: >=2 cumulative modules ALWAYS require Stage-4 ablation.
+    min_modules = 2
     modes = {
         m for m in (proj_pol.get("variance_mode"), cont_pol.get("variance_mode")) if m is not None
     }

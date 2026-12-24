@@ -63,13 +63,21 @@ def _validate_ablation_policy(policy):
     unknown = set(policy) - _ABLATION_POLICY_KEYS
     if unknown:
         raise ValueError(f"CONTRACT_INVALID: unknown ablation_policy keys {sorted(unknown)}")
-    for key, low in (("min_seeds", 3), ("min_modules", 2)):
-        if key in policy and (
-            isinstance(policy[key], bool)
-            or not isinstance(policy[key], int)
-            or policy[key] < low
-        ):
-            raise ValueError(f"CONTRACT_INVALID: ablation_policy.{key} must be int >= {low}")
+    if "min_seeds" in policy and (
+        isinstance(policy["min_seeds"], bool)
+        or not isinstance(policy["min_seeds"], int)
+        or policy["min_seeds"] < 3
+    ):
+        raise ValueError("CONTRACT_INVALID: ablation_policy.min_seeds must be int >= 3")
+    if "min_modules" in policy and (
+        isinstance(policy["min_modules"], bool)
+        or not isinstance(policy["min_modules"], int)
+        or policy["min_modules"] != 2
+    ):
+        raise ValueError(
+            "CONTRACT_INVALID: ablation_policy.min_modules must be 2 "
+            "(cannot weaken 2-module Stage-4 ablation floor)"
+        )
     if "z" in policy and (
         isinstance(policy["z"], bool)
         or not isinstance(policy["z"], (int, float))
