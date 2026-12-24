@@ -7,8 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ._strict_io import read_strict_json_file
 from .audit import AuditError, expected_target, write_receipt
-from .checks import load_json_no_dups
 from .common import (
     DEFAULT_RECORDS_ROOT,
     DEFAULT_RUNS_ROOT,
@@ -275,9 +275,10 @@ def _main():
     if options.action == "verdict":
         ablation_runs = None
         if options.ablation_json:
+            ab_path = Path(options.ablation_json)
             try:
-                ablation_runs = load_json_no_dups(
-                    Path(options.ablation_json).read_text(), options.ablation_json
+                ablation_runs, _, _ = read_strict_json_file(
+                    ab_path, options.ablation_json, stop_at=ab_path.parent
                 )
             except (OSError, ValueError) as error:
                 raise ValueError(f"invalid --ablation-json file: {error}") from error

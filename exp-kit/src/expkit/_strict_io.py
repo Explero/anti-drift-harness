@@ -1,6 +1,13 @@
-"""Shared strict JSON, JSONL, and split_manifest validation helpers."""
+"""Shared strict JSON, JSONL, path containment, and split_manifest validation helpers."""
 
+import errno
+import hashlib
 import json
+import math
+import os
+import re
+import stat
+import subprocess
 from pathlib import Path
 
 from .v1_guards import GuardError, check_id_sets
@@ -9,6 +16,211 @@ FINAL_SPLITS = frozenset({"test", "final_test", "holdout", "holdout_test", "test
 _TEST_MANIFEST_KEYS = frozenset({*FINAL_SPLITS, *(f"{name}_ids" for name in FINAL_SPLITS)})
 _DEV_MANIFEST_KEYS = frozenset({"dev-diag", "dev_diag", "dev-diag_ids", "dev_diag_ids"})
 _VAL_MANIFEST_KEYS = frozenset({"val", "val_ids"})
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_WIN_RESERVED_RE = re.compile(
+    r"^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b2\u00b3\u00b9])$",
+    re.IGNORECASE,
+)
+
+
+def is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def validate_single_name(value: object, label: str = "name") -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"invalid {label}: must be a single non-empty directory name")
+    if value in {".", ".."} or not _SAFE_NAME_RE.fullmatch(value):
+        raise ValueError(f"invalid {label}: {value!r}")
+    stem = value.split(".", 1)[0].rstrip(" ")
+    if value.endswith(".") or _WIN_RESERVED_RE.fullmatch(stem):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
+def assert_no_link_components(path: Path, stop_at: Path | None = None, label: str = "path") -> None:
+    cur = path
+    stop_res = stop_at.resolve() if stop_at is not None else None
+    while True:
+        if is_link_or_reparse(cur):
+            raise ValueError(f"symlink/reparse point disallowed in {label}: {cur}")
+        if stop_res is not None:
+            try:
+                if cur.resolve() == stop_res:
+                    break
+            except OSError:
+                pass
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def assert_no_link_ancestors(path: Path, label: str = "path") -> None:
+    import sys
+
+    cur = path
+    while True:
+        if sys.platform == "darwin" and str(cur) in {"/var", "/tmp", "/etc"}:
+            break
+        if is_link_or_reparse(cur):
+            raise ValueError(f"symlink/reparse point disallowed in {label}: {cur}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def read_bytes_no_symlink(
+    path: Path, *, stop_at: Path | None = None, label: str = "file"
+) -> tuple[bytes, tuple[int, int]]:
+    assert_no_link_components(path, stop_at=stop_at, label=label)
+    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+        flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = None
+        try:
+            fd = os.open(str(path), flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} is not a regular file: {path}")
+            with os.fdopen(fd, "rb") as fh:
+                fd = None
+                data = fh.read()
+            return data, (int(st.st_dev), int(st.st_ino))
+        except OSError as error:
+            if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                raise ValueError(f"symlink/unsafe {label}: {path}") from error
+            raise
+        finally:
+            if fd is not None:
+                os.close(fd)
+    st_lstat = os.lstat(path)
+    if not stat.S_ISREG(st_lstat.st_mode):
+        raise ValueError(f"{label} is not a regular file: {path}")
+    fd = None
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode) or (st_fd.st_dev, st_fd.st_ino) != (
+            st_lstat.st_dev,
+            st_lstat.st_ino,
+        ) or is_link_or_reparse(path):
+            raise ValueError(f"{label} changed during open: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            data = fh.read()
+        return data, (int(st_fd.st_dev), int(st_fd.st_ino))
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def resolve_run_dir(
+    runs_base: Path, project: str, run_id: str, *, error_cls=ValueError, error_code=None
+) -> tuple[Path, Path]:
+    def _raise(msg: str):
+        if error_code is not None:
+            raise error_cls(error_code, msg)
+        raise error_cls(msg)
+
+    try:
+        proj = validate_single_name(project, "project")
+        rid = validate_single_name(run_id, "run_id")
+    except ValueError as error:
+        _raise(str(error))
+    base = Path(runs_base)
+    proj_dir = base / proj
+    run_dir = proj_dir / rid
+    if is_link_or_reparse(proj_dir) or is_link_or_reparse(run_dir):
+        _raise(f"symlink/reparse point disallowed in run path: {proj}/{rid}")
+    if not run_dir.is_dir():
+        _raise(f"unknown run_id: {rid}")
+    if (
+        proj_dir.resolve().parent != base.resolve()
+        or run_dir.resolve().parent != proj_dir.resolve()
+    ):
+        _raise(f"run path escapes project runs root: {proj}/{rid}")
+    return proj_dir, run_dir
+
+
+def resolve_diag_run_dir(runs_base: Path, project: str, run_id: str) -> tuple[Path, Path]:
+    return resolve_run_dir(
+        runs_base, project, run_id, error_cls=GuardError, error_code="MALFORMED_PREDS"
+    )
+
+
+def assert_git_no_replace_or_grafts(repo: Path, *, error_prefix: str = "CONTRACT_TAMPERED") -> None:
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    inside = subprocess.run(
+        ["git", "--no-replace-objects", "rev-parse", "--is-inside-work-tree"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return
+    rep = subprocess.run(
+        ["git", "--no-replace-objects", "for-each-ref", "refs/replace/"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if rep.returncode != 0:
+        raise ValueError(f"{error_prefix}: failed checking refs/replace/: {rep.stderr.strip()}")
+    if rep.stdout.strip():
+        raise ValueError(f"{error_prefix}: git replace refs detected in repo")
+    custom_rep = os.environ.get("GIT_REPLACE_REF_BASE", "").strip()
+    if custom_rep:
+        crep = subprocess.run(
+            ["git", "--no-replace-objects", "for-each-ref", custom_rep],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if crep.returncode != 0 or crep.stdout.strip():
+            raise ValueError(f"{error_prefix}: custom GIT_REPLACE_REF_BASE refs detected")
+    graft_paths: list[Path] = []
+    gr = subprocess.run(
+        ["git", "--no-replace-objects", "rev-parse", "--git-path", "info/grafts"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if gr.returncode == 0 and gr.stdout.strip():
+        gp = Path(gr.stdout.strip())
+        graft_paths.append(gp if gp.is_absolute() else (repo / gp))
+    env_graft = os.environ.get("GIT_GRAFT_FILE", "").strip()
+    if env_graft:
+        graft_paths.append(Path(env_graft))
+    for gp in graft_paths:
+        if gp.is_file() and any(
+            ln.strip() and not ln.strip().startswith("#")
+            for ln in gp.read_text(encoding="utf-8", errors="replace").splitlines()
+        ):
+            raise ValueError(f"{error_prefix}: git grafts file detected at {gp}")
 
 
 def load_json_no_dups(raw_text: str, label: str = "JSON"):
@@ -20,12 +232,39 @@ def load_json_no_dups(raw_text: str, label: str = "JSON"):
             out[key] = value
         return out
 
-    return json.loads(raw_text.lstrip("\ufeff"), object_pairs_hook=_no_dup_pairs)
+    def _reject_constant(token: str):
+        raise ValueError(f"non-finite JSON constant {token!r} in {label}")
+
+    def _parse_finite_float(raw: str) -> float:
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite JSON float {raw!r} in {label}")
+        return val
+
+    return json.loads(
+        raw_text.lstrip("\ufeff"),
+        object_pairs_hook=_no_dup_pairs,
+        parse_constant=_reject_constant,
+        parse_float=_parse_finite_float,
+    )
 
 
-def read_jsonl_no_dups(path: Path) -> list[dict]:
+def read_strict_json_file(
+    path: Path, label: str | None = None, *, stop_at: Path | None = None
+) -> tuple[object, tuple[int, int], bytes]:
+    lbl = label or str(path)
+    raw_bytes, ident = read_bytes_no_symlink(path, stop_at=stop_at, label=lbl)
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"invalid UTF-8 in {lbl}: {error}") from error
+    return load_json_no_dups(text, lbl), ident, raw_bytes
+
+
+def read_jsonl_no_dups(path: Path, *, stop_at: Path | None = None) -> list[dict]:
     rows = []
-    text = path.read_text(encoding="utf-8")
+    raw_bytes, _ = read_bytes_no_symlink(path, stop_at=stop_at, label=path.name)
+    text = raw_bytes.decode("utf-8-sig")
     for line_no, line in enumerate(text.splitlines(), start=1):
         if line.strip():
             rows.append(load_json_no_dups(line, f"{path.name}:{line_no}"))
@@ -84,15 +323,79 @@ def _parse_single_manifest(
 
 def load_run_split_manifest(
     run_dir: Path,
+    manifest: dict | None = None,
 ) -> tuple[set[str] | None, set[str] | None, set[str]]:
     rel = "prepare_and_eval/split_manifest.json"
-    candidates = [p for p in (run_dir / "code" / rel, run_dir / rel) if p.is_file()]
+    probe_paths = (run_dir / "code" / rel, run_dir / rel)
+    for anc in (
+        run_dir / "code",
+        run_dir / "code" / "prepare_and_eval",
+        run_dir / "prepare_and_eval",
+    ):
+        if is_link_or_reparse(anc):
+            raise GuardError(
+                "FINAL_TEST_FORBIDDEN", f"symlink/reparse directory in split_manifest path: {anc}"
+            )
+    candidates: list[Path] = []
+    for path in probe_paths:
+        if path.is_symlink() or is_link_or_reparse(path):
+            raise GuardError(
+                "FINAL_TEST_FORBIDDEN", f"split_manifest symlink/reparse disallowed: {path}"
+            )
+        if path.exists():
+            if not path.is_file():
+                raise GuardError(
+                    "FINAL_TEST_FORBIDDEN", f"split_manifest is not a regular file: {path}"
+                )
+            candidates.append(path)
+
+    expected_sha: str | None = None
+    must_exist = False
+    if isinstance(manifest, dict):
+        sm_sha = manifest.get("split_manifest_sha256")
+        sm_present = manifest.get("split_manifest_present")
+        sm_hash = manifest.get("split_manifest_hash")
+        if sm_sha is not None:
+            if not isinstance(sm_sha, str) or not _HEX64_RE.fullmatch(sm_sha.strip()):
+                raise GuardError(
+                    "FINAL_TEST_FORBIDDEN", "invalid split_manifest_sha256 in manifest"
+                )
+            expected_sha = sm_sha.strip().lower()
+            must_exist = True
+        elif sm_present is True:
+            must_exist = True
+        if isinstance(sm_hash, str) and _HEX64_RE.fullmatch(sm_hash.strip()):
+            if expected_sha is not None and sm_hash.strip().lower() != expected_sha:
+                raise GuardError(
+                    "FINAL_TEST_FORBIDDEN",
+                    "split_manifest_sha256 disagrees with split_manifest_hash",
+                )
+            expected_sha = sm_hash.strip().lower()
+            must_exist = True
+
     if not candidates:
+        if must_exist:
+            raise GuardError(
+                "FINAL_TEST_FORBIDDEN",
+                "recorded split_manifest is missing from run directory",
+            )
         return None, None, set()
+
     parsed = []
     for path in candidates:
         try:
-            obj = load_json_no_dups(path.read_text(encoding="utf-8"), str(path))
+            raw_bytes, _ = read_bytes_no_symlink(path, stop_at=run_dir, label=str(path))
+            if expected_sha is not None:
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if actual_sha != expected_sha:
+                    raise GuardError(
+                        "FINAL_TEST_FORBIDDEN",
+                        f"split_manifest hash mismatch for {path.name}: "
+                        f"expected {expected_sha[:12]}, got {actual_sha[:12]}",
+                    )
+            obj = load_json_no_dups(raw_bytes.decode("utf-8-sig"), str(path))
+        except GuardError:
+            raise
         except (OSError, UnicodeError, ValueError) as error:
             raise GuardError("MALFORMED_PREDS", f"invalid split_manifest: {error}") from error
         parsed.append(_parse_single_manifest(obj))

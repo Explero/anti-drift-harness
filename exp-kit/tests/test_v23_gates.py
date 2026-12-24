@@ -148,6 +148,13 @@ def test_split_tanimoto_leakage_positive_and_negative(monkeypatch):
 
     with pytest.raises(ValueError):
         check_split_tanimoto_leakage([[1, 0]], [[1, 0, 1]], max_tanimoto=0.5)
+    # R3 P2-02: mixed fingerprint representations & out-of-bounds bit indices rejected
+    with pytest.raises(ValueError, match="mixed fingerprint representations"):
+        check_split_tanimoto_leakage([[1, 0]], [{9}], max_tanimoto=0.5)
+    with pytest.raises(ValueError, match=">= width"):
+        check_split_tanimoto_leakage([{0}], [{9}], max_tanimoto=0.5, n_bits=4)
+    with pytest.raises(ValueError, match="exceeds width"):
+        check_split_tanimoto_leakage([0b1], [0b100000], max_tanimoto=0.5, n_bits=4)
     with pytest.raises(ValueError):
         check_split_tanimoto_leakage([{1}], [{2}], max_tanimoto=1.0)
     with pytest.raises(ValueError):
@@ -215,6 +222,31 @@ def test_verify_data_manifest_formats_and_attacks(tmp_path):
     with pytest.raises(GuardError, match="DATA_MANIFEST_MISMATCH"):
         verify_data_manifest(m_cdup, data_root)
 
+    # R3 P1-07: GNU sha256sum '<hash>  *train.csv' refers to '*train.csv', not train.csv
+    m_star = tmp_path / "star.sha256"
+    m_star.write_text(f"{h1}  *train.csv\n")
+    with pytest.raises(GuardError, match="DATA_MANIFEST_MISSING|DATA_MANIFEST_MISMATCH"):
+        verify_data_manifest(m_star, data_root)
+    if not IS_WINDOWS:
+        star_f = data_root / "*train.csv"
+        star_f.write_bytes(b"CORRUPTED")
+        with pytest.raises(GuardError, match="DATA_MANIFEST_MISMATCH"):
+            verify_data_manifest(m_star, data_root)
+        star_f.write_bytes(f1.read_bytes())
+        _req(verify_data_manifest(m_star, data_root)["checked"] == 1)
+        star_f.unlink()
+    m_esc = tmp_path / "esc.sha256"
+    m_esc.write_text(f"\\{h1}  train.csv\n")
+    with pytest.raises(GuardError, match="DATA_MANIFEST_UNSAFE_PATH"):
+        verify_data_manifest(m_esc, data_root)
+
+    # R3 P2-01: load_json_no_dups rejects NaN / Infinity / -Infinity / float overflow 1e999
+    from expkit._strict_io import load_json_no_dups
+
+    for bad_json in ("[NaN]", "[Infinity]", "[-Infinity]", "[1e999]"):
+        with pytest.raises(ValueError, match="non-finite JSON"):
+            load_json_no_dups(bad_json)
+
     f1.write_bytes(b"tampered")
     with pytest.raises(GuardError, match="DATA_MANIFEST_MISMATCH"):
         verify_data_manifest(m_txt, data_root)
@@ -232,6 +264,14 @@ def test_y_scrambling_and_floor_baseline_gates(monkeypatch):
         0.15, [1.02 - 0.001 * i for i in range(25)], 1.00, higher_is_better=False
     )
     _req(ok_lo["ok"] and ok_lo["p_value"] < 0.05)
+    # R3 P2-03: exact IEEE-754 boundary (0.55 - 0.5 == 0.050000000000000044) passes; 0.5501 fails
+    _req(
+        assert_y_scrambling_collapses(
+            0.9, [0.55] * 20, 0.5, max_margin_above_dummy=0.05
+        )["ok"]
+    )
+    with pytest.raises(GuardError, match="Y_SCRAMBLE_LEAKAGE_DETECTED"):
+        assert_y_scrambling_collapses(0.9, [0.5501] * 20, 0.5, max_margin_above_dummy=0.05)
 
     with pytest.raises(GuardError, match="Y_SCRAMBLE_LEAKAGE_DETECTED"):
         assert_y_scrambling_collapses(
@@ -288,10 +328,13 @@ def test_ablation_single_hypothesis_and_target_slices():
     with pytest.raises(ValueError, match="INVALID_SEED"):
         compare_arms(bad_seeds, full)
 
-    # Single-hypothesis scope (including P2-02 case normalization)
+    # Single-hypothesis scope (including P2-02 case & R3 POSIX case-sensitive distinct files)
     _req(assert_single_hypothesis_scope(["modules/mod_a.py", "configs/a.yaml", "docs/x.md"])["ok"])
     with pytest.raises(GuardError, match="MULTI_HYPOTHESIS_SCOPE"):
         assert_single_hypothesis_scope(["MODULES/mod_a.py", "modules/mod_b.py"])
+    if not IS_WINDOWS:
+        with pytest.raises(GuardError, match="MULTI_HYPOTHESIS_SCOPE"):
+            assert_single_hypothesis_scope(["modules/a.py", "modules/A.py"])
 
     # Target slices with exact IEEE-754 boundary (0.85 - 0.80 vs 0.05)
     specs = [
@@ -488,6 +531,49 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
     with pytest.raises(GuardError, match="FINAL_TEST_FORBIDDEN"):
         inspect_errors("p", "ft_norm")
 
+    # R3 P0-03: removing/replacing/breaking symlink on split_manifest with recorded hash -> blocked;
+    # and cross-project run_id traversal '../q/new' blocked!
+    sm_bytes = json.dumps({"val": ["V"], "final_test": ["T"]}).encode()
+    sm_sha = hashlib.sha256(sm_bytes).hexdigest()
+    p03_b = _write_run(
+        runs_root, "p", "p03_b", manifest={"split_manifest_hash": sm_sha},
+        rows=[{"sample_id": "T", "split": "val", "y_true": 43.0, "y_pred": 43.0}],
+    )
+    p03_c = _write_run(
+        runs_root, "p", "p03_c", manifest={"split_manifest_hash": sm_sha},
+        rows=[{"sample_id": "T", "split": "val", "y_true": 43.0, "y_pred": 8.0}],
+    )
+    # (a) both manifests removed while split_manifest_hash recorded -> FINAL_TEST_FORBIDDEN
+    with pytest.raises(GuardError, match="FINAL_TEST_FORBIDDEN"):
+        build_error_diff_table("p", "p03_c", "p03_b", split="val")
+    # (b) replaced with different content -> FINAL_TEST_FORBIDDEN
+    for d in (p03_b, p03_c):
+        (d / "prepare_and_eval").mkdir(exist_ok=True)
+        (d / "prepare_and_eval/split_manifest.json").write_text('{"val":["T"]}')
+    with pytest.raises(GuardError, match="FINAL_TEST_FORBIDDEN"):
+        build_error_diff_table("p", "p03_c", "p03_b", split="val")
+    # (c) replaced with broken symlink -> FINAL_TEST_FORBIDDEN
+    if not IS_WINDOWS:
+        for d in (p03_b, p03_c):
+            sm_p = d / "prepare_and_eval/split_manifest.json"
+            sm_p.unlink()
+            sm_p.symlink_to(d / "nonexistent_target.json")
+        with pytest.raises(GuardError, match="FINAL_TEST_FORBIDDEN"):
+            build_error_diff_table("p", "p03_c", "p03_b", split="val")
+    # (d) cross-project traversal rejected in both build_error_diff_table and inspect_errors
+    _write_run(
+        runs_root, "q", "q_old",
+        rows=[{"sample_id": "S1", "split": "val", "y_true": 1.0, "y_pred": 1.0}],
+    )
+    _write_run(
+        runs_root, "q", "q_new",
+        rows=[{"sample_id": "S1", "split": "val", "y_true": 1.0, "y_pred": 2.0}],
+    )
+    with pytest.raises(GuardError, match="MALFORMED_PREDS"):
+        build_error_diff_table("p", "../q/q_new", "../q/q_old", split="val")
+    with pytest.raises(GuardError, match="MALFORMED_PREDS"):
+        inspect_errors("p", "../q/q_new")
+
     # P2-02: HTML & Markdown image injection escaped in diff table
     val_ok_b = [
         {"sample_id": "V1", "split": "val", "smiles": "C", "y_true": 1.0, "y_pred": 1.0}
@@ -547,6 +633,22 @@ def test_r2_sanity_template_budget_and_syntax():
     _req("y_val" in text and "assert_domain_bounds_and_baseline_parity" in text)
     vtext = vault.read_text()
     _req("chmod 700" in vtext and "apptainer" in vtext.lower() and "data_manifest" in vtext)
+
+    # R3 P2-04: execute real template helpers (batch size < 32 rejected, 1-D preds handled cleanly)
+    spec = importlib.util.spec_from_file_location("r2_sanity_tmpl", sanity)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _req(mod._batch_n(([[1.0]] * 32, [0.0] * 32)) == 32 and mod._batch_n([0] * 32) == 32)
+    _req(mod._cand_items([0, 1, 0, 1]) == [[0, 1, 0, 1]])
+    _req(mod._cand_items([[0, 1], [1, 0]]) == [[0, 1], [1, 0]])
+    if importlib.util.find_spec("sklearn") is not None:
+        with pytest.raises(ValueError, match="OVERFIT_BATCH_TOO_SMALL"):
+            mod.run_r2_sanity_gates(
+                [{1}], [{2}], [0], [0], [0], lambda yt, yp: 1.0,
+                x_train=[[0.0]], x_val=[[0.0]],
+                build_model=lambda cfg: None, forward_and_loss=lambda m, b: (None, None),
+                batch_32=[0], model_config={}, overfit_threshold=0.1,
+            )
 
 
 @pytest.mark.skipif(IS_WINDOWS, reason="POSIX expkit CLI/hooks/worktree integration test")
@@ -765,6 +867,43 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
     _req((wt_good / "private.pyc").exists())
     (wt_good / "private.pyc").unlink()
 
+    # R3 P0-01: assume-unchanged and skip-worktree hidden edits blocked, bytes survive!
+    tracked_f = wt_good / "contract.json"
+    orig_bytes = tracked_f.read_bytes()
+    for idx_flag, unset_flag in (
+        ("--assume-unchanged", "--no-assume-unchanged"),
+        ("--skip-worktree", "--no-skip-worktree"),
+    ):
+        _req(_git(wt_good, "update-index", idx_flag, "contract.json").returncode == 0)
+        tracked_f.write_bytes(b"UNSAVED-unique")
+        hid_disc = _cli(
+            "verdict", "run1", "discard", "--project", "chem_proj", "--reason", "hid",
+            "--reset-worktree", str(wt_good), env=env,
+        )
+        _req(
+            hid_disc.returncode != 0 and "WORKTREE_RESET_UNSAFE" in hid_disc.stderr,
+            f"{idx_flag}: {hid_disc.stderr}",
+        )
+        _req(wt_good.exists() and tracked_f.read_bytes() == b"UNSAVED-unique")
+        tracked_f.write_bytes(orig_bytes)
+        _req(_git(wt_good, "update-index", unset_flag, "contract.json").returncode == 0)
+
+    # R3 P0-02: cross-project run_id '../q_proj/q_run' cannot delete q_proj's worktree!
+    wt_q = tmp_path / "wt-q"
+    _req(_git(other_repo, "worktree", "add", "-b", "feat/q", str(wt_q), "main").returncode == 0)
+    q_sha = _git(wt_q, "rev-parse", "HEAD").stdout.strip()
+    _write_run(
+        runs, "q_proj", "q_run",
+        manifest={"repo_path": str(other_repo), "git_branch": "feat/q", "git_sha": q_sha},
+    )
+    cross_disc = _cli(
+        "verdict", "../q_proj/q_run", "discard", "--project", "chem_proj", "--reason", "steal",
+        "--reset-worktree", str(wt_q), env=env,
+    )
+    _req(cross_disc.returncode != 0 and wt_q.exists(), cross_disc.stderr)
+    v_file = records / "chem_proj/verdicts.jsonl"
+    _req(not v_file.exists() or "../q_proj/q_run" not in v_file.read_text())
+
     parent_link = tmp_path / "parent-link"
     parent_link.symlink_to(tmp_path, target_is_directory=True)
     plink_disc = _cli(
@@ -895,15 +1034,110 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
     )
     _req(k_seed.returncode != 0 and "ABLATION_EVIDENCE_MISMATCH" in k_seed.stderr, k_seed.stderr)
 
-    # Empty diff_vs_base rejected under --strict-simplicity
+    # Empty diff_vs_base rejected under --strict-simplicity; R3 P0-05/P1-04 real run-bound
+    # Stage-4 ablation (forged reuse, mismatched scores, alias/junk blocked; real runs pass!)
+    alt_sha_a = "a" * 40
+    alt_sha_b = "b" * 40
+    for rname, rseed, rval, rmods, rsha in [
+        ("full_s8", 8, 0.61, ("alpha", "beta"), head_sha),
+        ("full_s9", 9, 0.59, ("alpha", "beta"), head_sha),
+        ("ma_s7", 7, 0.90, ("beta",), alt_sha_a),
+        ("ma_s8", 8, 0.91, ("beta",), alt_sha_a),
+        ("ma_s9", 9, 0.89, ("beta",), alt_sha_a),
+        ("mb_s7", 7, 0.92, ("alpha",), alt_sha_b),
+        ("mb_s8", 8, 0.91, ("alpha",), alt_sha_b),
+        ("mb_s9", 9, 0.93, ("alpha",), alt_sha_b),
+    ]:
+        rd = _write_run(
+            runs, "chem_proj", rname,
+            manifest={
+                "repo_path": str(repo), "git_branch": "feat/x", "git_sha": rsha,
+                "command": "predict yield mae", "seed": rseed,
+            },
+            rows=_diag_rows(150), final_metrics={"val_mae": rval},
+        )
+        (rd / "code/modules").mkdir(parents=True)
+        for m in rmods:
+            (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+
+    def _bound_arm(items):
+        return [
+            {
+                "run_id": rid, "seed": sd, "val_error": val,
+                "tuning_trials": 2, "search_space_id": "grid", "selected_on": "val",
+            }
+            for rid, sd, val in items
+        ]
+
+    # R3 P0-05: reusing full runs with fabricated opposite scores MUST FAIL!
+    ab_forged = tmp_path / "ab_forged.json"
+    ab_forged.write_text(
+        json.dumps(
+            {
+                "full_runs": _bound_arm([("run_mods", 7, 0.60), ("full_s8", 8, 0.61), ("full_s9", 9, 0.59)]),  # noqa: E501
+                "minus_module_runs": {
+                    "alpha": _bound_arm([("run_mods", 7, 0.90), ("full_s8", 8, 0.91), ("full_s9", 9, 0.89)]),  # noqa: E501
+                    "beta": _bound_arm([("run_mods", 7, 0.92), ("full_s8", 8, 0.91), ("full_s9", 9, 0.93)]),  # noqa: E501
+                },
+            }
+        )
+    )
+    k_forged = _cli(
+        "verdict", "run_mods", "keep", "--project", "chem_proj", "--reason", "forged",
+        "--ablation-json", str(ab_forged), env=env,
+    )
+    _req(k_forged.returncode != 0 and "ABLATION_EVIDENCE_MISMATCH" in k_forged.stderr, k_forged.stderr)  # noqa: E501
+
+    # R3 P1-04: canonical 1-to-1 module bijection (a.py & mod_a.py cannot be satisfied by a + junk!)
+    alias_run = _write_run(
+        runs, "chem_proj", "run_alias_mods",
+        manifest={
+            "repo_path": str(repo), "git_branch": "feat/x", "git_sha": head_sha,
+            "command": "predict yield mae", "seed": 7,
+        },
+        rows=_diag_rows(150), slice_metrics={"ood": {"n": 25, "mae": 0.60}},
+        final_metrics={"val_mae": 0.60},
+    )
+    (alias_run / "code/seal").mkdir(parents=True)
+    (alias_run / "code/modules").mkdir(parents=True)
+    (alias_run / "code/contract.json").write_bytes(main_c2)
+    (alias_run / "code/seal/train.sha256").write_text("orig\n")
+    (alias_run / "code/modules/a.py").write_text("x = 1\n")
+    (alias_run / "code/modules/mod_a.py").write_text("y = 2\n")
+    ab_alias = tmp_path / "ab_alias.json"
+    ab_alias.write_text(
+        json.dumps(
+            {
+                "full_runs": _bound_arm([("run_alias_mods", 7, 0.60), ("full_s8", 8, 0.61), ("full_s9", 9, 0.59)]),  # noqa: E501
+                "minus_module_runs": {
+                    "a": _bound_arm([("ma_s7", 7, 0.90), ("ma_s8", 8, 0.91), ("ma_s9", 9, 0.89)]),
+                    "junk": _bound_arm([("mb_s7", 7, 0.92), ("mb_s8", 8, 0.91), ("mb_s9", 9, 0.93)]),  # noqa: E501
+                },
+            }
+        )
+    )
+    k_alias = _cli(
+        "verdict", "run_alias_mods", "keep", "--project", "chem_proj", "--reason", "alias",
+        "--ablation-json", str(ab_alias), env=env,
+    )
+    _req(
+        k_alias.returncode != 0
+        and (
+            "ABLATION_INSUFFICIENT_MODULES" in k_alias.stderr
+            or "ABLATION_EVIDENCE_MISMATCH" in k_alias.stderr
+        ),
+        k_alias.stderr,
+    )
+
+    # Genuine distinct run-bound ablation passes keep (and still fails empty diff under strict)
     ab_good = tmp_path / "ab_good.json"
     ab_good.write_text(
         json.dumps(
             {
-                "full_runs": _arm([0.60, 0.61, 0.59], seed_start=7),
+                "full_runs": _bound_arm([("run_mods", 7, 0.60), ("full_s8", 8, 0.61), ("full_s9", 9, 0.59)]),  # noqa: E501
                 "minus_module_runs": {
-                    "alpha": _arm([0.90, 0.91, 0.89], seed_start=7),
-                    "beta": _arm([0.92, 0.91, 0.93], seed_start=7),
+                    "alpha": _bound_arm([("ma_s7", 7, 0.90), ("ma_s8", 8, 0.91), ("ma_s9", 9, 0.89)]),  # noqa: E501
+                    "beta": _bound_arm([("mb_s7", 7, 0.92), ("mb_s8", 8, 0.91), ("mb_s9", 9, 0.93)]),  # noqa: E501
                 },
             }
         )
@@ -916,6 +1150,220 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
         k_ediff.returncode != 0 and "SIMPLICITY_EVIDENCE_MISSING" in k_ediff.stderr,
         k_ediff.stderr,
     )
+    k_real_ok = _cli(
+        "verdict", "run_mods", "keep", "--project", "chem_proj", "--reason", "genuine pass",
+        "--ablation-json", str(ab_good), env=env,
+    )
+    _req(k_real_ok.returncode == 0, k_real_ok.stderr)
+
+    # R3 P1-01: null and missing exec_status MUST fail keep!
+    for bad_st_name, bad_mf in (
+        ("run_null_st", {"exec_status": None}),
+        ("run_no_st", {}),
+    ):
+        rdir_s = runs / "chem_proj" / bad_st_name
+        (rdir_s / "code/seal").mkdir(parents=True)
+        (rdir_s / "code/contract.json").write_bytes(main_c2)
+        (rdir_s / "code/seal/train.sha256").write_text("orig\n")
+        mf_s = {
+            "run_id": bad_st_name, "project": "chem_proj", "repo_path": str(repo),
+            "git_sha": head_sha, "command": "predict yield mae", "stage": "confirmatory",
+            **bad_mf,
+        }
+        (rdir_s / "manifest.json").write_text(json.dumps(mf_s))
+        (rdir_s / "final_metrics.json").write_text(json.dumps({"val_mae": 0.60}))
+        (rdir_s / "slice_metrics.json").write_text(json.dumps({"ood": {"n": 25, "mae": 0.60}}))
+        k_bs = _cli("verdict", bad_st_name, "keep", "--project", "chem_proj", "--reason", "s", env=env)  # noqa: E501
+        _req(k_bs.returncode != 0 and "RUN_NOT_OK" in k_bs.stderr, f"{bad_st_name}: {k_bs.stderr}")
+
+    # R3 P1-02: tampering repo_path + contract_sha256=null + dropping target_slices MUST fail!
+    r_dg = _write_run(
+        runs, "chem_proj", "run_dg",
+        manifest={
+            "repo_path": str(tmp_path / "nonexistent_repo"),
+            "contract_sha256": None,
+            "command": "predict yield mae",
+        },
+        final_metrics={"val_mae": 0.60},
+    )
+    (r_dg / "code").mkdir()
+    c_no_ts = {k: v for k, v in json.loads(main_c2.decode()).items() if k != "target_slices"}
+    (r_dg / "code/contract.json").write_text(json.dumps(c_no_ts))
+    k_dg = _cli("verdict", "run_dg", "keep", "--project", "chem_proj", "--reason", "dg", env=env)
+    _req(k_dg.returncode != 0 and "CONTRACT_TAMPERED" in k_dg.stderr, k_dg.stderr)
+
+    # R3 P1-03: symlinking or hardlinking slice_metrics.json to baseline MUST fail!
+    for link_mode in ("symlink", "hardlink"):
+        r_sl = _write_run(
+            runs, "chem_proj", f"run_{link_mode}",
+            manifest={"repo_path": str(repo), "git_sha": head_sha, "command": "predict yield mae"},
+            final_metrics={"val_mae": 0.60},
+        )
+        (r_sl / "code/seal").mkdir(parents=True)
+        (r_sl / "code/contract.json").write_bytes(main_c2)
+        (r_sl / "code/seal/train.sha256").write_text("orig\n")
+        base_sm = runs / "chem_proj/base1/slice_metrics.json"
+        if link_mode == "symlink":
+            (r_sl / "slice_metrics.json").symlink_to(base_sm)
+        else:
+            os.link(base_sm, r_sl / "slice_metrics.json")
+        k_sl = _cli("verdict", f"run_{link_mode}", "keep", "--project", "chem_proj", "--reason", "sl", env=env)  # noqa: E501
+        _req(k_sl.returncode != 0 and "TARGET_SLICE" in k_sl.stderr, f"{link_mode}: {k_sl.stderr}")
+
+    # R3 P0-06: unsetting EXPKIT_DATA_ROOT/BASELINE_DATA_ROOT cannot bypass data_manifest seal;
+    # and validate_contract_gate reads data_manifest ONCE (no 3-read TOCTOU)!
+    dm_repo = tmp_path / "dm_seal_repo"
+    dm_repo.mkdir()
+    _git(dm_repo, "init", "-b", "main")
+    _git(dm_repo, "config", "user.email", "t@e.com")
+    _git(dm_repo, "config", "user.name", "T")
+    (dm_repo / "seal").mkdir()
+    (dm_repo / "data.bin").write_bytes(b"GOOD_DATA")
+    h_good = hashlib.sha256(b"GOOD_DATA").hexdigest()
+    (dm_repo / "seal/m.sha256").write_text(f"{h_good}  data.bin\n")
+    c_dm = {
+        "claim_id": "C-DM", "core_e2e_goal": "seal test", "domain_redlines": [],
+        "min_clusters": 5, "alpha": 0.05, "locked": True, "passes": False,
+        "frozen_paths": ["contract.json", "seal/m.sha256"],
+        "data_manifest": "seal/m.sha256",
+    }
+    (dm_repo / "contract.json").write_text(json.dumps(c_dm))
+    _git(dm_repo, "add", ".")
+    _git(dm_repo, "commit", "-m", "init dm")
+    dm_sha = _git(dm_repo, "rev-parse", "HEAD").stdout.strip()
+    dm_run = _write_run(
+        runs, "dm_proj", "seal_check",
+        manifest={
+            "claim_id": "C-DM", "core_e2e_goal": "seal test",
+            "repo_path": str(dm_repo), "git_sha": dm_sha, "command": "seal test",
+        },
+        final_metrics={"val_mae": 0.1},
+    )
+    (dm_run / "code/seal").mkdir(parents=True)
+    (dm_run / "code/contract.json").write_bytes((dm_repo / "contract.json").read_bytes())
+    (dm_run / "code/seal/m.sha256").write_bytes((dm_repo / "seal/m.sha256").read_bytes())
+    (dm_run / "code/data.bin").write_bytes(b"CORRUPTED")
+    (records / "dm_proj").mkdir(parents=True, exist_ok=True)
+    (records / "dm_proj/project.toml").write_text('require_audit = false\n')
+    env_no_dr = {k: v for k, v in env.items() if k not in {"EXPKIT_DATA_ROOT", "BASELINE_DATA_ROOT"}}  # noqa: E501
+    k_dm_unset = _cli("verdict", "seal_check", "keep", "--project", "dm_proj", "--reason", "t", env=env_no_dr)  # noqa: E501
+    _req(k_dm_unset.returncode != 0 and "DATA_MANIFEST_MISMATCH" in k_dm_unset.stderr, k_dm_unset.stderr)  # noqa: E501
+
+    # Single-read check on data_manifest in validate_contract_gate
+    (dm_run / "code/data.bin").write_bytes(b"GOOD_DATA")
+    m_opens = []
+
+    def _audit(ev, args):
+        if ev == "open" and args and str(args[0]).endswith("seal/m.sha256"):
+            m_opens.append(args[0])
+
+    sys.addaudithook(_audit)
+    validate_contract_gate(
+        dm_run / "code", claim="C-DM", command="seal test",
+        trunk_repo=dm_repo, verify_manifest_data=True,
+    )
+    _req(len(m_opens) == 1, f"expected 1 read of data_manifest, got {len(m_opens)}")
+
+    # R3 P0-04 & P1-05: git replace blocked by hook & contract gate; UTF-8 BOM + trunk blocked!
+    rep_repo = tmp_path / "rep_repo"
+    os.environ["EXPKIT_RECORDS_ROOT"] = str(records)
+    os.environ["EXPKIT_RUNS_ROOT"] = str(runs)
+    try:
+        init_project("rep_proj", rep_repo)
+    finally:
+        if prev_env[0] is not None:
+            os.environ["EXPKIT_RECORDS_ROOT"] = prev_env[0]
+        if prev_env[1] is not None:
+            os.environ["EXPKIT_RUNS_ROOT"] = prev_env[1]
+    _git(rep_repo, "config", "user.name", "T")
+    _git(rep_repo, "config", "user.email", "t@e.com")
+    rc_obj = json.loads((rep_repo / "contract.json").read_text())
+    rc_obj.update(
+        core_e2e_goal="rep goal", locked=True, passes=False,
+        target_slices=[{"name": "s", "metric": "mae", "direction": "lower", "min_delta": 0.0, "min_n": 10}],  # noqa: E501
+    )
+    # Write with UTF-8 BOM (R3 P1-05)
+    (rep_repo / "contract.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(rc_obj).encode())
+    _git(rep_repo, "add", "contract.json")
+    _req(_git(rep_repo, "commit", "-m", "bom lock", env={**env, "HUMAN_MAIN_OVERRIDE": "1"}).returncode == 0)  # noqa: E501
+    _req(_git(rep_repo, "checkout", "-b", "feat/bom").returncode == 0)
+    rc_drop = {k: v for k, v in rc_obj.items() if k != "target_slices"}
+    (rep_repo / "contract.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(rc_drop).encode())
+    _git(rep_repo, "add", "contract.json")
+    bom_blk = _git(rep_repo, "commit", "--no-verify", "-m", "drop ts", env=env)
+    _req(bom_blk.returncode != 0 and "BLOCKED" in bom_blk.stderr, bom_blk.stderr)
+    _git(rep_repo, "reset", "HEAD", "--", "contract.json")
+    _git(rep_repo, "checkout", "--", "contract.json")
+    # Now inject git replace ref -> BOTH hook AND validate_contract_gate MUST block!
+    old_c = _git(rep_repo, "rev-parse", "HEAD").stdout.strip()
+    alt_tree = _git(rep_repo, "write-tree").stdout.strip()
+    alt_c = _git(rep_repo, "commit-tree", alt_tree, "-p", old_c, "-m", "alt").stdout.strip()
+    rep_add = _git(rep_repo, "replace", old_c, alt_c)
+    _req(rep_add.returncode != 0, "hook must block creating refs/replace/*")
+    # Force-create replace ref bypassing hook to verify validate_contract_gate ALSO blocks!
+    (rep_repo / ".git/refs/replace").mkdir(parents=True, exist_ok=True)
+    (rep_repo / ".git/refs/replace" / old_c).write_text(alt_c + "\n")
+    with pytest.raises(ValueError, match="CONTRACT_TAMPERED"):
+        validate_contract_gate(rep_repo, command="rep goal")
+    (rep_repo / "other.txt").write_text("x\n")
+    _git(rep_repo, "add", "other.txt")
+    rep_blk = _git(rep_repo, "commit", "--no-verify", "-m", "with replace", env=env)
+    _req(rep_blk.returncode != 0 and "BLOCKED" in rep_blk.stderr, rep_blk.stderr)
+
+    # R3 P1-05: duplicate JSON key in trunk main:contract.json MUST fail closed (not be skipped!)
+    dup_trunk = tmp_path / "dup_trunk_repo"
+    dup_trunk.mkdir()
+    _git(dup_trunk, "init", "-b", "main")
+    _git(dup_trunk, "config", "user.email", "t@e.com")
+    _git(dup_trunk, "config", "user.name", "T")
+    (dup_trunk / "contract.json").write_text(
+        '{"claim_id":"C1","claim_id":"C2","core_e2e_goal":"g","domain_redlines":[],'
+        '"min_clusters":5,"alpha":0.05,"locked":true,"passes":false}\n'
+    )
+    _git(dup_trunk, "add", "contract.json")
+    _git(dup_trunk, "commit", "-m", "dup trunk")
+    with pytest.raises(ValueError, match="CONTRACT_INVALID"):
+        validate_contract_gate(dup_trunk, command="g")
+
+    # R3 P0-06: parent-dir symlink on manifest_path and symlinked data_root rejected!
+    if not IS_WINDOWS:
+        sym_parent = tmp_path / "dm_sym_parent"
+        sym_parent.symlink_to(dm_repo / "seal", target_is_directory=True)
+        with pytest.raises(GuardError, match="DATA_MANIFEST_UNSAFE_PATH"):
+            verify_data_manifest(sym_parent / "m.sha256", dm_run / "code")
+        sym_dr = tmp_path / "dm_sym_root"
+        sym_dr.symlink_to(dm_run / "code", target_is_directory=True)
+        with pytest.raises(GuardError, match="DATA_MANIFEST_UNSAFE_PATH"):
+            verify_data_manifest(dm_repo / "seal/m.sha256", sym_dr)
+
+    # R3 P1-08: Backward compat — legacy v2.1/v2.2 contract (no ablation_policy) with 2 modules
+    # still passes verdict keep without --ablation-json!
+    leg_repo = tmp_path / "leg_repo"
+    leg_repo.mkdir()
+    _git(leg_repo, "init", "-b", "main")
+    _git(leg_repo, "config", "user.email", "t@e.com")
+    _git(leg_repo, "config", "user.name", "T")
+    leg_c = {
+        "claim_id": "C-LEG", "core_e2e_goal": "legacy goal", "domain_redlines": [],
+        "min_clusters": 5, "alpha": 0.05, "locked": True, "passes": False,
+    }
+    (leg_repo / "contract.json").write_text(json.dumps(leg_c))
+    _git(leg_repo, "add", "contract.json")
+    _git(leg_repo, "commit", "-m", "legacy contract")
+    leg_sha = _git(leg_repo, "rev-parse", "HEAD").stdout.strip()
+    leg_run = _write_run(
+        runs, "leg_proj", "leg_r1",
+        manifest={"claim_id": "C-LEG", "core_e2e_goal": "legacy goal", "repo_path": str(leg_repo), "git_sha": leg_sha, "command": "legacy goal"},  # noqa: E501
+        final_metrics={"val_mae": 0.5},
+    )
+    (leg_run / "code/modules").mkdir(parents=True)
+    (leg_run / "code/contract.json").write_bytes((leg_repo / "contract.json").read_bytes())
+    (leg_run / "code/modules/m1.py").write_text("a = 1\n")
+    (leg_run / "code/modules/m2.py").write_text("b = 2\n")
+    (records / "leg_proj").mkdir(parents=True, exist_ok=True)
+    (records / "leg_proj/project.toml").write_text('require_audit = false\n')
+    k_leg = _cli("verdict", "leg_r1", "keep", "--project", "leg_proj", "--reason", "v2.1 ok", env=env)  # noqa: E501
+    _req(k_leg.returncode == 0, k_leg.stderr)
 
     # Missing higher_is_better in project.toml rejected
     (records / "chem_proj/project.toml").write_text(

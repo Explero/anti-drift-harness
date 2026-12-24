@@ -1,15 +1,21 @@
 import hashlib
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 
+from ._strict_io import (
+    assert_git_no_replace_or_grafts,
+    is_link_or_reparse,
+    read_bytes_no_symlink,
+)
 from .checks import (
     load_json_no_dups,
     validate_redline_rule,
     validate_safe_relative_path,
     validate_target_slices,
-    verify_data_manifest,
+    verify_data_manifest_bytes,
 )
 
 PROTECTED_KEYS = (
@@ -23,6 +29,21 @@ PROTECTED_KEYS = (
     "data_manifest",
     "ablation_policy",
 )
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_ABLATION_POLICY_KEYS = frozenset({"min_seeds", "z", "min_modules", "variance_mode"})
+
+
+def _git_clean(repo: Path, *args: str, text: bool = False):
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    return subprocess.run(
+        ["git", "--no-replace-objects", *args],
+        cwd=repo,
+        capture_output=True,
+        text=text,
+        env=env,
+        check=False,
+    )
 
 
 def _strict_json_equal(a, b):
@@ -33,6 +54,33 @@ def _strict_json_equal(a, b):
     if isinstance(a, list):
         return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b, strict=True))
     return a == b
+
+
+def _validate_ablation_policy(policy):
+    if not isinstance(policy, dict):
+        raise ValueError("CONTRACT_INVALID: ablation_policy must be a JSON object")  # noqa: TRY004
+    unknown = set(policy) - _ABLATION_POLICY_KEYS
+    if unknown:
+        raise ValueError(f"CONTRACT_INVALID: unknown ablation_policy keys {sorted(unknown)}")
+    for key, low in (("min_seeds", 3), ("min_modules", 2)):
+        if key in policy and (
+            isinstance(policy[key], bool)
+            or not isinstance(policy[key], int)
+            or policy[key] < low
+        ):
+            raise ValueError(f"CONTRACT_INVALID: ablation_policy.{key} must be int >= {low}")
+    if "z" in policy and (
+        isinstance(policy["z"], bool)
+        or not isinstance(policy["z"], (int, float))
+        or not math.isfinite(policy["z"])
+        or float(policy["z"]) < 2.0
+    ):
+        raise ValueError("CONTRACT_INVALID: ablation_policy.z must be finite >= 2.0")
+    if "variance_mode" in policy and policy["variance_mode"] not in {
+        "stochastic",
+        "deterministic",
+    }:
+        raise ValueError("CONTRACT_INVALID: invalid ablation_policy.variance_mode")
 
 
 def validate_contract_gate(
@@ -50,24 +98,62 @@ def validate_contract_gate(
 ):
     repo_path = Path(repo)
     path = repo_path / "contract.json"
+    if isinstance(manifest, dict) and "contract_sha256" in manifest:
+        csha = manifest["contract_sha256"]
+        if not isinstance(csha, str) or not _HEX64_RE.fullmatch(csha.strip()):
+            raise ValueError("CONTRACT_TAMPERED: manifest contract_sha256 is null or invalid")
+    if trunk_repo is not None and not Path(trunk_repo).is_dir():
+        raise ValueError("CONTRACT_TAMPERED: recorded trunk repository does not exist")
+    if repo_path.is_dir():
+        assert_git_no_replace_or_grafts(repo_path)
+    anchor_repo = Path(trunk_repo) if trunk_repo is not None else repo_path
+    if anchor_repo.is_dir():
+        assert_git_no_replace_or_grafts(anchor_repo)
+        if isinstance(manifest, dict):
+            gsha = manifest.get("git_sha")
+            if isinstance(gsha, str) and _HEX40_RE.fullmatch(gsha.strip()):
+                inside = _git_clean(anchor_repo, "rev-parse", "--is-inside-work-tree", text=True)
+                if inside.returncode != 0 or inside.stdout.strip() != "true":
+                    raise ValueError(
+                        "CONTRACT_TAMPERED: recorded trunk repository is not a git repo"
+                    )
+                has_sha = _git_clean(anchor_repo, "cat-file", "-e", f"{gsha.strip()}^{{commit}}")
+                if has_sha.returncode != 0:
+                    raise ValueError(
+                        "CONTRACT_TAMPERED: recorded git_sha not found in trunk repository"
+                    )
+
     source = None
     if repo_path.is_dir():
-        head_contract = subprocess.run(
-            ["git", "show", "HEAD:contract.json"],
-            cwd=repo_path,
-            capture_output=True,
-            check=False,
-        )
+        head_contract = _git_clean(repo_path, "show", "HEAD:contract.json")
         if head_contract.returncode == 0:
-            if not path.is_file() or path.read_bytes() != head_contract.stdout:
+            if is_link_or_reparse(path) or not path.is_file():
+                raise ValueError(
+                    "CONTRACT_TAMPERED: working-tree contract.json missing or symlink"
+                )
+            try:
+                disk_bytes, _ = read_bytes_no_symlink(
+                    path, stop_at=repo_path, label="contract.json"
+                )
+            except (OSError, ValueError) as error:
+                raise ValueError(f"CONTRACT_TAMPERED: {error}") from error
+            if disk_bytes != head_contract.stdout:
                 raise ValueError(
                     "CONTRACT_TAMPERED: working-tree contract.json differs from HEAD:contract.json"
                 )
             source = head_contract.stdout
+        elif is_link_or_reparse(path):
+            raise ValueError("CONTRACT_TAMPERED: contract.json symlink is disallowed")
         elif path.is_file():
-            source = path.read_bytes()
+            try:
+                source, _ = read_bytes_no_symlink(path, stop_at=repo_path, label="contract.json")
+            except (OSError, ValueError) as error:
+                raise ValueError(f"CONTRACT_TAMPERED: {error}") from error
+    elif is_link_or_reparse(path):
+        raise ValueError("CONTRACT_TAMPERED: contract.json symlink is disallowed")
     elif path.is_file():
         source = path.read_bytes()
+
     if source is None:
         contract = None
     else:
@@ -75,15 +161,11 @@ def validate_contract_gate(
             contract = load_json_no_dups(source.decode("utf-8-sig"), "contract.json")
         except (UnicodeDecodeError, ValueError) as error:
             raise ValueError(f"CONTRACT_INVALID: {error}") from error
-    anchor_repo = Path(trunk_repo) if trunk_repo is not None else repo_path
+
     default_ref = ""
     if anchor_repo.is_dir():
-        default_ref = subprocess.run(
-            ["git", "symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
-            cwd=anchor_repo,
-            capture_output=True,
-            text=True,
-            check=False,
+        default_ref = _git_clean(
+            anchor_repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", text=True
         ).stdout.strip()
     candidates = ["refs/heads/main", "refs/heads/master"]
     if default_ref.startswith("refs/remotes/origin/"):
@@ -93,29 +175,28 @@ def validate_contract_gate(
     trunk_contract = None
     trunk_ref = None
     for ref in candidates if anchor_repo.is_dir() else ():
-        result = subprocess.run(
-            ["git", "show", f"{ref}:contract.json"],
-            cwd=anchor_repo,
-            capture_output=True,
-            check=False,
-        )
-        if result.returncode == 0:
-            try:
-                candidate = load_json_no_dups(
-                    result.stdout.decode("utf-8-sig"), f"{ref}:contract.json"
-                )
-            except (UnicodeDecodeError, ValueError):
-                continue
-            if isinstance(candidate, dict) and (
-                candidate.get("locked") is True
-                or (
-                    candidate.get("locked") is not False
-                    and any(k in candidate for k in PROTECTED_KEYS)
-                )
-            ):
-                trunk_contract = candidate
-                trunk_ref = ref
-                break
+        exists = _git_clean(anchor_repo, "cat-file", "-e", f"{ref}:contract.json")
+        if exists.returncode != 0:
+            continue
+        result = _git_clean(anchor_repo, "show", f"{ref}:contract.json")
+        if result.returncode != 0:
+            raise ValueError(f"CONTRACT_INVALID: failed reading {ref}:contract.json")
+        try:
+            candidate = load_json_no_dups(
+                result.stdout.decode("utf-8-sig"), f"{ref}:contract.json"
+            )
+        except (UnicodeDecodeError, ValueError) as error:
+            raise ValueError(f"CONTRACT_INVALID: malformed {ref}:contract.json: {error}") from error
+        if not isinstance(candidate, dict):
+            raise ValueError(  # noqa: TRY004
+                f"CONTRACT_INVALID: {ref}:contract.json must be a JSON object"
+            )
+        if candidate.get("locked") is True or (
+            candidate.get("locked") is not False and any(k in candidate for k in PROTECTED_KEYS)
+        ):
+            trunk_contract = candidate
+            trunk_ref = ref
+            break
     if trunk_contract is not None and (
         not isinstance(contract, dict)
         or any(
@@ -129,21 +210,15 @@ def validate_contract_gate(
     if (
         isinstance(manifest, dict)
         and manifest.get("contract_sha256")
-        and (source is None or hashlib.sha256(source).hexdigest() != manifest["contract_sha256"])
+        and (
+            source is None
+            or hashlib.sha256(source).hexdigest() != manifest["contract_sha256"].strip().lower()
+        )
     ):
         raise ValueError(
             "CONTRACT_TAMPERED: snapshot contract.json missing or hash differs from manifest"
         )
     if source is None:
-        expects_contract = claim is not None or (
-            isinstance(manifest, dict)
-            and any(manifest.get(k) for k in ("claim_id", "core_e2e_goal", "contract_sha256"))
-        )
-        if trunk_repo is not None and not Path(trunk_repo).is_dir() and expects_contract:
-            raise ValueError(
-                "CONTRACT_TAMPERED: trunk repository unavailable and snapshot contract.json "
-                "is missing"
-            )
         return None
     required = (
         "claim_id",
@@ -192,6 +267,8 @@ def validate_contract_gate(
             validate_target_slices(contract["target_slices"])
         except ValueError as error:
             raise ValueError(f"CONTRACT_INVALID: {error}") from error
+    if "ablation_policy" in contract:
+        _validate_ablation_policy(contract["ablation_policy"])
     if "frozen_paths" in contract:
         raw_fp = contract["frozen_paths"]
         if not isinstance(raw_fp, list):
@@ -203,6 +280,8 @@ def validate_contract_gate(
                 validate_safe_relative_path(fp_item.rstrip("/"), "frozen_paths")
             except ValueError as error:
                 raise ValueError(f"CONTRACT_INVALID: {error}") from error
+
+    verified_dm_norm = None
     if "data_manifest" in contract:
         try:
             dm_norm = validate_safe_relative_path(contract["data_manifest"], "data_manifest")
@@ -224,24 +303,37 @@ def validate_contract_gate(
             )
         manifest_file = repo_path / dm_norm
         if repo_path.is_dir():
-            if not manifest_file.is_file():
+            if is_link_or_reparse(manifest_file):
                 raise ValueError(
-                    f"CONTRACT_INVALID: data_manifest file missing at {dm_norm}"
+                    f"CONTRACT_TAMPERED: data_manifest '{dm_norm}' symlink is disallowed"
                 )
+            if not manifest_file.exists():
+                raise ValueError(f"CONTRACT_INVALID: data_manifest file missing at {dm_norm}")
+            try:
+                dm_bytes, _ = read_bytes_no_symlink(
+                    manifest_file, stop_at=repo_path, label=dm_norm
+                )
+            except (OSError, ValueError) as error:
+                raise ValueError(f"CONTRACT_TAMPERED: {error}") from error
             if trunk_ref is not None and anchor_repo.is_dir():
-                trunk_dm = subprocess.run(
-                    ["git", "show", f"{trunk_ref}:{dm_norm}"],
-                    cwd=anchor_repo,
-                    capture_output=True,
-                    check=False,
-                )
+                trunk_dm = _git_clean(anchor_repo, "show", f"{trunk_ref}:{dm_norm}")
                 if trunk_dm.returncode != 0:
                     raise ValueError(
                         f"CONTRACT_TAMPERED: data_manifest '{dm_norm}' missing on locked trunk"
                     )
-                if manifest_file.read_bytes() != trunk_dm.stdout:
+                if dm_bytes != trunk_dm.stdout:
                     raise ValueError(
                         f"CONTRACT_TAMPERED: data_manifest '{dm_norm}' differs from locked trunk"
+                    )
+                verified_dm_norm = dm_norm
+            if isinstance(manifest, dict) and "data_manifest_sha256" in manifest:
+                rec_dm_sha = manifest["data_manifest_sha256"]
+                if (
+                    not isinstance(rec_dm_sha, str)
+                    or hashlib.sha256(dm_bytes).hexdigest() != rec_dm_sha.strip().lower()
+                ):
+                    raise ValueError(
+                        f"CONTRACT_TAMPERED: data_manifest '{dm_norm}' sha256 differs from manifest"
                     )
             env_set = ("EXPKIT_DATA_ROOT" in os.environ) or ("BASELINE_DATA_ROOT" in os.environ)
             if verify_manifest_data or data_root is not None or env_set:
@@ -253,7 +345,8 @@ def validate_contract_gate(
                     chosen_root = os.environ["BASELINE_DATA_ROOT"]
                 else:
                     chosen_root = repo_path
-                verify_data_manifest(manifest_file, chosen_root)
+                verify_data_manifest_bytes(dm_bytes, Path(dm_norm).name, chosen_root)
+
     if (
         trunk_contract is not None
         and trunk_ref is not None
@@ -267,12 +360,7 @@ def validate_contract_gate(
             fp_norm = validate_safe_relative_path(raw_fp.rstrip("/"), "frozen_paths")
             if fp_norm.lower() == "contract.json":
                 continue
-            ls_trunk = subprocess.run(
-                ["git", "ls-tree", "-r", "-z", trunk_ref, "--", fp_norm],
-                cwd=anchor_repo,
-                capture_output=True,
-                check=False,
-            )
+            ls_trunk = _git_clean(anchor_repo, "ls-tree", "-r", "-z", trunk_ref, "--", fp_norm)
             if ls_trunk.returncode != 0 or not ls_trunk.stdout:
                 raise ValueError(
                     f"CONTRACT_TAMPERED: frozen_path '{fp_norm}' missing on locked trunk"
@@ -286,11 +374,19 @@ def validate_contract_gate(
                     meta_b.decode("ascii").split()[2]
                 )
             target = repo_path / fp_norm
+            if is_link_or_reparse(target):
+                raise ValueError(
+                    f"CONTRACT_TAMPERED: frozen_path '{fp_norm}' symlink is disallowed"
+                )
             actual_files = set()
             if target.is_file():
                 actual_files.add(target.relative_to(repo_path).as_posix())
             elif target.is_dir():
                 for child in target.rglob("*"):
+                    if is_link_or_reparse(child):
+                        raise ValueError(
+                            f"CONTRACT_TAMPERED: symlink inside frozen_path '{fp_norm}': {child}"
+                        )
                     if child.is_file():
                         actual_files.add(child.relative_to(repo_path).as_posix())
             if actual_files != set(expected_files):
@@ -298,13 +394,20 @@ def validate_contract_gate(
                     f"CONTRACT_TAMPERED: frozen_path '{fp_norm}' file set differs from locked trunk"
                 )
             for rel_f, blob_sha in expected_files.items():
-                blob = subprocess.run(
-                    ["git", "cat-file", "blob", blob_sha],
-                    cwd=anchor_repo,
-                    capture_output=True,
-                    check=False,
-                )
-                if blob.returncode != 0 or (repo_path / rel_f).read_bytes() != blob.stdout:
+                if rel_f == verified_dm_norm:
+                    continue
+                blob = _git_clean(anchor_repo, "cat-file", "blob", blob_sha)
+                if blob.returncode != 0:
+                    raise ValueError(
+                        f"CONTRACT_TAMPERED: failed reading trunk blob for '{rel_f}'"
+                    )
+                try:
+                    file_bytes, _ = read_bytes_no_symlink(
+                        repo_path / rel_f, stop_at=repo_path, label=rel_f
+                    )
+                except (OSError, ValueError) as error:
+                    raise ValueError(f"CONTRACT_TAMPERED: {error}") from error
+                if file_bytes != blob.stdout:
                     raise ValueError(
                         f"CONTRACT_TAMPERED: frozen file '{rel_f}' differs from locked trunk"
                     )

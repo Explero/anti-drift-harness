@@ -858,6 +858,25 @@ def main() -> int:
                 deny_hl.get("decision") == "deny" and "CONTRACT_LOCKED" in deny_hl.get("reason", ""),
                 f"hardlink alias to {key_name} contract must be denied: {deny_hl}",
             )
+            # R3 P1-06: shell redirection / mutation on hardlink alias must also be denied!
+            for bad_hl_cmd in [
+                "echo abc > also.json",
+                "echo abc >> also.json",
+                "echo abc >also.json",
+                "tee also.json",
+                "cp other.json also.json",
+                "rm also.json",
+                "python -c \"open('also.json','w').write('x')\"",
+            ]:
+                r_hl_cmd = _cmd(bad_hl_cmd, c_dir)
+                _expect(
+                    r_hl_cmd.get("decision") == "deny" and "CONTRACT_LOCKED" in r_hl_cmd.get("reason", ""),
+                    f"R3 P1-06 shell `{bad_hl_cmd}` on hardlink alias must deny: {r_hl_cmd}",
+                )
+            _expect(
+                _cmd("cat also.json", c_dir).get("decision") == "allow",
+                "read-only cat on hardlink alias should remain allowed",
+            )
 
     print("ALL RUNTIME_GUARD DoD-1 & DoD-2 TESTS PASSED (including P0-01..P0-05 & P1-03 red-team probes)!")
     return 0

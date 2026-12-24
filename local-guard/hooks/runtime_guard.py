@@ -421,7 +421,7 @@ def _is_link_or_reparse(path: Path) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
-def _is_locked_contract(path: Path) -> bool:
+def _is_locked_contract(path: Path, extra_dirs: tuple[Path, ...] = ()) -> bool:
     norm_name = _normalize_win_name(path.name)
     candidate: Path | None = None
     if norm_name == "contract.json":
@@ -443,6 +443,8 @@ def _is_locked_contract(path: Path) -> bool:
             candidate = resolved
         elif path.is_file():
             check_cands = [path.parent / "contract.json"]
+            for ed in extra_dirs:
+                check_cands.append(ed / "contract.json")
             git_root = _find_git_root(path.parent)
             if git_root is not None:
                 check_cands.append(git_root / "contract.json")
@@ -458,8 +460,18 @@ def _is_locked_contract(path: Path) -> bool:
             return False
     if not candidate.is_file():
         return False
+    def _no_dups(pairs: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"dup key {k!r}")
+            out[k] = v
+        return out
     try:
-        data = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        data = json.loads(
+            candidate.read_text(encoding="utf-8-sig").lstrip("\ufeff"),
+            object_pairs_hook=_no_dups,
+        )
     except (OSError, ValueError):
         return True
     if not isinstance(data, dict):
@@ -1344,10 +1356,15 @@ def _is_safe_contract_segment(seg: str, *, cur_dir: Path, in_pipeline: bool = Fa
     return False
 
 
-def _contract_candidates_from_token(tok: str, cur_dir: Path, git_dir: Path | None = None) -> list[Path]:
-    """Return candidate contract.json paths if token directly names or wildcard-matches contract.json."""
+def _contract_candidates_from_token(
+    tok: str, cur_dir: Path, git_dir: Path | None = None, cwd: Path | None = None
+) -> list[Path]:
+    """Return candidate contract.json paths if token names, wildcards, or aliases a locked contract."""
     out: list[Path] = []
     raw_vals = [tok]
+    stripped_redir = re.sub(r"^(?:[0-9&]*)>>?\|?", "", tok)
+    if stripped_redir and stripped_redir != tok:
+        raw_vals.append(stripped_redir)
     att = _output_flag_attached_value(tok)
     if att is not None:
         raw_vals.append(att)
@@ -1357,6 +1374,7 @@ def _contract_candidates_from_token(tok: str, cur_dir: Path, git_dir: Path | Non
     if "=" in tok:
         raw_vals.append(tok.split("=", 1)[1])
         raw_vals.append(tok.rsplit("=", 1)[1])
+    extra_dirs = tuple(d for d in (cur_dir, cwd, git_dir) if d is not None)
     for rv in raw_vals:
         val = rv.strip("\"'")
         if not val:
@@ -1378,7 +1396,53 @@ def _contract_candidates_from_token(tok: str, cur_dir: Path, git_dir: Path | Non
                     continue
                 resolved_parent = parent_p if parent_p.is_absolute() else (anchor / parent_p)
                 out.append(resolved_parent / "contract.json")
+            continue
+        if not val.startswith("-") and len(val) < 260:
+            p = Path(val)
+            for anchor in (cur_dir, git_dir):
+                if anchor is None:
+                    continue
+                cand = p if p.is_absolute() else (anchor / p)
+                try:
+                    if cand.is_file() and _is_locked_contract(cand, extra_dirs=extra_dirs):
+                        out.append(cand)
+                except OSError:
+                    continue
     return out
+
+
+def _find_contract_hardlink_aliases(dirs: tuple[Path, ...]) -> list[Path]:
+    aliases: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for d in dirs:
+        try:
+            rd = d.resolve()
+        except OSError:
+            continue
+        if rd in seen_dirs:
+            continue
+        seen_dirs.add(rd)
+        cf = rd / "contract.json"
+        if not cf.is_file() or not _is_locked_contract(cf):
+            continue
+        try:
+            cst = os.stat(cf)
+        except OSError:
+            continue
+        if getattr(cst, "st_nlink", 1) <= 1:
+            continue
+        try:
+            for child in rd.iterdir():
+                if child.name.lower() == "contract.json" or not child.is_file():
+                    continue
+                try:
+                    if os.path.samefile(child, cf):
+                        aliases.append(child)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return aliases
 
 
 def _check_contract_command(cmd: str, cwd: Path) -> str | None:
@@ -1397,18 +1461,34 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
         pipe_contract_candidates: list[Path] = []
         pipe_tainted_contract = False
         pipe_tainted_updater = False
+        hl_aliases = _find_contract_hardlink_aliases(
+            tuple(d for d in (cur_dir, cwd, _find_git_root(cur_dir)) if d is not None)
+        )
         for seg, toks in zip(stages, stage_toks, strict=True):
             parsed_git = _parse_git_subcommand(toks, cur_dir)
             git_dir = parsed_git[0] if parsed_git else None
-            if "contract.json" in seg.lower():
+            seg_low = seg.lower()
+            if "contract.json" in seg_low:
                 pipe_tainted_contract = True
-            if "update_contract_status.py" in seg.lower():
+            for al in hl_aliases:
+                if al.name.lower() in seg_low:
+                    pipe_tainted_contract = True
+                    pipe_contract_candidates.append(al)
+            if "update_contract_status.py" in seg_low:
                 pipe_tainted_updater = True
             for tok in toks:
-                cands = _contract_candidates_from_token(tok, cur_dir, git_dir)
+                cands = _contract_candidates_from_token(tok, cur_dir, git_dir, cwd)
                 if cands:
                     pipe_tainted_contract = True
                     pipe_contract_candidates.extend(cands)
+            for rm in re.finditer(
+                r"(?:^|[\s;|&])(?:[0-9&]*)>>?\|?\s*(\"[^\"]+\"|'[^']+'|[^\s\"'`;|&<>]+)",
+                seg,
+            ):
+                rcands = _contract_candidates_from_token(rm.group(1), cur_dir, git_dir, cwd)
+                if rcands:
+                    pipe_tainted_contract = True
+                    pipe_contract_candidates.extend(rcands)
         for seg, toks in zip(stages, stage_toks, strict=True):
             parsed_git = _parse_git_subcommand(toks, cur_dir)
             is_git_mut = bool(
@@ -1476,7 +1556,7 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
                     up_root = _find_git_root(resolved_up.parent)
                     if up_root:
                         candidates.append(up_root / "contract.json")
-            if any(_is_locked_contract(c) for c in candidates):
+            if any(_is_locked_contract(c, extra_dirs=(cur_dir, cwd)) for c in candidates):
                 return (
                     "CONTRACT_LOCKED: Locked contract.json cannot be modified by shell commands. "
                     "Fix: use the sanctioned status updater or ask the user to set HUMAN_CONTRACT_UNLOCK=1."
@@ -1610,7 +1690,7 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                     ),
                 }
             if os.environ.get("HUMAN_CONTRACT_UNLOCK") != "1" and (
-                _is_locked_contract(target_path)
+                _is_locked_contract(target_path, extra_dirs=(base_cwd,))
                 or (
                     _normalize_win_name(target_path.name) == "update_contract_status.py"
                     and (

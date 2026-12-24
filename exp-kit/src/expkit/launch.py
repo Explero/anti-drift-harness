@@ -10,6 +10,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+from ._strict_io import is_link_or_reparse, read_bytes_no_symlink
 from .audit import AuditError, audit_required, require_receipt
 from .budget import check_night_budget
 from .common import (
@@ -147,7 +148,7 @@ def launch(options):
                 raise RuntimeError("locked/ 自冻结后已改动")
         if frozen.get("require_audit") is True and not audit_required(records_project):
             raise AuditError("require_audit cannot be disabled after freeze")
-    validate_contract(root, options, config)
+    validated_contract = validate_contract(root, options, config)
     if options.stage == "confirmatory":
         require_receipt("R3", project_dir=records_project, root=root, repo=root)
     project_config = records_project / "project.toml"
@@ -228,14 +229,20 @@ def launch(options):
     hyp_fingerprint = compute_hyp_fingerprint(diff_text, config.read_bytes())
     provenance_config = tomllib.loads(project_config.read_text()) if project_config.exists() else {}
     split_path = root / "prepare_and_eval/split_manifest.json"
+    if split_path.is_symlink() or is_link_or_reparse(split_path):
+        raise RuntimeError("prepare_and_eval/split_manifest.json must not be a symlink")
+    split_sha = None
+    if split_path.exists():
+        split_bytes, _ = read_bytes_no_symlink(
+            split_path, stop_at=root, label="prepare_and_eval/split_manifest.json"
+        )
+        split_sha = hashlib.sha256(split_bytes).hexdigest()
     provenance = {
         "data_hash": provenance_config.get("data_hash") or protected_tree,
         "split_manifest_hash": provenance_config.get("split_manifest_hash")
-        or (
-            hashlib.sha256(split_path.read_bytes()).hexdigest()
-            if split_path.exists()
-            else protected_tree
-        ),
+        or (split_sha if split_sha is not None else protected_tree),
+        "split_manifest_present": split_sha is not None,
+        "split_manifest_sha256": split_sha,
         "eval_version": provenance_config.get("eval_version", "v1"),
         "data_source_id": provenance_config.get("data_source_id"),
         "lineage_root": canonical_lineage_root(
@@ -277,11 +284,24 @@ def launch(options):
     )
     gpu = [line.strip() for line in gpu_result.stdout.splitlines()] or None
     contract_path = root / "contract.json"
-    contract_extra = (
-        {"contract_sha256": hashlib.sha256(contract_path.read_bytes()).hexdigest()}
-        if contract_path.is_file()
-        else {}
-    )
+    contract_extra = {}
+    if contract_path.is_file():
+        contract_extra["contract_sha256"] = hashlib.sha256(contract_path.read_bytes()).hexdigest()
+    if isinstance(validated_contract, dict) and "data_manifest" in validated_contract:
+        dm_path = root / str(validated_contract["data_manifest"])
+        if dm_path.is_file():
+            dm_bytes, _ = read_bytes_no_symlink(dm_path, stop_at=root, label="data_manifest")
+            contract_extra["data_manifest_sha256"] = hashlib.sha256(dm_bytes).hexdigest()
+        chosen_dr = (
+            os.environ["EXPKIT_DATA_ROOT"]
+            if "EXPKIT_DATA_ROOT" in os.environ
+            else (
+                os.environ["BASELINE_DATA_ROOT"]
+                if "BASELINE_DATA_ROOT" in os.environ
+                else str(root)
+            )
+        )
+        contract_extra["data_root"] = str(Path(chosen_dr).resolve())
     manifest = {
         **provenance,
         **contract_extra,

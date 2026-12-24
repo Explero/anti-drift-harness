@@ -18,11 +18,11 @@ def command(*args, cwd=None, check=True, env=None):
 
 def effective_exec_status(manifest):
     status = manifest["exec_status"]
-    if status in ("queued", "running") and manifest["tsp_job_id"]:
+    if status in ("queued", "running") and manifest.get("tsp_job_id"):
         probe = command("tsp", "-s", manifest["tsp_job_id"], check=False, env=tsp_environment())
-        if (probe.returncode != 0 or probe.stdout.strip() == "finished") and not manifest[
+        if (probe.returncode != 0 or probe.stdout.strip() == "finished") and not manifest.get(
             "ended_at"
-        ]:
+        ):
             return "lost"
     return status
 

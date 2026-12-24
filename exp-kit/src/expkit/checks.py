@@ -11,12 +11,19 @@ import statistics
 from collections.abc import Mapping
 from pathlib import Path
 
-from ._strict_io import load_json_no_dups
+from ._strict_io import (
+    assert_no_link_ancestors,
+    load_json_no_dups,
+    read_bytes_no_symlink,
+)
+from ._strict_io import (
+    is_link_or_reparse as _is_link_or_reparse,
+)
 from .chem import check_split_tanimoto_leakage  # noqa: F401
 from .v1_guards import GuardError
 
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$")
+_SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64}) ([ *])(.+)$")
 _TARGET_SLICE_KEYS = frozenset({"name", "metric", "direction", "min_delta", "min_n"})
 _WIN_RESERVED_RE = re.compile(
     r"^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b2\u00b3\u00b9])$",
@@ -745,19 +752,6 @@ def validate_safe_relative_path(raw_path, field_name="path"):
     return norm
 
 
-def _is_link_or_reparse(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    isjunction = getattr(os.path, "isjunction", None)
-    if isjunction is not None and isjunction(path):
-        return True
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
-
-
 def _open_and_hash_safe_file(
     root_resolved: Path, rel: str, *, root_fd: int | None = None
 ) -> tuple[str, tuple[int, int]]:
@@ -862,28 +856,27 @@ def _open_and_hash_safe_file(
             os.close(file_fd)
 
 
-def verify_data_manifest(manifest_path, data_root):
+def verify_data_manifest_bytes(raw_bytes, manifest_name, data_root):
     if not isinstance(data_root, (str, os.PathLike)) or not str(data_root).strip():
         raise GuardError("DATA_MANIFEST_MISSING", "data_root must be a non-empty directory path")
-    mpath = Path(manifest_path)
-    if _is_link_or_reparse(mpath):
-        raise GuardError("DATA_MANIFEST_UNSAFE_PATH", f"manifest symlink disallowed: {mpath}")
-    if not mpath.is_file():
-        raise GuardError("DATA_MANIFEST_MISSING", f"manifest file missing: {mpath}")
     rpath = Path(data_root)
+    try:
+        assert_no_link_ancestors(rpath, label="data_root")
+    except ValueError as error:
+        raise GuardError("DATA_MANIFEST_UNSAFE_PATH", str(error)) from error
     if not rpath.exists() or not rpath.is_dir():
         raise GuardError("DATA_MANIFEST_MISSING", f"data_root missing: {rpath}")
     root_resolved = rpath.resolve()
     try:
-        text = mpath.read_bytes().decode("utf-8-sig")
-    except (OSError, UnicodeDecodeError) as error:
-        raise GuardError("DATA_MANIFEST_MISMATCH", f"cannot read manifest: {error}") from error
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise GuardError("DATA_MANIFEST_MISMATCH", f"cannot decode manifest: {error}") from error
 
     entries = []
     seen_cf = set()
-    if mpath.suffix.lower() == ".json":
+    if str(manifest_name).lower().endswith(".json"):
         try:
-            obj = load_json_no_dups(text, str(mpath))
+            obj = load_json_no_dups(text, str(manifest_name))
         except ValueError as error:
             raise GuardError("DATA_MANIFEST_MISMATCH", f"invalid JSON manifest: {error}") from error
         if not isinstance(obj, dict):
@@ -918,10 +911,15 @@ def verify_data_manifest(manifest_path, data_root):
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
+            if raw_line.startswith("\\"):
+                raise GuardError(
+                    "DATA_MANIFEST_UNSAFE_PATH",
+                    f"escaped sha256sum filename disallowed at line {line_no}",
+                )
             match = _SHA256SUM_LINE_RE.fullmatch(raw_line)
             if not match:
                 raise GuardError("DATA_MANIFEST_MISMATCH", f"malformed line {line_no}")
-            digest, raw_rel = match.group(1).lower(), match.group(2)
+            digest, raw_rel = match.group(1).lower(), match.group(3)
             try:
                 norm = validate_safe_relative_path(raw_rel, "manifest entry")
             except ValueError as error:
@@ -984,6 +982,25 @@ def verify_data_manifest(manifest_path, data_root):
         if root_fd is not None:
             os.close(root_fd)
     return {"ok": True, "checked": len(entries)}
+
+
+def verify_data_manifest(manifest_path, data_root):
+    if not isinstance(data_root, (str, os.PathLike)) or not str(data_root).strip():
+        raise GuardError("DATA_MANIFEST_MISSING", "data_root must be a non-empty directory path")
+    mpath = Path(manifest_path)
+    try:
+        assert_no_link_ancestors(mpath, label=str(mpath))
+    except ValueError as error:
+        raise GuardError("DATA_MANIFEST_UNSAFE_PATH", str(error)) from error
+    if not mpath.exists():
+        raise GuardError("DATA_MANIFEST_MISSING", f"manifest file missing: {mpath}")
+    try:
+        raw_bytes, _ = read_bytes_no_symlink(mpath, stop_at=mpath.parent, label=str(mpath))
+    except ValueError as error:
+        raise GuardError("DATA_MANIFEST_UNSAFE_PATH", str(error)) from error
+    except OSError as error:
+        raise GuardError("DATA_MANIFEST_MISMATCH", f"cannot read manifest: {error}") from error
+    return verify_data_manifest_bytes(raw_bytes, mpath.name, data_root)
 
 
 def validate_target_slice_spec(spec):
@@ -1148,6 +1165,7 @@ def assert_single_hypothesis_scope(
     max_files=3,
     max_modules=1,
     ignored_prefixes=("docs/", "tests/", "plans/"),
+    repo_root=None,
 ):
     if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
         raise ValueError("max_files must be an integer >= 1")
@@ -1163,13 +1181,22 @@ def assert_single_hypothesis_scope(
     prefixes = tuple(str(p).replace("\\", "/").lstrip("./").casefold() for p in ignored_prefixes)
     scoped = []
     modules = []
-    seen_cf = set()
+    seen = set()
+    root_p = Path(repo_root) if repo_root is not None else None
     for raw in files:
         norm = validate_safe_relative_path(raw, "changed_files")
         norm_cf = norm.casefold()
-        if norm_cf in seen_cf:
+        dedup_key = norm_cf if os.name == "nt" else norm
+        if root_p is not None:
+            cand = root_p / norm
+            try:
+                st = os.lstat(cand)
+                dedup_key = (int(st.st_dev), int(st.st_ino))
+            except OSError:
+                pass
+        if dedup_key in seen:
             continue
-        seen_cf.add(norm_cf)
+        seen.add(dedup_key)
         if any(norm_cf == p.rstrip("/") or norm_cf.startswith(p) for p in prefixes):
             continue
         scoped.append(norm)
@@ -1239,7 +1266,10 @@ def assert_y_scrambling_collapses(
     gain_over_dummy = (
         (mean_scram - dummy_val) if higher_is_better else (dummy_val - mean_scram)
     )
-    if gain_over_dummy > margin_val:
+    margin_tol = (
+        _BOUNDARY_TOL * max(1.0, abs(margin_val), abs(dummy_val)) if margin_val > 0.0 else 0.0
+    )
+    if gain_over_dummy > margin_val + margin_tol:
         raise GuardError(
             "Y_SCRAMBLE_LEAKAGE_DETECTED",
             f"scrambled mean ({mean_scram:.6g}) exceeds dummy ({dummy_val:.6g}) by "

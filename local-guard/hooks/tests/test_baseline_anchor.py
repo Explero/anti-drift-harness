@@ -799,6 +799,51 @@ def main() -> int:
                 f"data_manifest case {case_name}: expected {expected_status}, got {r_res}",
             )
 
+        # 8f. R3 P1-05/P1-07/P2-01: duplicate keys / NaN in contract.json, exact GNU sha256sum '*data'
+        r_dup_c = base / "r3_dup_contract"
+        _seed_anchored_repo(r_dup_c, pass_cmd)
+        raw_c = (r_dup_c / "contract.json").read_text(encoding="utf-8")
+        dup_c = raw_c.rstrip()[:-1] + ', "target_slices": [], "target_slices": []}\n'
+        (r_dup_c / "contract.json").write_text(dup_c, encoding="utf-8")
+        res_dup_c = ba.verify_baseline_anchor(r_dup_c, run_smoke=False)
+        _expect(
+            not res_dup_c["ok"] and res_dup_c["status"] == "BASELINE_CONTRACT_DRIFT",
+            f"R3 P1-05 duplicate key in working-tree contract.json must fail: {res_dup_c}",
+        )
+        nan_c = raw_c.rstrip()[:-1] + ', "alpha": NaN}\n'
+        (r_dup_c / "contract.json").write_text(nan_c, encoding="utf-8")
+        res_nan_c = ba.verify_baseline_anchor(r_dup_c, run_smoke=False)
+        _expect(
+            not res_nan_c["ok"] and res_nan_c["status"] == "BASELINE_CONTRACT_DRIFT",
+            f"R3 P2-01 NaN in contract.json must fail: {res_nan_c}",
+        )
+
+        # GNU sha256sum two-space text mode: '<hash>  *data' refers to literal '*data', NOT 'data'
+        r_gnu = base / "r3_gnu_star"
+        _init_git_repo(r_gnu)
+        (r_gnu / "locked").mkdir()
+        (r_gnu / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        (r_gnu / "prepare_and_eval").mkdir()
+        gnu_root = base / "r3_gnu_data"
+        gnu_root.mkdir()
+        (gnu_root / "data").write_bytes(b"tracked")
+        h_tracked = hashlib.sha256(b"tracked").hexdigest()
+        (r_gnu / "prepare_and_eval" / "data.sha256").write_text(
+            f"{h_tracked}  *data\n", encoding="utf-8"
+        )
+        c_gnu = _base_contract(pass_cmd)
+        c_gnu["frozen_paths"] = ["contract.json", "locked/eval.py", "prepare_and_eval/"]
+        c_gnu["data_manifest"] = "prepare_and_eval/data.sha256"
+        (r_gnu / "contract.json").write_text(json.dumps(c_gnu, indent=2) + "\n", encoding="utf-8")
+        _git(r_gnu, "add", ".")
+        _git(r_gnu, "commit", "-m", "gnu star")
+        _git(r_gnu, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+        res_gnu = ba.verify_baseline_anchor(r_gnu, run_smoke=False, data_root=gnu_root)
+        _expect(
+            not res_gnu["ok"] and res_gnu["status"] in {"DATA_MANIFEST_MISSING", "DATA_MANIFEST_MISMATCH"},
+            f"R3 P1-07 two-space '*data' must NOT match 'data': {res_gnu}",
+        )
+
     print("ALL BASELINE_ANCHOR DoD-1 & DoD-2 TESTS PASSED!")
     return 0
 

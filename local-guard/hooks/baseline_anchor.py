@@ -7,6 +7,7 @@ import argparse
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -22,7 +23,7 @@ PROTECTED_KEYS = (
 )
 BASELINE_TAG_RE = re.compile(r"^baseline/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$")
+SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64}) ([ *])(.+)$")
 
 
 def _git(repo: Path, *args: str) -> tuple[int, str, str]:
@@ -57,11 +58,7 @@ def _valid_tag_name(tag: str) -> bool:
 
 
 def _parse_json_obj(raw: str, label: str) -> tuple[dict | None, str | None]:
-    try:
-        data = json.loads(raw.lstrip("\ufeff"))
-    except ValueError as exc:
-        return None, f"invalid JSON in {label}: {exc}"
-    return (data, None) if isinstance(data, dict) else (None, f"{label} must be a JSON object")
+    return _parse_json_obj_no_dups(raw, label)
 
 
 def _safe_rel_paths(items: object, field: str) -> tuple[list[str], str | None]:
@@ -289,8 +286,22 @@ def _parse_json_obj_no_dups(raw: str, label: str) -> tuple[dict | None, str | No
             out[k] = v
         return out
 
+    def _reject_const(token: str) -> object:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    def _parse_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite JSON float {token!r}")
+        return val
+
     try:
-        data = json.loads(raw.lstrip("\ufeff"), object_pairs_hook=_no_dup_pairs)
+        data = json.loads(
+            raw.lstrip("\ufeff"),
+            object_pairs_hook=_no_dup_pairs,
+            parse_constant=_reject_const,
+            parse_float=_parse_float,
+        )
     except ValueError as exc:
         return None, f"invalid JSON in {label}: {exc}"
     return (data, None) if isinstance(data, dict) else (None, f"{label} must be a JSON object")
@@ -372,10 +383,12 @@ def _parse_data_manifest(raw_bytes: bytes, manifest_rel: str) -> tuple[list[tupl
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
+            if raw_line.startswith("\\"):
+                return [], "DATA_MANIFEST_UNSAFE_PATH", f"escaped sha256sum filename disallowed at line {line_no}"
             m = SHA256SUM_LINE_RE.fullmatch(raw_line)
             if not m:
                 return [], "BASELINE_CONTRACT_DRIFT", f"malformed sha256sum line {line_no} in {manifest_rel}"
-            digest, raw_path = m.group(1).lower(), m.group(2)
+            digest, raw_path = m.group(1).lower(), m.group(3)
             norm, perr = _safe_manifest_entry_path(raw_path)
             if perr or norm is None:
                 return [], "DATA_MANIFEST_UNSAFE_PATH", perr or "unsafe manifest path"
@@ -526,6 +539,15 @@ def _verify_data_manifest(
     else:
         chosen_root = repo
     root_path = Path(chosen_root)
+    cur_r = root_path
+    while True:
+        if sys.platform == "darwin" and str(cur_r) in {"/var", "/tmp", "/etc"}:
+            break
+        if _is_link_or_reparse(cur_r):
+            return 0, "DATA_MANIFEST_UNSAFE_PATH", f"symlink/reparse point disallowed in data_root: {cur_r}"
+        if cur_r.parent == cur_r:
+            break
+        cur_r = cur_r.parent
     if not root_path.exists() or not root_path.is_dir():
         return 0, "DATA_MANIFEST_MISSING", f"data_root does not exist or is not a directory: {chosen_root}"
     root_resolved = root_path.resolve()
@@ -585,6 +607,11 @@ def verify_baseline_anchor(
         return _fail("BASELINE_GIT_ERROR", f"failed checking refs/replace/: {rep_err}")
     if rep_out:
         return _fail("BASELINE_REPLACE_REF", f"git replace refs detected in repo:\n{rep_out}")
+    custom_rep = os.environ.get("GIT_REPLACE_REF_BASE", "").strip()
+    if custom_rep:
+        crc, cout, _ = _git(repo, "for-each-ref", custom_rep)
+        if crc != 0 or cout:
+            return _fail("BASELINE_REPLACE_REF", f"custom GIT_REPLACE_REF_BASE refs detected: {custom_rep}")
     gr_rc, gr_rel, _ = _git(repo, "rev-parse", "--git-path", "info/grafts")
     if gr_rc == 0 and gr_rel:
         gr_path = Path(gr_rel) if Path(gr_rel).is_absolute() else (repo / gr_rel)
@@ -652,8 +679,8 @@ def verify_baseline_anchor(
             return _fail("BASELINE_TAG_UNSIGNED", f"signature verification failed for {full_ref}: {verr or 'unsigned'}", active_tag, sha)
 
     wt_path = repo / "contract.json"
-    if not wt_path.is_file():
-        return _fail("BASELINE_CONTRACT_DRIFT", "working-tree contract.json is missing", active_tag, sha)
+    if _is_link_or_reparse(wt_path) or not wt_path.is_file():
+        return _fail("BASELINE_CONTRACT_DRIFT", "working-tree contract.json is missing or symlink", active_tag, sha)
     try:
         wt_c, werr = _parse_json_obj(wt_path.read_text(encoding="utf-8-sig"), "working-tree contract.json")
     except OSError as exc:
