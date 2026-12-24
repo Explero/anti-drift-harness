@@ -452,9 +452,10 @@ def lint_or_boot(
         hdr_m.group("cap"),
     )
     anchor_sha = hdr_m.group("anchor_sha")
+    _ = no_smoke
     valid_anchor = bool(
         anchor_sha and mode_str == "NORMAL" and anchor and anchor["ok"] and anchor["status"] == "PASS"
-        and (anchor["probe"] == "pass" or no_smoke) and _matches_handoff_head(root, anchor_sha)
+        and anchor["probe"] == "pass" and _matches_handoff_head(root, anchor_sha)
     )
     if anchor_sha and not valid_anchor:
         errors.append(f"INVALID_HANDOFF_ANCHOR: anchor=pass@{anchor_sha} is not verified for the current HEAD")

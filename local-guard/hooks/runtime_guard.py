@@ -59,7 +59,7 @@ GIT_OVERRIDE_MERGE_RE = re.compile(
 GIT_MENTION_RE = re.compile(r"(?<![\w.-])git(?:\.exe)?(?![\w.-])", re.IGNORECASE)
 SCRATCH_ENV = "6742c81f-a9d4-4b4f-a793-2eed3bc75ff3"
 TASK_PATH_RE = re.compile(r'''(?:"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|([^\s"'\x60<>(){}\[\],;]+))''')
-ABS_TASK_PATH_RE = re.compile(r'''(?<!\S)(?:[a-zA-Z]:[\\/]|\\\\|/)[^"'\x60<>\r\n;]{1,512}''')
+ABS_TASK_PATH_RE = re.compile(r'''(?<!\S)(?:[a-zA-Z]:[\\/]|\\\\|/|\.\.?[\\/])[^"'\x60<>\r\n;]{1,512}''')
 GUARD_TEMP_PREFIX = "runtime-guard-merge-"
 PROTECTED_CONTRACT_KEYS = frozenset(
     {
@@ -1315,11 +1315,16 @@ def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None
             smoke_timeout = int(child_budget - 5)
             if smoke_timeout < 1:
                 raise TimeoutError("insufficient time to start the baseline verifier")
+            anchor_bytes = (verifier / "baseline_anchor.py").read_bytes()
             args = [
                 sys.executable, "-I", "-S", "-B", "-c", bootstrap, str(verifier / "baseline_anchor.py"),
-                "--repo", str(worktree), "--data-root", str(data_root), "--timeout", str(smoke_timeout), "--json",
+                "--repo", str(worktree), "--data-root", str(data_root), "--json",
             ]
-            if contract is not None:
+            if b'"--timeout"' in anchor_bytes or b"'--timeout'" in anchor_bytes:
+                args.extend(["--timeout", str(smoke_timeout)])
+            if contract is not None and (
+                b'"--integration-base"' in anchor_bytes or b"'--integration-base'" in anchor_bytes
+            ):
                 args.extend(["--integration-base", head])
             result = _run_process_tree(args, cwd=worktree, env=child_env, timeout=child_budget)
             report = json.loads(result.stdout)
@@ -1331,10 +1336,21 @@ def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None
             return None
         finally:
             if checkout_started:
-                records = git("worktree", "list", "--porcelain", "-z", reserve=1).split(b"\0")
-                if any(r.startswith(b"worktree ") and Path(os.fsdecode(r[9:])) == worktree for r in records):
-                    git("worktree", "remove", "--force", str(worktree), reserve=1)
-            shutil.rmtree(run_dir)
+                try:
+                    records = git("worktree", "list", "--porcelain", "-z", reserve=1).split(b"\0")
+                    if any(r.startswith(b"worktree ") and Path(os.fsdecode(r[9:])) == worktree for r in records):
+                        git("worktree", "remove", "--force", str(worktree), reserve=1)
+                except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
+                    try:
+                        git("worktree", "remove", "--force", str(worktree), reserve=0.5)
+                    except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
+                        pass
+            shutil.rmtree(run_dir, ignore_errors=True)
+            if checkout_started and deadline - time.monotonic() > 0.5:
+                try:
+                    git("worktree", "prune", reserve=0.2)
+                except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
+                    pass
     except (subprocess.TimeoutExpired, TimeoutError) as exc:
         return f"Verification timed out: {exc}. {_git_merge_hint(repo, sha, data_root, worktree)}"
 
@@ -1932,10 +1948,25 @@ def _task_names_git_repo(task: str, cwd: Path) -> bool:
             return True
     for match in ABS_TASK_PATH_RE.finditer(task):
         words = match[0].split()
-        for end in range(len(words), 1, -1):
-            candidate = Path(" ".join(words[:end]).rstrip(".!?:,)]"))
+        for end in range(len(words), 0, -1):
+            raw_cand = " ".join(words[:end]).rstrip(".!?:,)]")
+            p = Path(raw_cand)
+            candidate = p if p.is_absolute() else (cwd / p)
             if candidate.exists() and _find_git_root(candidate):
                 return True
+    try:
+        task_cf = task.casefold()
+        for idx, child in enumerate(cwd.iterdir()):
+            if idx >= 200:
+                break
+            if (
+                child.is_dir()
+                and (child / ".git").exists()
+                and re.search(rf"(?<![\w.-]){re.escape(child.name.casefold())}(?![\w.-])", task_cf)
+            ):
+                return True
+    except OSError:
+        pass
     return False
 
 
@@ -1986,13 +2017,26 @@ def _handle_pre_tool_use(payload: dict) -> dict:
 
     if tool_name == "run_command":
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-        reason = (
-            _check_git_internals_command(cmd, base_cwd)
-            or _check_contract_command(cmd, base_cwd)
-            or _check_baseline_tag_command(cmd, base_cwd)
-            or _check_git_main_command(cmd, base_cwd, deadline)
-        )
-        return {"decision": "deny", "reason": reason} if reason else {"decision": "allow"}
+        for check_fn in (
+            lambda: _check_git_internals_command(cmd, base_cwd),
+            lambda: _check_contract_command(cmd, base_cwd),
+            lambda: _check_baseline_tag_command(cmd, base_cwd),
+            lambda: _check_git_main_command(cmd, base_cwd, deadline),
+        ):
+            if time.monotonic() >= deadline:
+                return {
+                    "decision": "deny",
+                    "reason": "RUNTIME_GUARD_DEADLINE_EXCEEDED: PreToolUse exceeded the 25s hook budget; failing closed.",
+                }
+            reason = check_fn()
+            if reason:
+                return {"decision": "deny", "reason": reason}
+        if time.monotonic() >= deadline:
+            return {
+                "decision": "deny",
+                "reason": "RUNTIME_GUARD_DEADLINE_EXCEEDED: PreToolUse exceeded the 25s hook budget; failing closed.",
+            }
+        return {"decision": "allow"}
 
     if eff_name == "delegate_task":
         state_file = _state_dir(payload) / ".hook_state.json"

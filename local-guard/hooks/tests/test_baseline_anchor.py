@@ -587,6 +587,24 @@ def main() -> int:
         _expect(wa.returncode == 0, f"write-auto failed: {wa.stderr}")
         lint_ok = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--lint")
         _expect(lint_ok.returncode == 0 and "Anchor: baseline/demo/v1@" in lint_ok.stdout, f"lint failed: {lint_ok.stdout} {lint_ok.stderr}")
+        boot_smoke = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--boot", "--baseline-tag", "baseline/demo/v1")
+        _expect(
+            boot_smoke.returncode == 0
+            and "COLD_BOOT_VERIFIED" in boot_smoke.stdout
+            and "CORE_E2E_GOAL (baseline/demo/v1): Preserve e2e F1 >= 0.80 on locked split" in boot_smoke.stdout
+            and "DOMAIN_REDLINES (baseline/demo/v1): no target leakage; fixed denominator" in boot_smoke.stdout
+            and "probe=pass" in boot_smoke.stdout,
+            f"boot with smoke mismatch: rc={boot_smoke.returncode}, out={boot_smoke.stdout!r}, err={boot_smoke.stderr!r}",
+        )
+        # Skipping smoke MUST NOT certify an anchor=pass@... claim
+        boot_skip_forged = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--boot", "--baseline-tag", "baseline/demo/v1", "--no-smoke")
+        _expect(
+            boot_skip_forged.returncode == 1 and "INVALID_HANDOFF_ANCHOR" in boot_skip_forged.stderr,
+            f"boot --no-smoke must reject anchor=pass@... claim: rc={boot_skip_forged.returncode}, err={boot_skip_forged.stderr!r}",
+        )
+        # Generating baton with --no-smoke omits anchor=pass@... so --boot --no-smoke passes and reports probe=skip(no-smoke)
+        wa_ns = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--write-auto", "--no-smoke", "--gpu01-info", "N/A-local-only")
+        _expect(wa_ns.returncode == 0, f"write-auto --no-smoke failed: {wa_ns.stderr}")
         boot_ok = _run_cli(HANDOFF_SCRIPT, "--project-dir", str(r_ho), "--boot", "--baseline-tag", "baseline/demo/v1", "--no-smoke")
         _expect(
             boot_ok.returncode == 0

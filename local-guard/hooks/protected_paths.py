@@ -46,12 +46,17 @@ def extract_smoke_cmd_paths(smoke_cmd: str) -> list[str]:
             i += 1  # Inline source is not a path argument.
             python_script = False
             continue
-        if token == "-m" and i < len(tokens):
-            module = tokens[i]
-            i += 1
+        if (token == "-m" and i < len(tokens)) or (token.startswith("-m") and len(token) > 2):
+            if token == "-m":
+                module = tokens[i]
+                i += 1
+            else:
+                module = token[2:]
             if MODULE_NAME.fullmatch(module):
                 package = module.split(".", 1)[0].casefold()
                 found[f"{package}/"] = found[f"src/{package}/"] = None
+                if "." not in module:
+                    found[f"{package}.py"] = found[f"src/{package}.py"] = None
             python_script = False
             continue
         if token.startswith("-") and "=" not in token:

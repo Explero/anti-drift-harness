@@ -910,6 +910,136 @@ def main() -> int:
                 "read-only cat on subdir hardlink should remain allowed",
             )
 
+        # 8. Review Round-1 regression probes (single-file -m smoke, 25s deadline fail-closed,
+        # cleanup timeout zero leak, unquoted relative spaced repo path, legacy v2.3 verifier compat)
+        from unittest.mock import patch
+
+        import protected_paths as pp
+
+        for mod_path in ("examplecheck.py", "src/examplecheck.py"):
+            _expect(
+                pp.touches_protected_path([mod_path], {"smoke_cmd": "python -m examplecheck"})[0],
+                f"Single-file python -m module {mod_path} must be protected",
+            )
+            _expect(
+                pp.touches_protected_path([mod_path], {"smoke_cmd": "python -mexamplecheck"})[0],
+                f"Attached python -mmodule {mod_path} must be protected",
+            )
+
+        # Unquoted relative spaced repo path from non-git parent -> WORKTREE_REQUIRED
+        spaced_parent = base / "non_git_parent"
+        spaced_parent.mkdir()
+        spaced_repo = spaced_parent / "research repo"
+        _make_git_repo(spaced_repo, branch="feat/space")
+        _, r_sp = _run_hook(
+            _delegate_payload(
+                cwd=spaced_parent,
+                art=art,
+                tp=tp_small,
+                conv="conv-sp",
+                tool_id="sp1",
+                role="review",
+                isolation=None,
+                project_id=None,
+            ) | {
+                "toolCall": {
+                    "id": "sp1",
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "t3-code",
+                        "ToolName": "delegate_task",
+                        "Arguments": {"role": "review", "mode": "async", "title": "Spaced", "task": "Review ./research repo"},
+                    },
+                }
+            },
+            state_env,
+        )
+        _expect(
+            r_sp.get("decision") == "deny" and "WORKTREE_REQUIRED" in r_sp.get("reason", ""),
+            f"Unquoted relative spaced repo path must deny WORKTREE_REQUIRED, got {r_sp}",
+        )
+
+        # Expired 25s monotonic deadline in PreToolUse -> fail-closed deny (never allow)
+        t_vals = iter([100.0, 126.0, 126.0])
+        with patch.object(rg.time, "monotonic", side_effect=lambda: next(t_vals, 126.0)):
+            r_dl = rg.process_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-dl",
+                    "cwd": str(feat_repo),
+                    "toolCall": {"id": "dl1", "name": "run_command", "args": {"CommandLine": "git status"}},
+                }
+            )
+        _expect(
+            r_dl.get("decision") == "deny" and "RUNTIME_GUARD_DEADLINE_EXCEEDED" in r_dl.get("reason", ""),
+            f"Expired PreToolUse deadline must fail-closed deny, got {r_dl}",
+        )
+
+        # Cleanup worktree-list timeout still deletes both checkout and verifier directories
+        import baseline_anchor as ba
+
+        cleanup_run = base / "runtime-guard-merge-cleanup-test"
+        cleanup_run.mkdir()
+        fake_head = "a" * 40
+        wt_calls = 0
+
+        def _fake_git(cmd, **kw):
+            nonlocal wt_calls
+            args = cmd[6:]
+            if args[:2] == ["worktree", "list"]:
+                wt_calls += 1
+                if wt_calls == 2:
+                    raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            if args[:2] == ["worktree", "add"]:
+                (cleanup_run / "checkout").mkdir()
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            out = {"rev-parse": fake_head.encode(), "diff-tree": b"runtime_guard.py\0"}.get(args[0], b"")
+            return subprocess.CompletedProcess(cmd, 0, out, b"")
+
+        with patch.object(ba, "_run_process_tree", side_effect=_fake_git), patch.object(
+            rg.tempfile, "mkdtemp", return_value=str(cleanup_run)
+        ):
+            rg._verify_protected_merge(feat_repo, fake_head, rg.time.monotonic() + 25.0)
+        _expect(not (cleanup_run / "checkout").exists(), "Cleanup timeout leaked checkout dir")
+        _expect(not (cleanup_run / "verifier").exists(), "Cleanup timeout leaked verifier dir")
+
+        # Legacy v2.3 verifier (no --timeout / --integration-base) still runs cleanly during guarded upgrade merge
+        legacy_repo = base / "legacy_v23_repo"
+        legacy_repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=legacy_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=legacy_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t"], cwd=legacy_repo, check=True)
+        (legacy_repo / "local-guard" / "hooks").mkdir(parents=True)
+        (legacy_repo / "local-guard" / "hooks" / "baseline_anchor.py").write_text(
+            "import argparse, json\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--repo')\n"
+            "ap.add_argument('--data-root')\n"
+            "ap.add_argument('--json', action='store_true')\n"
+            "ap.parse_args()\n"
+            "print(json.dumps({'ok': True, 'status': 'PASS'}))\n",
+            encoding="utf-8",
+        )
+        (legacy_repo / "contract.json").write_text(
+            json.dumps({"locked": True, "core_paths": ["local-guard/"], "smoke_cmd": "echo ok"}),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=legacy_repo, check=True)
+        subprocess.run(["git", "commit", "-m", "v23 base"], cwd=legacy_repo, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", "feat/upgrade"], cwd=legacy_repo, check=True, capture_output=True)
+        (legacy_repo / "local-guard" / "hooks" / "runtime_guard.py").write_text("# v3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=legacy_repo, check=True)
+        subprocess.run(["git", "commit", "-m", "v3 upgrade"], cwd=legacy_repo, check=True, capture_output=True)
+        upg_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=legacy_repo, text=True, capture_output=True, check=True
+        ).stdout.strip()
+        subprocess.run(["git", "checkout", "main"], cwd=legacy_repo, check=True, capture_output=True)
+        r_leg = _cmd(f"git merge --ff-only {upg_sha}", legacy_repo)
+        _expect(
+            r_leg.get("decision") == "allow",
+            f"Protected upgrade merge against legacy v2.3 verifier must succeed, got {r_leg}",
+        )
+
     print("ALL RUNTIME_GUARD DoD-1 & DoD-2 TESTS PASSED (including P0-01..P0-05 & P1-03 red-team probes)!")
     return 0
 
