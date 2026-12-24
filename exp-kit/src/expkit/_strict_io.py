@@ -558,19 +558,31 @@ def parse_yaml_strict(text: str):
     class _StrictYamlLoader(yaml.SafeLoader):
         pass
 
-    def _construct_strict_mapping(loader, node, deep=False):
+    def _validate_mapping_node(loader, node, deep=False, *, visited=None):
         if not isinstance(node, yaml.MappingNode):
             raise yaml.constructor.ConstructorError(
                 None, None, f"expected a mapping node, but found {node.id}", node.start_mark
             )
+        if visited is None:
+            visited = set()
+        node_id = id(node)
+        if node_id in visited:
+            return
+        visited.add(node_id)
         seen_keys: set[object] = set()
         seen_typed: set[tuple[type, object]] = set()
         merge_seen = False
-        for key_node, _ in node.value:
+        for key_node, val_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
                 if merge_seen:
                     raise ValueError("duplicate YAML merge key '<<'")
                 merge_seen = True
+                if isinstance(val_node, yaml.MappingNode):
+                    _validate_mapping_node(loader, val_node, deep=deep, visited=visited)
+                elif isinstance(val_node, yaml.SequenceNode):
+                    for item_node in val_node.value:
+                        if isinstance(item_node, yaml.MappingNode):
+                            _validate_mapping_node(loader, item_node, deep=deep, visited=visited)
                 continue
             key = loader.construct_object(key_node, deep=deep)
             try:
@@ -582,6 +594,9 @@ def parse_yaml_strict(text: str):
                 raise ValueError(f"duplicate YAML key: {key!r}")
             seen_keys.add(key)
             seen_typed.add(key_tag)
+
+    def _construct_strict_mapping(loader, node, deep=False):
+        _validate_mapping_node(loader, node, deep=deep)
         loader.flatten_mapping(node)
         merged_types: dict[object, type] = {}
         for key_node, _ in node.value:
@@ -610,10 +625,20 @@ def parse_yaml_strict(text: str):
         raise ValueError(f"invalid YAML: {exc}") from exc
 
 
-def strip_benign_cfg(obj, ignored_keys: frozenset[str], *, depth: int = 0):
+def strip_benign_cfg(
+    obj, ignored_keys: frozenset[str], *, depth: int = 0, drop_legacy_runtime: bool = False
+):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
+            if drop_legacy_runtime and depth == 0 and isinstance(k, str) and k == "runtime":
+                if isinstance(v, dict):
+                    cleaned_rt = strip_benign_cfg(
+                        v, ignored_keys, depth=1, drop_legacy_runtime=False
+                    )
+                    if cleaned_rt:
+                        out[k] = cleaned_rt
+                continue
             if (
                 depth in (0, 1)
                 and isinstance(k, str)
@@ -631,7 +656,9 @@ def strip_benign_cfg(obj, ignored_keys: frozenset[str], *, depth: int = 0):
                 )
                 else 2
             )
-            out[k] = strip_benign_cfg(v, ignored_keys, depth=child_depth)
+            out[k] = strip_benign_cfg(
+                v, ignored_keys, depth=child_depth, drop_legacy_runtime=False
+            )
         return out
     if isinstance(obj, list):
         return [strip_benign_cfg(x, ignored_keys, depth=2) for x in obj]
@@ -754,15 +781,25 @@ def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
     return canonicalize_cfg_bytes(parsed, ignored_keys)
 
 
+def _all_dict_keys_str(obj) -> bool:
+    if isinstance(obj, dict):
+        return all(isinstance(k, str) and _all_dict_keys_str(v) for k, v in obj.items())
+    if isinstance(obj, list):
+        return all(_all_dict_keys_str(x) for x in obj)
+    return True
+
+
 def encode_v2_compat_cfg(obj, ignored_keys: frozenset[str]) -> bytes:
     """Encode cleaned config identically to v2.1 JSON canonical form when JSON-representable."""
-    cleaned = strip_benign_cfg(obj, ignored_keys, depth=0)
-    try:
-        return json.dumps(
-            cleaned, sort_keys=True, separators=(",", ":"), allow_nan=False
-        ).encode("utf-8")
-    except (TypeError, ValueError):
-        return canonicalize_cfg_bytes(obj, ignored_keys)
+    cleaned = strip_benign_cfg(obj, ignored_keys, depth=0, drop_legacy_runtime=True)
+    if _all_dict_keys_str(cleaned):
+        try:
+            return json.dumps(
+                cleaned, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            pass
+    return json.dumps(_canon_cfg_val(cleaned), separators=(",", ":")).encode("utf-8")
 
 
 def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[str]) -> bytes:

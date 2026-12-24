@@ -533,17 +533,17 @@ def _normalize_ablation_command(run_dir: Path, manifest: dict, norm_cfg_rel: str
         return ("str", norm)
     if isinstance(cmd, list) and cmd and all(isinstance(tok, str) for tok in cmd):
         out_tokens = []
-        prev_tok = ""
+        prev_seed_flag = False
         for tok in cmd:
             cur = _norm_paths(tok)
-            prev_is_other_flag = prev_tok.startswith("-") and prev_tok.lower() not in _SEED_FLAGS
-            if seed_str is not None and cur == seed_str and not prev_is_other_flag:
+            if prev_seed_flag and seed_str is not None and cur == seed_str:
                 cur = "<SEED>"
+                prev_seed_flag = False
             else:
                 m_eq = _SEED_EQ_RE.fullmatch(cur)
                 if m_eq and seed_str is not None and m_eq.group(2) == seed_str:
                     cur = f"{m_eq.group(1)}=<SEED>"
-            prev_tok = cur
+                prev_seed_flag = cur.lower() in _SEED_FLAGS
             out_tokens.append(cur)
         return ("list", tuple(out_tokens))
     raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} invalid command in manifest")

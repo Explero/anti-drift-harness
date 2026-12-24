@@ -1841,13 +1841,31 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
             == _normalize_ablation_text_cfg(q_cuda.decode()),
             "ablation normalizer failed on quoted '#' before train.device",
         )
-    # R9 P1-3: exact v2.1/v2.2 JSON hyp_fingerprint backward compatibility
+    # R9 P1-3 & R10 P1-2: exact v2.1/v2.2 JSON hyp_fingerprint backward compatibility
     expected_v21_fp = hashlib.sha256(b"diff-sig\0" + b'{"lr":0.1}').hexdigest()[:16]
     _req(
         compute_hyp_fingerprint("diff-sig", json.dumps({"lr": 0.1, "seed": 1})) == expected_v21_fp,
         "v2.1 JSON hyp_fingerprint backward compatibility broken",
     )
-    # R9 P2-1: strict YAML loader rejects cross-type merge collision and !!set {true, 1}
+    _req(
+        compute_hyp_fingerprint(
+            "diff-sig", json.dumps({"lr": 0.1, "runtime": {"host": "fixture"}})
+        )
+        == expected_v21_fp,
+        "v2.1 benign runtime dict hyp_fingerprint backward compatibility broken",
+    )
+    _req(
+        compute_hyp_fingerprint("diff-sig", json.dumps({"lr": 0.1, "runtime": ["x"]}))
+        == expected_v21_fp,
+        "v2.1 list-valued runtime hyp_fingerprint backward compatibility broken",
+    )
+    # R10 P2-1: YAML bool key {true: 9} MUST NOT collide with string key {"true": 9}
+    _req(
+        compute_hyp_fingerprint("diff-sig", "a: {true: 9}\n")
+        != compute_hyp_fingerprint("diff-sig", 'a: {"true": 9}\n'),
+        "YAML bool key collided with string key in compute_hyp_fingerprint",
+    )
+    # R9 P2-1 & R10 P1-4: strict YAML loader rejects cross-type merge, !!set, and inline merge dups
     if not IS_WINDOWS:
         from expkit._strict_io import parse_yaml_strict
 
@@ -1855,6 +1873,8 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
             parse_yaml_strict("defaults: &base\n  true: one\nmerged:\n  <<: *base\n  1: two\n")
         with pytest.raises(ValueError, match="duplicate YAML key"):
             parse_yaml_strict("settings: !!set {true: null, 1: null}\n")
+        with pytest.raises(ValueError, match="duplicate YAML key"):
+            parse_yaml_strict("<<: {epochs: 99, epochs: 10}\n")
     if not IS_WINDOWS:
         from expkit.ledger import _discover_candidate_modules
 
@@ -2094,6 +2114,7 @@ def test_r6_cli_ablation_simplicity_contract_and_launch_regressions(tmp_path, mo
                 opt.project = "main_base_ab"
                 opt.base = "main"
                 opt.seed = seed
+                opt.command = [sys.executable, "train.py", "--seed", "{seed}", "--out", "{run_dir}"]
                 prev = set((runs / "main_base_ab").glob("*")) if (runs / "main_base_ab").exists() else set()  # noqa: E501
                 launch(opt)
                 (new_rd,) = set((runs / "main_base_ab").glob("*")) - prev
@@ -2506,6 +2527,112 @@ def test_r6_cli_ablation_simplicity_contract_and_launch_regressions(tmp_path, mo
         _req(
             r_v23m.returncode == 1 and "CONTRACT_TAMPERED" in r_v23m.stderr,
             f"r9_v23_miss: rc={r_v23m.returncode} err={r_v23m.stderr}",
+        )
+
+        # R10 P1-3: moved v2.2 archive with frozen_paths-only contract (37-key manifest) passes!
+        rd_v22_fp = _write_run(
+            runs, "r9_v21_arch", "v22_frozen_moved",
+            manifest={
+                "claim_id": "C", "command": "legacy goal",
+                "repo_path": str(moved_repo), "git_sha": "b" * 40,
+            },
+            final_metrics={"val_mae": 0.5},
+        )
+        (rd_v22_fp / "code").mkdir(parents=True)
+        (rd_v22_fp / "code/contract.json").write_text(
+            json.dumps({**legacy_c, "frozen_paths": ["contract.json"]})
+        )
+        r_v22fp = _cli(
+            "verdict", "v22_frozen_moved", "keep", "--project", "r9_v21_arch", "--reason", "r10",
+            env=env,
+        )
+        _req(r_v22fp.returncode == 0, f"r10_v22_fp: rc={r_v22fp.returncode} err={r_v22fp.stderr}")
+
+        # R10 P1-1: positional integer equal to seed MUST NOT be masked in ablation!
+        _conf("r10_pos_arg", "[ablation]\nmin_modules = 2\n")
+        p10_cfg = b"epochs: 10\n"
+        p10_sha = hashlib.sha256(p10_cfg).hexdigest()
+        p10_full, p10_minus = [], {"alpha": [], "beta": []}
+        for grp, bucket, center in [
+            ("full", p10_full, 0.6),
+            ("alpha", p10_minus["alpha"], 0.90),
+            ("beta", p10_minus["beta"], 0.92),
+        ]:
+            for seed, delta in [(7, 0.0), (8, 0.01), (9, -0.01)]:
+                rid = f"{grp}{seed}"
+                mods = ["alpha", "beta"] if grp == "full" else [m for m in ("alpha", "beta") if m != grp]  # noqa: E501
+                gsha = ("1" if grp == "full" else ("2" if grp == "alpha" else "3")) * 40
+                rd = _write_run(
+                    runs, "r10_pos_arg", rid,
+                    manifest={
+                        "seed": seed, "git_sha": gsha,
+                        "config_path": "cfg.yaml", "config_sha256": p10_sha,
+                        "command": ["python", "train.py", str(seed), "--seed", str(seed)],
+                    },
+                    final_metrics={"val_mae": center + delta},
+                )
+                (rd / "code/modules").mkdir(parents=True)
+                for m in mods:
+                    (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+                (rd / "code/cfg.yaml").write_bytes(p10_cfg)
+                bucket.append({
+                    "run_id": rid, "seed": seed, "val_error": center + delta,
+                    "tuning_trials": 2, "search_space_id": "grid", "selected_on": "val",
+                })
+        ab_p10 = tmp_path / "r10_pos_arg.json"
+        ab_p10.write_text(json.dumps({"full_runs": p10_full, "minus_module_runs": p10_minus}))
+        r_p10 = _cli(
+            "verdict", "full7", "keep", "--project", "r10_pos_arg", "--reason", "r10",
+            "--ablation-json", str(ab_p10), env=env,
+        )
+        _req(
+            r_p10.returncode == 1
+            and "ABLATION_EVIDENCE_MISMATCH" in r_p10.stderr
+            and not (records / "r10_pos_arg/verdicts.jsonl").exists(),
+            f"r10_pos_arg: rc={r_p10.returncode} err={r_p10.stderr}",
+        )
+
+        # R10 P1-4: inline YAML merge with duplicate key '<<: {epochs: 99, epochs: 10}' rejected!
+        _conf("r10_inline_dup", "[ablation]\nmin_modules = 2\n")
+        d10_full, d10_minus = [], {"alpha": [], "beta": []}
+        for grp, bucket, center in [
+            ("full", d10_full, 0.6),
+            ("alpha", d10_minus["alpha"], 0.90),
+            ("beta", d10_minus["beta"], 0.92),
+        ]:
+            for seed, delta in [(7, 0.0), (8, 0.01), (9, -0.01)]:
+                rid = f"{grp}{seed}"
+                mods = ["alpha", "beta"] if grp == "full" else [m for m in ("alpha", "beta") if m != grp]  # noqa: E501
+                gsha = ("1" if grp == "full" else ("2" if grp == "alpha" else "3")) * 40
+                raw_d = b"<<: {epochs: 99, epochs: 10}\n" if grp == "alpha" else b"epochs: 10\n"
+                rd = _write_run(
+                    runs, "r10_inline_dup", rid,
+                    manifest={
+                        "seed": seed, "git_sha": gsha,
+                        "config_path": "cfg.yaml",
+                        "config_sha256": hashlib.sha256(raw_d).hexdigest(),
+                    },
+                    final_metrics={"val_mae": center + delta},
+                )
+                (rd / "code/modules").mkdir(parents=True)
+                for m in mods:
+                    (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+                (rd / "code/cfg.yaml").write_bytes(raw_d)
+                bucket.append({
+                    "run_id": rid, "seed": seed, "val_error": center + delta,
+                    "tuning_trials": 2, "search_space_id": "grid", "selected_on": "val",
+                })
+        ab_d10 = tmp_path / "r10_inline_dup.json"
+        ab_d10.write_text(json.dumps({"full_runs": d10_full, "minus_module_runs": d10_minus}))
+        r_d10 = _cli(
+            "verdict", "full7", "keep", "--project", "r10_inline_dup", "--reason", "r10",
+            "--ablation-json", str(ab_d10), env=env,
+        )
+        _req(
+            r_d10.returncode == 1
+            and "ABLATION_EVIDENCE_MISMATCH" in r_d10.stderr
+            and not (records / "r10_inline_dup/verdicts.jsonl").exists(),
+            f"r10_inline_dup: rc={r_d10.returncode} err={r_d10.stderr}",
         )
     finally:
         os.chdir(old_cwd)

@@ -209,7 +209,7 @@ def validate_contract_gate(
                 "split_manifest_present",
                 "split_manifest_sha256",
             )
-            v23_c_keys = ("target_slices", "data_manifest", "ablation_policy", "frozen_paths")
+            v23_c_keys = ("target_slices", "data_manifest", "ablation_policy")
             legacy_offline_ok = is_archived_snapshot and not any(
                 k in manifest for k in v23_mf_keys
             )
