@@ -690,9 +690,80 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
     _req(
         len(int_res["regressions"]) == 1
         and int_res["regressions"][0]["sample_id"] == "s"
+        and int_res["regressions"][0]["y_old"] == 9007199254740992
+        and int_res["regressions"][0]["y_new"] == 9007199254740993
+        and int_res["regressions"][0]["err_old"] == 9007199254740992
+        and int_res["regressions"][0]["err_new"] == 9007199254740993
         and int_res["regressions"][0]["delta_err"] == 1.0,
-        f"large-int regression dropped: {int_res}",
+        f"large-int regression dropped or rounded: {int_res}",
     )
+    # R17 P1-2: diff table MUST reject differing data_hash OR differing SMILES for same sample_id!
+    _write_run(
+        runs_root, "p", "r17_dh_old",
+        manifest={"data_hash": "a" * 64},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0.0, "y_pred": 0.0}],
+    )
+    _write_run(
+        runs_root, "p", "r17_dh_new",
+        manifest={"data_hash": "b" * 64},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0.0, "y_pred": 2.0}],
+    )
+    with pytest.raises(GuardError, match="INVALID_ERROR_RECEIPT"):
+        build_error_diff_table("p", "r17_dh_new", "r17_dh_old", split="val")
+    _write_run(
+        runs_root, "p", "r17_sm_old",
+        manifest={"data_hash": "a" * 64},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0.0, "y_pred": 0.0}],
+    )
+    _write_run(
+        runs_root, "p", "r17_sm_new",
+        manifest={"data_hash": "a" * 64},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "CC", "y_true": 0.0, "y_pred": 2.0}],
+    )
+    with pytest.raises(GuardError, match="MALFORMED_PREDS"):
+        build_error_diff_table("p", "r17_sm_new", "r17_sm_old", split="val")
+    # R17 compat: v2.1 baseline (no split_manifest_sha256/present keys) vs v2.3 run on identical
+    # split_manifest.json MUST pass, while different split_manifest.json bytes MUST fail!
+    sm_bytes = json.dumps({"val": ["s"]}).encode()
+    sm_sha = hashlib.sha256(sm_bytes).hexdigest()
+    sm_alt = json.dumps({"val": ["s"], "test": ["T9"]}).encode()
+    d_v21 = _write_run(
+        runs_root, "p", "r17_v21_base",
+        manifest={"data_hash": "A" * 64, "split_manifest_hash": sm_sha},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0.0, "y_pred": 0.5}],
+    )
+    (d_v21 / "code/prepare_and_eval").mkdir(parents=True)
+    (d_v21 / "code/prepare_and_eval/split_manifest.json").write_bytes(sm_bytes)
+    d_v23 = _write_run(
+        runs_root, "p", "r17_v23_cand",
+        manifest={
+            "data_hash": "a" * 64,
+            "split_manifest_hash": sm_sha,
+            "split_manifest_sha256": sm_sha,
+            "split_manifest_present": True,
+        },
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0.0, "y_pred": 0.2}],
+    )
+    (d_v23 / "code/prepare_and_eval").mkdir(parents=True)
+    (d_v23 / "code/prepare_and_eval/split_manifest.json").write_bytes(sm_bytes)
+    compat_res = build_error_diff_table("p", "r17_v23_cand", "r17_v21_base", split="val")
+    _req(len(compat_res["improvements"]) == 1, f"v2.1 vs v2.3 diff failed: {compat_res}")
+    d_alt = _write_run(
+        runs_root, "p", "r17_alt_split",
+        manifest={"data_hash": "a" * 64},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0.0, "y_pred": 0.2}],
+    )
+    (d_alt / "code/prepare_and_eval").mkdir(parents=True)
+    (d_alt / "code/prepare_and_eval/split_manifest.json").write_bytes(sm_alt)
+    d_alt2 = _write_run(
+        runs_root, "p", "r17_alt_split2",
+        manifest={"data_hash": "a" * 64},
+        rows=[{"sample_id": "s", "split": "val", "smiles": "C", "y_true": 0.0, "y_pred": 0.5}],
+    )
+    (d_alt2 / "code/prepare_and_eval").mkdir(parents=True)
+    (d_alt2 / "code/prepare_and_eval/split_manifest.json").write_bytes(sm_bytes)
+    with pytest.raises(GuardError, match="INVALID_ERROR_RECEIPT"):
+        build_error_diff_table("p", "r17_alt_split", "r17_alt_split2", split="val")
 
     # R5 P2-2: C1 Unicode control characters U+0080..U+009F rejected
     from expkit._strict_io import validate_single_name
@@ -710,7 +781,13 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
 
     # P2-02: HTML & Markdown image injection escaped in diff table
     val_ok_b = [
-        {"sample_id": "V1", "split": "val", "smiles": "C", "y_true": 1.0, "y_pred": 1.0}
+        {
+            "sample_id": "V1",
+            "split": "val",
+            "smiles": "![img](https://evil)<b>X</b>",
+            "y_true": 1.0,
+            "y_pred": 1.0,
+        }
     ]
     val_ok_c = [
         {
@@ -1856,40 +1933,46 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
         ),
         "benign runtime.host/seed should still match",
     )
-    # R7 P1-2: deeply nested YAML/JSON keys (train.optimizer.device, train.train.device)
-    # MUST NOT collapse, while direct train.device still collapses
+    # R7 P1-2, R8 P1-2/P2-1: v2.3 strict ablation normalizer preserves nested YAML/JSON keys,
+    # YAML block-scalar chomping ('end' vs 'end\n'), quoted '#' before direct train.device,
+    # and bool vs string YAML keys
+    from expkit._strict_io import normalize_yaml_text_cfg
+
     _req(
-        compute_hyp_fingerprint("d", b"train:\n  optimizer:\n    device: cuda\n")
-        != compute_hyp_fingerprint("d", b"train:\n  optimizer:\n    device: cpu\n"),
-        "YAML nested train.optimizer.device was collapsed",
+        normalize_yaml_text_cfg("train:\n  optimizer:\n    device: cuda\n", _benign)
+        != normalize_yaml_text_cfg("train:\n  optimizer:\n    device: cpu\n", _benign),
+        "ablation YAML nested train.optimizer.device was collapsed",
     )
     _req(
-        compute_hyp_fingerprint("d", b"train:\n  train:\n    device: cuda\n")
-        != compute_hyp_fingerprint("d", b"train:\n  train:\n    device: cpu\n"),
-        "YAML nested train.train.device was collapsed",
+        normalize_yaml_text_cfg("train:\n  train:\n    device: cuda\n", _benign)
+        != normalize_yaml_text_cfg("train:\n  train:\n    device: cpu\n", _benign),
+        "ablation YAML nested train.train.device was collapsed",
     )
     _req(
-        compute_hyp_fingerprint("d", json.dumps({"train": {"train": {"device": "cuda"}}}))
-        != compute_hyp_fingerprint("d", json.dumps({"train": {"train": {"device": "cpu"}}})),
-        "JSON nested train.train.device was collapsed",
+        canonicalize_cfg_bytes({"train": {"train": {"device": "cuda"}}}, _benign)
+        != canonicalize_cfg_bytes({"train": {"train": {"device": "cpu"}}}, _benign),
+        "ablation JSON nested train.train.device was collapsed",
     )
     _req(
-        compute_hyp_fingerprint("d", b"train:\n  device: cuda\n  epochs: 10\n")
-        == compute_hyp_fingerprint("d", b"train:\n  device: cpu\n  epochs: 10\n"),
-        "direct train.device leaf should still collapse",
+        normalize_yaml_text_cfg("train:\n  device: cuda\n  epochs: 10\n", _benign)
+        == normalize_yaml_text_cfg("train:\n  device: cpu\n  epochs: 10\n", _benign),
+        "ablation direct train.device leaf should still collapse",
     )
-    # R8 P1-2 & P2-1: YAML block-scalar chomping ('end' vs 'end\n') MUST NOT collapse,
-    # and quoted '#' inside a flow mapping MUST NOT break normalization of later train.device
     _req(
-        compute_hyp_fingerprint("d", b"recipe: |\n  end")
-        != compute_hyp_fingerprint("d", b"recipe: |\n  end\n"),
-        "YAML block-scalar trailing newline difference was collapsed",
+        normalize_yaml_text_cfg("recipe: |\n  end", _benign)
+        != normalize_yaml_text_cfg("recipe: |\n  end\n", _benign),
+        "ablation YAML block-scalar trailing newline difference was collapsed",
     )
-    q_cpu = b'metadata: {note: "x # harmless"}\ntrain:\n  device: cpu\n'
-    q_cuda = b'metadata: {note: "x # harmless"}\ntrain:\n  device: cuda\n'
+    q_cpu = 'metadata: {note: "x # harmless"}\ntrain:\n  device: cpu\n'
+    q_cuda = 'metadata: {note: "x # harmless"}\ntrain:\n  device: cuda\n'
     _req(
-        compute_hyp_fingerprint("d", q_cpu) == compute_hyp_fingerprint("d", q_cuda),
-        "quoted '#' broke benign train.device normalization",
+        normalize_yaml_text_cfg(q_cpu, _benign) == normalize_yaml_text_cfg(q_cuda, _benign),
+        "ablation quoted '#' broke benign train.device normalization",
+    )
+    _req(
+        normalize_yaml_text_cfg("a: {true: 9}\n", _benign)
+        != normalize_yaml_text_cfg('a: {"true": 9}\n', _benign),
+        "ablation YAML bool key collided with string key",
     )
     if not IS_WINDOWS:
         from expkit.ledger import _normalize_ablation_text_cfg
@@ -1900,8 +1983,7 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
             "ablation normalizer collapsed block-scalar trailing newline",
         )
         _req(
-            _normalize_ablation_text_cfg(q_cpu.decode())
-            == _normalize_ablation_text_cfg(q_cuda.decode()),
+            _normalize_ablation_text_cfg(q_cpu) == _normalize_ablation_text_cfg(q_cuda),
             "ablation normalizer failed on quoted '#' before train.device",
         )
     # R9 P1-3 & R10 P1-2: exact v2.1/v2.2 JSON hyp_fingerprint backward compatibility
@@ -1967,6 +2049,13 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
         compute_hyp_fingerprint("diff-sig", bom_multi)
         == hashlib.sha256(b"diff-sig\0" + bom_multi_norm).hexdigest()[:16],
         "v2.1 multiline UTF-8 BOM CRLF hyp_fingerprint backward compatibility broken",
+    )
+    # R17 P1-1: exact v2.1/v2.2 compatibility for ordinary YAML configs (7cf3dbe208439e14)
+    legacy_yaml = b"lr: 0.1\nseed: 7\nmodel:\n  width: 64\n"
+    _req(
+        compute_hyp_fingerprint("diff-sig", legacy_yaml)
+        == hashlib.sha256(b"diff-sig\0" + b"lr: 0.1\nmodel:\n  width: 64").hexdigest()[:16],
+        "v2.1 legacy YAML hyp_fingerprint backward compatibility broken",
     )
     # R10 P2-1: YAML bool key {true: 9} MUST NOT collide with string key {"true": 9}
     _req(

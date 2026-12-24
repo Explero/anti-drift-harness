@@ -1,15 +1,18 @@
 """Read-only diagnostic diff tables and decision-tree error slice discovery (v2.3)."""
 
+import hashlib
 import html
 import math
 import statistics
 from collections.abc import Sequence
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
 
 from ._strict_io import (
     FINAL_SPLITS,
     load_validated_diag_run,
+    read_bytes_no_symlink,
     validate_single_name,
 )
 from .v1_guards import GuardError, check_id_sets
@@ -23,6 +26,12 @@ from .v2_memory import (
 )
 
 _ALLOWED_DIFF_SPLITS = frozenset({"dev-diag", "val"})
+_DIFF_PROV_KEYS = (
+    "data_hash",
+    "split_manifest_hash",
+    "split_manifest_sha256",
+    "split_manifest_present",
+)
 
 
 def _escape_md_cell(value: object) -> str:
@@ -33,13 +42,48 @@ def _escape_md_cell(value: object) -> str:
     return text.replace("`", r"\`")
 
 
+def _norm_prov_val(val: object) -> object:
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) == 64 and all(c in "0123456789abcdefABCDEF" for c in s):
+            return s.lower()
+        return s
+    return val
+
+
+def _provenance_sig(run_dir: Path, manifest: dict) -> dict[str, object]:
+    raw_sha = manifest.get("split_manifest_sha256")
+    if isinstance(raw_sha, str) and raw_sha.strip():
+        split_sha: str | None = raw_sha.strip().lower()
+    else:
+        rel = "prepare_and_eval/split_manifest.json"
+        digests = []
+        for path in (run_dir / "code" / rel, run_dir / rel):
+            if path.is_file():
+                raw, _ = read_bytes_no_symlink(
+                    path, stop_at=run_dir, label=str(path), require_single_link=True
+                )
+                digests.append(hashlib.sha256(raw).hexdigest())
+        if len(set(digests)) > 1:
+            _fail("INVALID_ERROR_RECEIPT", "conflicting split_manifest.json digests in run_dir")
+        split_sha = digests[0] if digests else None
+    present = manifest.get("split_manifest_present", split_sha is not None)
+    return {
+        "data_hash": _norm_prov_val(manifest.get("data_hash")),
+        "split_manifest_hash": _norm_prov_val(manifest.get("split_manifest_hash")),
+        "split_manifest_sha256": split_sha,
+        "split_manifest_present": present,
+    }
+
+
 def _load_validated_split(
     runs, project: str, cfg, run_id: str, split: str
-) -> tuple[dict[str, dict], str]:
+) -> tuple[dict[str, dict], str, dict[str, object]]:
     run_dir, manifest, dev_allowed, val_allowed, test_ids = load_validated_diag_run(
         runs.parent, project, run_id, cfg
     )
     eval_ver = manifest.get("eval_version", cfg.get("eval_version", TAGGER_VERSION))
+    prov = _provenance_sig(run_dir, manifest)
 
     rows = load_predictions(run_dir, manifest.get("python"))
     for row in rows:
@@ -82,10 +126,12 @@ def _load_validated_split(
             _fail("MALFORMED_PREDS", f"non-finite prediction values for sample_id {sid!r}")
         row["sample_id"] = sid
         by_id[sid] = row
-    return by_id, eval_ver
+    return by_id, eval_ver, prov
 
 
-def _to_finite_num(val: Fraction) -> float | Decimal:
+def _to_finite_num(val: Fraction) -> int | float | Decimal:
+    if val.denominator == 1 and abs(val.numerator) >= (1 << 53):
+        return val.numerator
     try:
         as_float = float(val)
     except OverflowError:
@@ -93,6 +139,13 @@ def _to_finite_num(val: Fraction) -> float | Decimal:
     if math.isfinite(as_float):
         return as_float
     return Decimal(val.numerator) / Decimal(val.denominator)
+
+
+def _fmt_cell(val: float | Decimal, *, signed: bool = False) -> str:
+    spec = "+.4g" if signed else ".4g"
+    if isinstance(val, int) and abs(val) >= (1 << 53):
+        return format(Decimal(val), spec)
+    return format(val, spec)
 
 
 def _render_diff_table(title: str, items: Sequence[dict]) -> list[str]:
@@ -111,12 +164,12 @@ def _render_diff_table(title: str, items: Sequence[dict]) -> list[str]:
                 [
                     _escape_md_cell(item["sample_id"]),
                     _escape_md_cell(item.get("smiles") or "-"),
-                    f"{item['y_true']:.4g}",
-                    f"{item['y_old']:.4g}",
-                    f"{item['y_new']:.4g}",
-                    f"{item['err_old']:.4g}",
-                    f"{item['err_new']:.4g}",
-                    f"{item['delta_err']:+.4g}",
+                    _fmt_cell(item["y_true"]),
+                    _fmt_cell(item["y_old"]),
+                    _fmt_cell(item["y_new"]),
+                    _fmt_cell(item["err_old"]),
+                    _fmt_cell(item["err_new"]),
+                    _fmt_cell(item["delta_err"], signed=True),
                 ]
             )
             + " |"
@@ -149,10 +202,16 @@ def build_error_diff_table(
     except ValueError as error:
         _fail("MALFORMED_PREDS", str(error))
     runs, records, cfg, *_ = _state(project, runs_root, records_root)
-    new_rows, new_ver = _load_validated_split(runs, project, cfg, run_id, split_norm)
-    old_rows, old_ver = _load_validated_split(runs, project, cfg, compare_to, split_norm)
+    new_rows, new_ver, new_prov = _load_validated_split(runs, project, cfg, run_id, split_norm)
+    old_rows, old_ver, old_prov = _load_validated_split(runs, project, cfg, compare_to, split_norm)
     if new_ver != old_ver:
         _fail("INVALID_ERROR_RECEIPT", "evaluation versions differ")
+    for pkey in _DIFF_PROV_KEYS:
+        if new_prov[pkey] != old_prov[pkey]:
+            _fail(
+                "INVALID_ERROR_RECEIPT",
+                f"provenance mismatch on {pkey}: {old_prov[pkey]!r} vs {new_prov[pkey]!r}",
+            )
     if set(new_rows) != set(old_rows):
         missing_in_new = sorted(set(old_rows) - set(new_rows))[:5]
         extra_in_new = sorted(set(new_rows) - set(old_rows))[:5]
@@ -166,6 +225,17 @@ def build_error_diff_table(
     for sid in sorted(new_rows):
         cur = new_rows[sid]
         prev = old_rows[sid]
+        old_sm = prev.get("smiles")
+        new_sm = cur.get("smiles")
+        if (
+            old_sm is not None
+            and new_sm is not None
+            and str(old_sm).strip() != str(new_sm).strip()
+        ):
+            _fail(
+                "MALFORMED_PREDS",
+                f"smiles mismatch for sample_id {sid!r}: {old_sm!r} vs {new_sm!r}",
+            )
         raw_yt_new = cur["y_true"]
         raw_yt_old = prev["y_true"]
         f_yt_new = Fraction(raw_yt_new)

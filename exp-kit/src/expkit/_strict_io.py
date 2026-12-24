@@ -9,7 +9,6 @@ import os
 import re
 import stat
 import subprocess
-import tomllib
 import unicodedata
 from pathlib import Path
 
@@ -678,30 +677,6 @@ def strip_benign_cfg(obj, ignored_keys: frozenset[str], *, depth: int = 0):
     return obj
 
 
-def _strip_legacy_v2_cfg(obj, ignored_keys: frozenset[str], *, depth: int = 0):
-    """Exact v2.1/v2.2 novelty-gate cleaner (depth 0 root and depth 1 train/runtime)."""
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if depth in (0, 1) and isinstance(k, str) and k in ignored_keys:
-                continue
-            child_depth = (
-                1
-                if (
-                    depth == 0
-                    and isinstance(k, str)
-                    and k in ("train", "runtime")
-                    and isinstance(v, dict)
-                )
-                else 2
-            )
-            out[k] = _strip_legacy_v2_cfg(v, ignored_keys, depth=child_depth)
-        return out
-    if isinstance(obj, list):
-        return [_strip_legacy_v2_cfg(x, ignored_keys, depth=2) for x in obj]
-    return obj
-
-
 def _canon_cfg_val(obj):
     if obj is None:
         return ["null"]
@@ -812,58 +787,3 @@ def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
     except (ImportError, ValueError):
         return _normalize_yaml_text_fallback(text, ignored_keys)
     return canonicalize_cfg_bytes(parsed, ignored_keys)
-
-
-def _all_dict_keys_str(obj) -> bool:
-    if isinstance(obj, dict):
-        return all(isinstance(k, str) and _all_dict_keys_str(v) for k, v in obj.items())
-    if isinstance(obj, list):
-        return all(_all_dict_keys_str(x) for x in obj)
-    return True
-
-
-def encode_v2_compat_cfg(obj, ignored_keys: frozenset[str]) -> bytes:
-    """Encode cleaned config identically to v2.1 JSON canonical form when JSON-representable."""
-    cleaned = _strip_legacy_v2_cfg(obj, ignored_keys, depth=0)
-    if _all_dict_keys_str(cleaned):
-        try:
-            return json.dumps(cleaned, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        except (TypeError, ValueError):
-            pass
-    return json.dumps(_canon_cfg_val(cleaned), separators=(",", ":")).encode("utf-8")
-
-
-def _normalize_v21_legacy_text(raw: str, ignored_keys: frozenset[str]) -> bytes:
-    """Exact v2.1/v2.2 line-based fallback (preserves legacy fingerprints for BOM configs)."""
-    sec, out = "", []
-    for ln in raw.splitlines():
-        m = re.match(r"^(\w+)\s*:\s*$", ln)
-        sec = m[1] if m else (sec if ln[:1].isspace() else "")
-        km = re.match(r"^(\s*)(\w+)\s*:", ln)
-        if not (km and km[2] in ignored_keys and (not km[1] or sec in ("train", "runtime"))):
-            out.append(ln)
-    return "\n".join(out).encode("utf-8")
-
-
-def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[str]) -> bytes:
-    if isinstance(config_bytes, bytes):
-        try:
-            raw = config_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            return config_bytes
-    else:
-        raw = str(config_bytes)
-    try:
-        return encode_v2_compat_cfg(json.loads(raw), ignored_keys)
-    except (ValueError, TypeError):
-        pass
-    try:
-        return encode_v2_compat_cfg(tomllib.loads(raw), ignored_keys)
-    except (ValueError, TypeError):
-        pass
-    if raw.startswith("\ufeff"):
-        return _normalize_v21_legacy_text(raw, ignored_keys)
-    try:
-        return encode_v2_compat_cfg(parse_yaml_strict(raw), ignored_keys)
-    except (ImportError, ValueError):
-        return _normalize_yaml_text_fallback(raw, ignored_keys)
