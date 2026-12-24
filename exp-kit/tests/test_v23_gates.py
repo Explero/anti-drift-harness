@@ -768,8 +768,8 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
     (d_arc_a / "code/locked/data.sha256").write_bytes(b"frozen-list-B")
     with pytest.raises(GuardError, match="INVALID_ERROR_RECEIPT"):
         build_error_diff_table("p", "r18_arc_a", "r18_dm_old", split="val")
-    # R19 P1: non-64-hex / null data_manifest_sha256 and non-object / stripped contract.json
-    for bad_dm, suffix in (("garbage", "nonhex"), (None, "null")):
+    # R19/R20 P1: non-64-hex / padded / null data_manifest_sha256 & bad archived contract.json
+    for bad_dm, suffix in (("garbage", "nonhex"), (None, "null"), (f" {dm_sha_a}\n", "padded")):
         _write_run(
             runs_root, "p", f"r19_{suffix}_old",
             manifest={"data_hash": "a" * 64, "data_manifest_sha256": bad_dm},

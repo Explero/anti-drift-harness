@@ -102,9 +102,9 @@ def _provenance_sig(run_dir: Path, manifest: dict) -> dict[str, object]:
 
     if "data_manifest_sha256" in manifest:
         raw_dm = manifest["data_manifest_sha256"]
-        if not isinstance(raw_dm, str) or not _is_hex64(raw_dm.strip()):
+        if not isinstance(raw_dm, str) or not _is_hex64(raw_dm):
             _fail("INVALID_ERROR_RECEIPT", "invalid data_manifest_sha256 in manifest")
-        mf_dm_sha: str | None = raw_dm.strip().lower()
+        mf_dm_sha: str | None = raw_dm.lower()
     else:
         mf_dm_sha = None
     dm_sha = mf_dm_sha
