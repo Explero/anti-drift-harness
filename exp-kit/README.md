@@ -41,4 +41,12 @@ Training code may write `final_metrics.json` as a JSON object of finite numeric 
 
 Build or refresh a project ledger with `expkit ledger build --project demo`. The command reads runs from `EXPKIT_RUNS_ROOT` (default `~/.local/share/expkit/runs`) and writes `ledger.jsonl` and `00-实验记录.md` under `EXPKIT_RECORDS_ROOT` (default `~/.local/share/expkit/records`). The records root is initialized as a Git repository when needed.
 
-Record a human research decision with `expkit verdict RUN_ID keep|discard --project demo --reason "..."`. Decisions append to `verdicts.jsonl`; discards also append to `DEAD_ENDS.md`. Configure `primary_metric`, `higher_is_better`, `delta`, and `baseline_runs` in the generated `project.toml`. The ledger reports effective verdicts and simplicity suggestions based on metric change, code diff, and peak memory. When the run and every available baseline provide `peak_gpu_mem_mb`, GPU memory is used for the simplicity check. Otherwise the manifest's peak RSS is used.
+Record a human research decision with `expkit verdict RUN_ID keep|discard --project demo --reason "..."`. Decisions append to `verdicts.jsonl`; discards also append to `DEAD_ENDS.md`. Pass `--reset-worktree <path>` on `discard` to safely remove a verified secondary worktree for the discarded branch after logging. On `keep`, `expkit` enforces pre-registered `target_slices` (comparing `slice_metrics.json` against `--baseline-run` or `baseline_runs`), optional Stage-4 leave-one-out ablation (`--ablation-json <path>`), and optional `--strict-simplicity` rejection when flagged `suggest_discard`.
+
+Inspect Top-K regressions and improvements on `dev-diag` or `val` (enforcing `FINAL_TEST_FORBIDDEN` without altering `error_receipts` or `CASE_TARGETING_FORBIDDEN`):
+
+```sh
+expkit inspect-errors <run_id> --project demo --compare-to <base_id> --diff-table --top-k 5
+```
+
+Configure `primary_metric`, `higher_is_better`, `delta`, and `baseline_runs` in the generated `project.toml`. Pass `--with-chem-templates` to `expkit init-project` to also scaffold `prepare_and_eval/r2_sanity_gates.py` (Y-Scrambling + Overfit N=32 + Floor baseline + Tanimoto split guard) and `prepare_and_eval/VAULT_HOLDOUT.md` (`chmod 700` vault + Apptainer read-only mount runbook).

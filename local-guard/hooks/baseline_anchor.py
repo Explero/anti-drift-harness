@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,9 +16,12 @@ from pathlib import Path
 
 PROTECTED_KEYS = (
     "claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha",
+    "target_slices", "data_manifest",
     "locked", "frozen_paths", "core_paths", "smoke_cmd", "require_signed_tag",
 )
 BASELINE_TAG_RE = re.compile(r"^baseline/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$")
 
 
 def _git(repo: Path, *args: str) -> tuple[int, str, str]:
@@ -39,6 +44,7 @@ def _fail(code: str, msg: str, tag: str | None = None, commit: str | None = None
         "ok": False, "status": code, "tag": tag, "commit": commit,
         "anchor_line": f"Anchor: {tag or 'NONE'} ({code})", "core_e2e_goal": None,
         "domain_redlines": None, "frozen_paths": [], "core_paths": [], "effort_warning": None,
+        "data_manifest_checked": 0,
         "probe": "fail" if code == "BASELINE_PROBE_FAILED" else "none", "error": f"{code}: {msg}",
     }
     res.update(extra)
@@ -246,8 +252,177 @@ def _run_smoke_cmd(cmd: str, cwd: Path, timeout: int = 15) -> tuple[int, str]:
     return proc.returncode, msg
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _safe_manifest_entry_path(raw: object) -> tuple[str | None, str | None]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "manifest entry path must be a non-empty string"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None, f"manifest entry path contains control character: {raw!r}"
+    if raw != raw.strip():
+        return None, f"manifest entry path has leading/trailing whitespace: {raw!r}"
+    norm = raw.replace("\\", "/")
+    if norm.startswith(("/", "-")) or norm.endswith("/"):
+        return None, f"manifest entry path is unsafe: {raw!r}"
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or "//" in norm or ":" in norm.split("/", 1)[0]:
+        return None, f"manifest entry path is unsafe: {raw!r}"
+    p = Path(norm)
+    if p.is_absolute() or any(part in {"", ".", ".."} for part in p.parts):
+        return None, f"manifest entry path is unsafe: {raw!r}"
+    return norm, None
+
+
+def _parse_data_manifest(raw_bytes: bytes, manifest_rel: str) -> tuple[list[tuple[str, str]], str | None, str | None]:
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return [], "BASELINE_CONTRACT_DRIFT", f"data_manifest '{manifest_rel}' is not valid UTF-8: {exc}"
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    if manifest_rel.lower().endswith(".json"):
+        obj, err = _parse_json_obj(text, manifest_rel)
+        if err or obj is None:
+            return [], "BASELINE_CONTRACT_DRIFT", err or "invalid JSON data_manifest"
+        if set(obj.keys()) == {"files"} and isinstance(obj["files"], list):
+            for idx, item in enumerate(obj["files"]):
+                if not isinstance(item, dict) or set(item.keys()) != {"path", "sha256"}:
+                    return [], "BASELINE_CONTRACT_DRIFT", f"data_manifest files[{idx}] must have exact keys path and sha256"
+                norm, perr = _safe_manifest_entry_path(item["path"])
+                if perr or norm is None:
+                    return [], "DATA_MANIFEST_UNSAFE_PATH", perr or "unsafe manifest path"
+                digest = item["sha256"]
+                if not isinstance(digest, str) or not HEX64_RE.fullmatch(digest):
+                    return [], "BASELINE_CONTRACT_DRIFT", f"invalid sha256 digest for {norm}"
+                if norm in seen:
+                    return [], "BASELINE_CONTRACT_DRIFT", f"duplicate path in data_manifest: {norm}"
+                seen.add(norm)
+                entries.append((norm, digest.lower()))
+        else:
+            for raw_path, digest in obj.items():
+                norm, perr = _safe_manifest_entry_path(raw_path)
+                if perr or norm is None:
+                    return [], "DATA_MANIFEST_UNSAFE_PATH", perr or "unsafe manifest path"
+                if not isinstance(digest, str) or not HEX64_RE.fullmatch(digest):
+                    return [], "BASELINE_CONTRACT_DRIFT", f"invalid sha256 digest for {norm}"
+                if norm in seen:
+                    return [], "BASELINE_CONTRACT_DRIFT", f"duplicate path in data_manifest: {norm}"
+                seen.add(norm)
+                entries.append((norm, digest.lower()))
+    else:
+        for line_no, raw_line in enumerate(text.split("\n"), start=1):
+            if raw_line.endswith("\r"):
+                raw_line = raw_line[:-1]
+            if "\r" in raw_line:
+                return [], "BASELINE_CONTRACT_DRIFT", f"bare CR in data_manifest line {line_no}"
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = SHA256SUM_LINE_RE.fullmatch(raw_line)
+            if not m:
+                return [], "BASELINE_CONTRACT_DRIFT", f"malformed sha256sum line {line_no} in {manifest_rel}"
+            digest, raw_path = m.group(1).lower(), m.group(2)
+            norm, perr = _safe_manifest_entry_path(raw_path)
+            if perr or norm is None:
+                return [], "DATA_MANIFEST_UNSAFE_PATH", perr or "unsafe manifest path"
+            if norm in seen:
+                return [], "BASELINE_CONTRACT_DRIFT", f"duplicate path in data_manifest: {norm}"
+            seen.add(norm)
+            entries.append((norm, digest))
+    if not entries:
+        return [], "BASELINE_CONTRACT_DRIFT", f"data_manifest '{manifest_rel}' must declare at least one file"
+    return entries, None, None
+
+
+def _sha256_file_bytes(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_data_manifest(
+    repo: Path, sha: str, raw_manifest: object, frozen: list[str], data_root: str | Path | None = None
+) -> tuple[int, str | None, str | None]:
+    dm_list, dm_err = _safe_rel_paths([raw_manifest], "data_manifest")
+    if dm_err or not dm_list:
+        return 0, "BASELINE_CONTRACT_DRIFT", dm_err or "invalid data_manifest path"
+    dm_rel = dm_list[0].rstrip("/")
+    if not dm_rel or dm_rel.lower() == "contract.json":
+        return 0, "BASELINE_CONTRACT_DRIFT", f"invalid data_manifest path '{raw_manifest}'"
+    non_contract = [p.rstrip("/") for p in frozen if p.rstrip("/").lower() != "contract.json"]
+    if not any(dm_rel == px or dm_rel.startswith(px + "/") for px in non_contract):
+        return 0, "BASELINE_CONTRACT_DRIFT", f"data_manifest '{dm_rel}' must be covered by frozen_paths"
+    cur_dm = repo
+    for part in Path(dm_rel).parts:
+        cur_dm = cur_dm / part
+        if _is_link_or_reparse(cur_dm):
+            return 0, "DATA_MANIFEST_UNSAFE_PATH", f"symlink/reparse point disallowed for data_manifest '{dm_rel}'"
+    rc_blob, blob_bytes, blob_err = _git_bytes(repo, "show", f"{sha}:{dm_rel}")
+    if rc_blob != 0:
+        return 0, "BASELINE_CONTRACT_DRIFT", f"data_manifest '{dm_rel}' missing in baseline tag: {blob_err.decode('utf-8', 'replace')}"
+    entries, p_code, p_err = _parse_data_manifest(blob_bytes, dm_rel)
+    if p_code:
+        return 0, p_code, p_err
+
+    env_root = os.environ.get("BASELINE_DATA_ROOT")
+    chosen_root = data_root if data_root is not None else (env_root if env_root else repo)
+    root_path = Path(chosen_root)
+    if not root_path.exists() or not root_path.is_dir():
+        return 0, "DATA_MANIFEST_MISSING", f"data_root does not exist or is not a directory: {chosen_root}"
+    root_resolved = root_path.resolve()
+
+    for rel, expected_sha in entries:
+        cur = root_resolved
+        for part in Path(rel).parts:
+            cur = cur / part
+            if _is_link_or_reparse(cur):
+                return 0, "DATA_MANIFEST_UNSAFE_PATH", f"symlink/reparse point disallowed in data_manifest path: {rel}"
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return 0, "DATA_MANIFEST_MISSING", f"data_manifest file missing: {rel}"
+        except OSError as exc:
+            return 0, "DATA_MANIFEST_MISSING", f"cannot stat data_manifest file {rel}: {exc}"
+        if not stat.S_ISREG(st.st_mode):
+            return 0, "DATA_MANIFEST_MISSING", f"data_manifest entry is not a regular file: {rel}"
+        try:
+            resolved = cur.resolve()
+        except OSError as exc:
+            return 0, "DATA_MANIFEST_UNSAFE_PATH", f"cannot resolve data_manifest file {rel}: {exc}"
+        if not resolved.is_relative_to(root_resolved):
+            return 0, "DATA_MANIFEST_UNSAFE_PATH", f"data_manifest path escapes root: {rel}"
+        try:
+            actual_sha = _sha256_file_bytes(resolved)
+        except OSError as exc:
+            return 0, "DATA_MANIFEST_MISSING", f"cannot read data_manifest file {rel}: {exc}"
+        if actual_sha != expected_sha:
+            return 0, "DATA_MANIFEST_MISMATCH", f"sha256 mismatch for {rel}: expected {expected_sha[:12]}, got {actual_sha[:12]}"
+    return len(entries), None, None
+
+
 def verify_baseline_anchor(
-    repo_dir: str | Path, tag: str | None = None, run_smoke: bool = True, require_signed: bool = False
+    repo_dir: str | Path,
+    tag: str | None = None,
+    run_smoke: bool = True,
+    require_signed: bool = False,
+    data_root: str | Path | None = None,
 ) -> dict:
     repo = Path(repo_dir).resolve()
     if _git(repo, "rev-parse", "--is-inside-work-tree")[:2] != (0, "true"):
@@ -292,7 +467,8 @@ def verify_baseline_anchor(
         return {
             "ok": True, "status": "EXPLORATION", "tag": None, "commit": None,
             "anchor_line": "Anchor: NONE (exploration)", "core_e2e_goal": None, "domain_redlines": None,
-            "frozen_paths": [], "core_paths": [], "effort_warning": None, "probe": "none", "error": None,
+            "frozen_paths": [], "core_paths": [], "effort_warning": None,
+            "data_manifest_checked": 0, "probe": "none", "error": None,
         }
 
     full_ref = f"refs/tags/{active_tag}"
@@ -352,10 +528,17 @@ def verify_baseline_anchor(
         if drift_err:
             return _fail("BASELINE_DRIFT", drift_err, active_tag, sha)
 
+    dm_count = 0
+    if "data_manifest" in tag_c:
+        dm_count, dm_code, dm_err = _verify_data_manifest(repo, sha, tag_c["data_manifest"], frozen, data_root=data_root)
+        if dm_code:
+            return _fail(dm_code, dm_err or "data_manifest verification failed", active_tag, sha)
+
     meta = {
         "core_e2e_goal": tag_c.get("core_e2e_goal"), "domain_redlines": tag_c.get("domain_redlines"),
         "frozen_paths": frozen, "core_paths": core_paths,
         "effort_warning": _core_effort_warning(repo, sha, active_tag, core_paths),
+        "data_manifest_checked": dm_count,
     }
     smoke_cmd = tag_c.get("smoke_cmd")
     if not isinstance(smoke_cmd, str) or not smoke_cmd.strip():
@@ -367,7 +550,12 @@ def verify_baseline_anchor(
         if src != 0:
             return _fail("BASELINE_PROBE_FAILED", f"smoke_cmd failed (rc={src}): {smsg}", active_tag, sha, **meta)
         probe = "pass"
-    return {"ok": True, "status": "PASS", "tag": active_tag, "commit": sha, "anchor_line": f"Anchor: {active_tag}@{sha[:7]} | frozen=ok | probe={probe}", "probe": probe, "error": None, **meta}
+    data_sfx = f" | data=ok({dm_count})" if dm_count > 0 else ""
+    return {
+        "ok": True, "status": "PASS", "tag": active_tag, "commit": sha,
+        "anchor_line": f"Anchor: {active_tag}@{sha[:7]} | frozen=ok | probe={probe}{data_sfx}",
+        "probe": probe, "error": None, **meta,
+    }
 
 
 def main() -> int:
@@ -376,11 +564,15 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo", default=".")
     ap.add_argument("--tag", default=None)
+    ap.add_argument("--data-root", default=None)
     ap.add_argument("--no-smoke", action="store_true")
     ap.add_argument("--require-signed", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
-    res = verify_baseline_anchor(args.repo, tag=args.tag, run_smoke=not args.no_smoke, require_signed=args.require_signed)
+    res = verify_baseline_anchor(
+        args.repo, tag=args.tag, run_smoke=not args.no_smoke,
+        require_signed=args.require_signed, data_root=args.data_root,
+    )
     print(json.dumps(res, ensure_ascii=False) if args.json else (res["anchor_line"] if res["ok"] else res["error"]), file=sys.stdout if (args.json or res["ok"]) else sys.stderr)
     return 0 if res["ok"] else 1
 

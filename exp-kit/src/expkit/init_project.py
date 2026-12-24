@@ -8,7 +8,7 @@ from .common import DEFAULT_RECORDS_ROOT, ensure_records_repo
 from .hooks import install_hooks
 
 
-def init_project(name, repo):
+def init_project(name, repo, *, with_chem_templates=False):
     if os.getenv("EXPKIT_AGENT") == "1":
         raise RuntimeError("init-project is unavailable to agents")
     repo = Path(repo).resolve()
@@ -21,10 +21,15 @@ def init_project(name, repo):
         raise RuntimeError(f"records directory already exists: {records}")
     repo.mkdir(parents=True, exist_ok=True)
     for source in files("expkit").joinpath("templates").iterdir():
-        if source.name.startswith("records__"):
+        if not source.is_file() or source.name.startswith("records__"):
             continue
-        relative = source.name.replace("--", "/")
-        target = repo / relative.replace("--", "/")
+        source_name = source.name
+        if source_name.startswith("optional__"):
+            if not with_chem_templates:
+                continue
+            source_name = source_name.removeprefix("optional__")
+        relative = source_name.replace("--", "/")
+        target = repo / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(source.read_bytes().replace(b"{{NAME}}", name.encode()))
     (repo / "contract.json").write_text(

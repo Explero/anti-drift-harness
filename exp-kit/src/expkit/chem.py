@@ -1,6 +1,9 @@
+import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+
+from .v1_guards import GuardError
 
 _MAP_TAG = re.compile(r"\[[^\[\]]*:\d+\]")
 _MAP_SUFFIX = re.compile(r"(\[[^\[\]]*?):\d+(\])")
@@ -105,3 +108,159 @@ def evaluate_fixed_denominator[T](
         n_correct / n_expected,
         n_invalid / n_expected,
     )
+
+
+def _smiles_to_bitmask(smiles: str) -> int:
+    if not isinstance(smiles, str) or not smiles.strip():
+        raise GuardError("MALFORMED_SMILES", f"invalid SMILES: {smiles!r}")
+    try:
+        from rdkit import Chem
+        from rdkit.Chem import AllChem, rdFingerprintGenerator
+    except ImportError:
+        Chem = None
+        AllChem = None
+        rdFingerprintGenerator = None
+    if Chem is not None:
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            raise GuardError("MALFORMED_SMILES", f"RDKit failed to parse SMILES: {smiles!r}")
+        if hasattr(rdFingerprintGenerator, "GetMorganGenerator"):
+            gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+            fp = gen.GetFingerprint(mol)
+        else:
+            fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048)
+        mask = 0
+        for bit in fp.GetOnBits():
+            mask |= 1 << int(bit)
+        return mask
+    try:
+        from skfp.fingerprints import ECFPFingerprint
+    except ImportError as error:
+        raise GuardError(
+            "FINGERPRINT_BACKEND_MISSING",
+            "install rdkit or scikit-fingerprints, or pass precomputed fingerprints/fp_fn",
+        ) from error
+    arr = ECFPFingerprint(fp_size=2048, radius=2).transform([smiles])[0]
+    mask = 0
+    for idx, bit in enumerate(arr):
+        if int(bit):
+            mask |= 1 << idx
+    return mask
+
+
+def _coerce_fingerprint(value: object, expected_width: int | None) -> tuple[int, int | None]:
+    if isinstance(value, bool):
+        raise ValueError("fingerprint cannot be bool")  # noqa: TRY004
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError("integer fingerprint bitmask must be >= 0")
+        return value, expected_width
+    if isinstance(value, (set, frozenset)):
+        mask = 0
+        for bit in value:
+            if isinstance(bit, bool) or not isinstance(bit, int) or bit < 0:
+                raise ValueError(f"fingerprint bit index must be non-negative int: {bit!r}")
+            mask |= 1 << bit
+        return mask, expected_width
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError("unsupported fingerprint container type")  # noqa: TRY004
+    try:
+        seq = list(value)
+    except TypeError as error:
+        raise ValueError(f"unsupported fingerprint type: {type(value).__name__}") from error
+    if not seq:
+        raise ValueError("binary fingerprint sequence must not be empty")
+    width = len(seq)
+    if expected_width is not None and width != expected_width:
+        raise ValueError(f"fingerprint length mismatch: {width} != {expected_width}")
+    mask = 0
+    for idx, bit in enumerate(seq):
+        if isinstance(bit, bool):
+            active = bit
+        elif isinstance(bit, int) and bit in (0, 1):
+            active = bit == 1
+        else:
+            raise ValueError(f"binary fingerprint entry must be 0/1/bool, got {bit!r}")
+        if active:
+            mask |= 1 << idx
+    return mask, width
+
+
+def check_split_tanimoto_leakage(
+    train_items: Sequence[object],
+    eval_items: Sequence[object],
+    *,
+    max_tanimoto: float = 0.85,
+    fingerprints: Mapping[object, object] | None = None,
+    fp_fn: Callable[[object], object] | None = None,
+    train_ids: Sequence[object] | None = None,
+    eval_ids: Sequence[object] | None = None,
+) -> dict[str, object]:
+    if isinstance(max_tanimoto, bool) or not isinstance(max_tanimoto, (int, float)):
+        raise ValueError("max_tanimoto must be a finite float in (0, 1)")  # noqa: TRY004
+    threshold = float(max_tanimoto)
+    if not math.isfinite(threshold) or not 0.0 < threshold < 1.0:
+        raise ValueError("max_tanimoto must be a finite float in (0, 1)")
+    train_seq = list(train_items)
+    eval_seq = list(eval_items)
+    if not train_seq or not eval_seq:
+        raise ValueError("train_items and eval_items must both be non-empty")
+    t_ids = (
+        list(train_ids)
+        if train_ids is not None
+        else [f"train[{i}]" for i in range(len(train_seq))]
+    )
+    e_ids = (
+        list(eval_ids)
+        if eval_ids is not None
+        else [f"eval[{i}]" for i in range(len(eval_seq))]
+    )
+    if len(t_ids) != len(train_seq) or len(e_ids) != len(eval_seq):
+        raise ValueError("train_ids/eval_ids lengths must match train_items/eval_items")
+
+    def resolve_fp(item: object, width: int | None) -> tuple[int, int | None]:
+        if fingerprints is not None:
+            if item not in fingerprints:
+                raise ValueError(f"missing precomputed fingerprint for {item!r}")
+            raw = fingerprints[item]
+        elif fp_fn is not None:
+            raw = fp_fn(item)
+        elif isinstance(item, str):
+            return _smiles_to_bitmask(item), width
+        else:
+            raw = item
+        return _coerce_fingerprint(raw, width)
+
+    width: int | None = None
+    train_masks: list[int] = []
+    for item in train_seq:
+        mask, width = resolve_fp(item, width)
+        train_masks.append(mask)
+    eval_masks: list[int] = []
+    for item in eval_seq:
+        mask, width = resolve_fp(item, width)
+        eval_masks.append(mask)
+
+    max_sim = 0.0
+    offenders: list[tuple[float, object, object]] = []
+    for e_idx, e_mask in enumerate(eval_masks):
+        for t_idx, t_mask in enumerate(train_masks):
+            union = (e_mask | t_mask).bit_count()
+            sim = ((e_mask & t_mask).bit_count() / union) if union else 0.0
+            max_sim = max(max_sim, sim)
+            if sim > threshold:
+                offenders.append((sim, e_ids[e_idx], t_ids[t_idx]))
+    if offenders:
+        offenders.sort(key=lambda item: (-item[0], str(item[1]), str(item[2])))
+        top = ", ".join(f"{e}->{t} ({s:.3f})" for s, e, t in offenders[:5])
+        raise GuardError(
+            "SPLIT_TANIMOTO_LEAKAGE",
+            f"max observed Tanimoto {max_sim:.4f} > {threshold:.4f}; top pairs: {top}",
+        )
+    return {
+        "ok": True,
+        "max_observed_tanimoto": max_sim,
+        "n_train": len(train_masks),
+        "n_eval": len(eval_masks),
+        "threshold": threshold,
+    }

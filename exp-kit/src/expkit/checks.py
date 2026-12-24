@@ -4,8 +4,20 @@ import json
 import math
 import numbers
 import os
+import re
+import stat
 import statistics
 from collections.abc import Mapping
+from pathlib import Path
+
+from .chem import check_split_tanimoto_leakage
+from .v1_guards import GuardError
+
+__all__ = ["check_split_tanimoto_leakage"]
+
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$")
+_TARGET_SLICE_KEYS = frozenset({"name", "metric", "direction", "min_delta", "min_n"})
 
 _REDLINE_KEYS = {
     "field",
@@ -587,7 +599,17 @@ def assert_domain_bounds_and_baseline_parity(
     return True
 
 
-def compare_arms(baseline_runs, candidate_runs, *, min_seeds=3, z=2.0, variance_mode="stochastic"):
+def compare_arms(
+    baseline_runs,
+    candidate_runs,
+    *,
+    min_seeds=3,
+    z=2.0,
+    variance_mode="stochastic",
+    target_slices=None,
+    candidate_slice_metrics=None,
+    baseline_slice_metrics=None,
+):
     if isinstance(min_seeds, bool) or not isinstance(min_seeds, numbers.Integral) or min_seeds < 2:
         raise ValueError("min_seeds must be >= 2")
     z_value = _finite_number(z, "z")
@@ -649,11 +671,529 @@ def compare_arms(baseline_runs, candidate_runs, *, min_seeds=3, z=2.0, variance_
         verdict = "LOSS"
     else:
         verdict = "NOISE"
-    return {
+    result = {
         "verdict": verdict,
         "delta": delta,
         "se": se,
         "threshold": threshold,
         "mean_baseline": mean_base,
         "mean_candidate": mean_candidate,
+    }
+    if target_slices is not None:
+        result["slice_results"] = assert_target_slices_pass(
+            candidate_slice_metrics,
+            baseline_slice_metrics,
+            target_slices,
+            overall_passed=(verdict == "WIN"),
+        )
+    return result
+
+
+def validate_safe_relative_path(raw_path, field_name="path"):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"{field_name} must be a non-empty relative path string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        raise ValueError(f"{field_name} contains control characters: {raw_path!r}")
+    if raw_path != raw_path.strip():
+        raise ValueError(f"{field_name} must not have leading/trailing whitespace: {raw_path!r}")
+    norm = raw_path.replace("\\", "/")
+    if norm.startswith(("/", "-")) or norm.endswith("/"):
+        raise ValueError(f"{field_name} is unsafe: {raw_path!r}")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or "//" in norm or ":" in norm.split("/", 1)[0]:
+        raise ValueError(f"{field_name} is unsafe: {raw_path!r}")
+    parsed = Path(norm)
+    if parsed.is_absolute() or any(part in {"", ".", ".."} for part in parsed.parts):
+        raise ValueError(f"{field_name} is unsafe: {raw_path!r}")
+    return norm
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def verify_data_manifest(manifest_path, data_root):
+    mpath = Path(manifest_path)
+    if _is_link_or_reparse(mpath):
+        raise GuardError("DATA_MANIFEST_UNSAFE_PATH", f"manifest symlink disallowed: {mpath}")
+    if not mpath.is_file():
+        raise GuardError("DATA_MANIFEST_MISSING", f"manifest file missing: {mpath}")
+    rpath = Path(data_root)
+    if not rpath.exists() or not rpath.is_dir():
+        raise GuardError("DATA_MANIFEST_MISSING", f"data_root missing: {rpath}")
+    root_resolved = rpath.resolve()
+    try:
+        text = mpath.read_bytes().decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as error:
+        raise GuardError("DATA_MANIFEST_MISMATCH", f"cannot read manifest: {error}") from error
+
+    entries = []
+    seen = set()
+    if mpath.suffix.lower() == ".json":
+        try:
+            obj = json.loads(text)
+        except ValueError as error:
+            raise GuardError("DATA_MANIFEST_MISMATCH", f"invalid JSON manifest: {error}") from error
+        if not isinstance(obj, dict):
+            raise GuardError("DATA_MANIFEST_MISMATCH", "JSON manifest must be an object")
+        if set(obj.keys()) == {"files"} and isinstance(obj["files"], list):
+            raw_pairs = []
+            for idx, item in enumerate(obj["files"]):
+                if not isinstance(item, dict) or set(item.keys()) != {"path", "sha256"}:
+                    raise GuardError(
+                        "DATA_MANIFEST_MISMATCH",
+                        f"manifest files[{idx}] must have exact keys path and sha256",
+                    )
+                raw_pairs.append((item["path"], item["sha256"]))
+        else:
+            raw_pairs = list(obj.items())
+        for raw_rel, digest in raw_pairs:
+            try:
+                norm = validate_safe_relative_path(raw_rel, "manifest entry")
+            except ValueError as error:
+                raise GuardError("DATA_MANIFEST_UNSAFE_PATH", str(error)) from error
+            if not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest):
+                raise GuardError("DATA_MANIFEST_MISMATCH", f"invalid sha256 for {norm}")
+            if norm in seen:
+                raise GuardError("DATA_MANIFEST_MISMATCH", f"duplicate manifest entry: {norm}")
+            seen.add(norm)
+            entries.append((norm, digest.lower()))
+    else:
+        for line_no, raw_line in enumerate(text.split("\n"), start=1):
+            raw_line = raw_line.removesuffix("\r")
+            if "\r" in raw_line:
+                raise GuardError("DATA_MANIFEST_MISMATCH", f"bare CR at line {line_no}")
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = _SHA256SUM_LINE_RE.fullmatch(raw_line)
+            if not match:
+                raise GuardError("DATA_MANIFEST_MISMATCH", f"malformed line {line_no}")
+            digest, raw_rel = match.group(1).lower(), match.group(2)
+            try:
+                norm = validate_safe_relative_path(raw_rel, "manifest entry")
+            except ValueError as error:
+                raise GuardError("DATA_MANIFEST_UNSAFE_PATH", str(error)) from error
+            if norm in seen:
+                raise GuardError("DATA_MANIFEST_MISMATCH", f"duplicate manifest entry: {norm}")
+            seen.add(norm)
+            entries.append((norm, digest))
+    if not entries:
+        raise GuardError("DATA_MANIFEST_MISMATCH", "manifest contains zero entries")
+
+    for rel, expected_sha in entries:
+        cur = root_resolved
+        for part in Path(rel).parts:
+            cur = cur / part
+            if _is_link_or_reparse(cur):
+                raise GuardError("DATA_MANIFEST_UNSAFE_PATH", f"symlink disallowed: {rel}")
+        try:
+            st = os.lstat(cur)
+        except OSError as error:
+            raise GuardError("DATA_MANIFEST_MISSING", f"missing data file: {rel}") from error
+        if not stat.S_ISREG(st.st_mode):
+            raise GuardError("DATA_MANIFEST_MISSING", f"not a regular file: {rel}")
+        resolved = cur.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise GuardError("DATA_MANIFEST_UNSAFE_PATH", f"path escapes data_root: {rel}")
+        digest_obj = hashlib.sha256()
+        with resolved.open("rb") as stream:
+            while chunk := stream.read(65536):
+                digest_obj.update(chunk)
+        actual_sha = digest_obj.hexdigest()
+        if actual_sha != expected_sha:
+            raise GuardError(
+                "DATA_MANIFEST_MISMATCH",
+                f"{rel}: expected {expected_sha[:12]}, got {actual_sha[:12]}",
+            )
+    return {"ok": True, "checked": len(entries)}
+
+
+def validate_target_slice_spec(spec):
+    if not isinstance(spec, dict):
+        raise ValueError("target slice spec must be a dict")  # noqa: TRY004
+    if set(spec.keys()) != _TARGET_SLICE_KEYS:
+        raise ValueError(
+            f"target slice spec must have exact keys {sorted(_TARGET_SLICE_KEYS)}"
+        )
+    name = spec["name"]
+    metric = spec["metric"]
+    direction = spec["direction"]
+    min_delta = spec["min_delta"]
+    min_n = spec["min_n"]
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("target slice name must be a non-empty string")
+    if not isinstance(metric, str) or not metric.strip():
+        raise ValueError("target slice metric must be a non-empty string")
+    if direction not in {"higher", "lower"}:
+        raise ValueError("target slice direction must be 'higher' or 'lower'")
+    delta_val = _finite_number(min_delta, "min_delta")
+    if delta_val < 0.0:
+        raise ValueError("target slice min_delta must be >= 0")
+    if isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 1:
+        raise ValueError("target slice min_n must be an integer >= 1")
+    return True
+
+
+def validate_target_slices(target_slices):
+    if not isinstance(target_slices, list) or not target_slices:
+        raise ValueError("target_slices must be a non-empty list")
+    seen = set()
+    for spec in target_slices:
+        validate_target_slice_spec(spec)
+        key = spec["name"].strip()
+        if key in seen:
+            raise ValueError(f"duplicate target slice name: {key!r}")
+        seen.add(key)
+    return True
+
+
+def assert_target_slices_pass(
+    candidate_slice_metrics,
+    baseline_slice_metrics,
+    target_slices,
+    *,
+    overall_passed=True,
+):
+    if not isinstance(overall_passed, bool):
+        raise ValueError("overall_passed must be a boolean")  # noqa: TRY004
+    if not overall_passed:
+        raise GuardError("TARGET_SLICE_FAILED", "overall metric did not pass")
+    validate_target_slices(target_slices)
+    if not isinstance(candidate_slice_metrics, Mapping) or not isinstance(
+        baseline_slice_metrics, Mapping
+    ):
+        raise GuardError(
+            "TARGET_SLICE_MISSING",
+            "candidate_slice_metrics and baseline_slice_metrics must be mappings",
+        )
+    summary = {}
+    for spec in target_slices:
+        name = spec["name"]
+        metric = spec["metric"]
+        direction = spec["direction"]
+        min_delta = float(spec["min_delta"])
+        min_n = spec["min_n"]
+        cand = candidate_slice_metrics.get(name)
+        base = baseline_slice_metrics.get(name)
+        if not isinstance(cand, Mapping) or not isinstance(base, Mapping):
+            raise GuardError("TARGET_SLICE_MISSING", f"missing metrics for slice {name!r}")
+        if "n" not in cand or "n" not in base or metric not in cand or metric not in base:
+            raise GuardError(
+                "TARGET_SLICE_MISSING",
+                f"slice {name!r} requires 'n' and metric {metric!r} in both arms",
+            )
+        cand_n, base_n = cand["n"], base["n"]
+        if (
+            isinstance(cand_n, bool)
+            or not isinstance(cand_n, int)
+            or isinstance(base_n, bool)
+            or not isinstance(base_n, int)
+        ):
+            raise GuardError("TARGET_SLICE_MISSING", f"slice {name!r} 'n' must be an integer")
+        if cand_n < min_n or base_n < min_n:
+            raise GuardError(
+                "TARGET_SLICE_UNDERPOWERED",
+                f"slice {name!r} n={cand_n}/{base_n} < min_n={min_n}",
+            )
+        if cand_n != base_n:
+            raise GuardError(
+                "TARGET_SLICE_DENOMINATOR_MISMATCH",
+                f"slice {name!r} candidate n={cand_n} != baseline n={base_n}",
+            )
+        cand_val = _finite_number(cand[metric], f"candidate[{name}][{metric}]")
+        base_val = _finite_number(base[metric], f"baseline[{name}][{metric}]")
+        gain = (cand_val - base_val) if direction == "higher" else (base_val - cand_val)
+        if gain < min_delta:
+            raise GuardError(
+                "TARGET_SLICE_REGRESSION",
+                f"slice {name!r} ({metric}): gain={gain:.6g} < min_delta={min_delta:.6g} "
+                f"(base={base_val:.6g}, cand={cand_val:.6g})",
+            )
+        summary[name] = {
+            "metric": metric,
+            "direction": direction,
+            "n": cand_n,
+            "baseline": base_val,
+            "candidate": cand_val,
+            "gain": gain,
+        }
+    return {"ok": True, "slices": summary}
+
+
+def assert_leave_one_out_ablation(
+    full_runs,
+    minus_module_runs,
+    *,
+    min_seeds=3,
+    z=2.0,
+    variance_mode="stochastic",
+    min_modules=2,
+):
+    if isinstance(min_modules, bool) or not isinstance(min_modules, int) or min_modules < 1:
+        raise ValueError("min_modules must be an integer >= 1")
+    if not isinstance(minus_module_runs, Mapping) or len(minus_module_runs) < min_modules:
+        raise GuardError(
+            "ABLATION_INSUFFICIENT_MODULES",
+            f"need at least {min_modules} ablated modules, got "
+            f"{len(minus_module_runs) if isinstance(minus_module_runs, Mapping) else 0}",
+        )
+    results = {}
+    redundant = []
+    for mod_name, ablated in minus_module_runs.items():
+        if not isinstance(mod_name, str) or not mod_name.strip():
+            raise ValueError("ablation module name must be a non-empty string")
+        cmp = compare_arms(
+            ablated,
+            full_runs,
+            min_seeds=min_seeds,
+            z=z,
+            variance_mode=variance_mode,
+        )
+        results[mod_name] = cmp
+        if cmp["verdict"] != "WIN":
+            redundant.append(
+                f"{mod_name}(verdict={cmp['verdict']}, delta={cmp['delta']:.4g}, "
+                f"threshold={cmp['threshold']:.4g})"
+            )
+    if redundant:
+        raise GuardError(
+            "ABLATION_REDUNDANT_MODULE",
+            "removing module(s) did not significantly degrade full model: " + "; ".join(redundant),
+        )
+    return {"ok": True, "modules": results}
+
+
+def assert_single_hypothesis_scope(
+    changed_files,
+    *,
+    max_files=3,
+    max_modules=1,
+    ignored_prefixes=("docs/", "tests/", "plans/"),
+):
+    if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
+        raise ValueError("max_files must be an integer >= 1")
+    if isinstance(max_modules, bool) or not isinstance(max_modules, int) or max_modules < 1:
+        raise ValueError("max_modules must be an integer >= 1")
+    if isinstance(changed_files, (str, bytes, Mapping)):
+        raise ValueError(  # noqa: TRY004
+            "changed_files must be a non-empty sequence of relative paths"
+        )
+    files = list(changed_files)
+    if not files:
+        raise ValueError("changed_files must be a non-empty sequence of relative paths")
+    prefixes = tuple(str(p).replace("\\", "/").lstrip("./") for p in ignored_prefixes)
+    scoped = []
+    modules = []
+    for raw in files:
+        norm = validate_safe_relative_path(raw, "changed_files")
+        if any(norm == p.rstrip("/") or norm.startswith(p) for p in prefixes):
+            continue
+        scoped.append(norm)
+        if (
+            norm.startswith("modules/")
+            and norm.endswith(".py")
+            and Path(norm).name not in {"__init__.py", "registry.py"}
+        ):
+            modules.append(norm)
+    if len(scoped) > max_files or len(modules) > max_modules:
+        raise GuardError(
+            "MULTI_HYPOTHESIS_SCOPE",
+            f"scoped files={len(scoped)} (max {max_files}), "
+            f"modules={len(modules)} (max {max_modules}): {scoped}",
+        )
+    return {"ok": True, "scoped_files": scoped, "modules": modules}
+
+
+def assert_y_scrambling_collapses(
+    real_score,
+    scrambled_scores,
+    dummy_score,
+    *,
+    higher_is_better=True,
+    alpha=0.05,
+    max_margin_above_dummy=0.05,
+    min_permutations=5,
+):
+    if not isinstance(higher_is_better, bool):
+        raise ValueError("higher_is_better must be a boolean")  # noqa: TRY004
+    real_val = _finite_number(real_score, "real_score")
+    dummy_val = _finite_number(dummy_score, "dummy_score")
+    alpha_val = _finite_number(alpha, "alpha")
+    if not 0.0 < alpha_val < 1.0:
+        raise ValueError("alpha must be between 0 and 1")
+    margin_val = _finite_number(max_margin_above_dummy, "max_margin_above_dummy")
+    if margin_val < 0.0:
+        raise ValueError("max_margin_above_dummy must be >= 0")
+    if isinstance(min_permutations, bool) or not isinstance(min_permutations, int) or (
+        min_permutations < 1
+    ):
+        raise ValueError("min_permutations must be an integer >= 1")
+    if isinstance(scrambled_scores, (str, bytes, Mapping)):
+        raise ValueError("scrambled_scores must be a non-empty sequence")  # noqa: TRY004
+    try:
+        scram = [_finite_number(v, "scrambled_scores") for v in scrambled_scores]
+    except TypeError as error:
+        raise ValueError("scrambled_scores must be a non-empty sequence") from error
+    if len(scram) < min_permutations:
+        raise ValueError(f"need at least {min_permutations} scrambled_scores, got {len(scram)}")
+
+    beats_dummy = (real_val > dummy_val) if higher_is_better else (real_val < dummy_val)
+    if not beats_dummy:
+        raise GuardError(
+            "Y_SCRAMBLE_LEAKAGE_DETECTED",
+            f"real_score ({real_val:.6g}) does not beat dummy_score ({dummy_val:.6g})",
+        )
+    n_extreme = sum((s >= real_val) if higher_is_better else (s <= real_val) for s in scram)
+    p_value = (n_extreme + 1) / (len(scram) + 1)
+    if p_value >= alpha_val:
+        raise GuardError(
+            "Y_SCRAMBLE_LEAKAGE_DETECTED",
+            f"permutation p-value {p_value:.6g} >= alpha {alpha_val:.6g} "
+            f"(n_permutations={len(scram)})",
+        )
+    mean_scram = statistics.fmean(scram)
+    gain_over_dummy = (
+        (mean_scram - dummy_val) if higher_is_better else (dummy_val - mean_scram)
+    )
+    if gain_over_dummy > margin_val:
+        raise GuardError(
+            "Y_SCRAMBLE_LEAKAGE_DETECTED",
+            f"scrambled mean ({mean_scram:.6g}) exceeds dummy ({dummy_val:.6g}) by "
+            f"{gain_over_dummy:.6g} > max_margin_above_dummy={margin_val:.6g}",
+        )
+    return {
+        "ok": True,
+        "p_value": p_value,
+        "mean_scrambled": mean_scram,
+        "gain_over_dummy": gain_over_dummy,
+    }
+
+
+def run_y_scrambling_check(
+    estimator,
+    features,
+    targets,
+    *,
+    dummy_estimator=None,
+    cv=5,
+    scoring=None,
+    n_permutations=20,
+    higher_is_better=True,
+    alpha=0.05,
+    max_margin_above_dummy=0.05,
+    random_state=0,
+):
+    try:
+        from sklearn.base import is_classifier
+        from sklearn.dummy import DummyClassifier, DummyRegressor
+        from sklearn.model_selection import cross_val_score, permutation_test_score
+    except ImportError as error:
+        raise GuardError(
+            "SKLEARN_MISSING",
+            "install scikit-learn to use run_y_scrambling_check, or call "
+            "assert_y_scrambling_collapses directly",
+        ) from error
+    real_score, perm_scores, _ = permutation_test_score(
+        estimator,
+        features,
+        targets,
+        scoring=scoring,
+        cv=cv,
+        n_permutations=n_permutations,
+        random_state=random_state,
+    )
+    dummy = dummy_estimator
+    if dummy is None:
+        dummy = (
+            DummyClassifier(strategy="most_frequent")
+            if is_classifier(estimator)
+            else DummyRegressor(strategy="mean")
+        )
+    dummy_scores = cross_val_score(dummy, features, targets, scoring=scoring, cv=cv)
+    dummy_mean = statistics.fmean(float(v) for v in dummy_scores)
+    return assert_y_scrambling_collapses(
+        float(real_score),
+        [float(v) for v in perm_scores],
+        dummy_mean,
+        higher_is_better=higher_is_better,
+        alpha=alpha,
+        max_margin_above_dummy=max_margin_above_dummy,
+        min_permutations=n_permutations,
+    )
+
+
+def _coerce_score_series(values, label, min_seeds):
+    if isinstance(values, (str, bytes, Mapping)):
+        raise ValueError(  # noqa: TRY004
+            f"{label} must be a finite number or non-empty sequence"
+        )
+    if isinstance(values, (int, float)) and not isinstance(values, bool):
+        if min_seeds > 1:
+            raise ValueError(f"{label} requires at least {min_seeds} seeds, got scalar")
+        return [_finite_number(values, label)]
+    if isinstance(values, bool):
+        raise ValueError(f"{label} cannot be bool")  # noqa: TRY004
+    try:
+        seq = [_finite_number(v, label) for v in values]
+    except TypeError as error:
+        raise ValueError(f"{label} must be a finite number or sequence") from error
+    if len(seq) < min_seeds:
+        raise ValueError(f"{label} requires at least {min_seeds} seeds, got {len(seq)}")
+    return seq
+
+
+def assert_beats_floor_baseline(
+    candidate_scores,
+    floor_scores,
+    dummy_scores,
+    *,
+    higher_is_better=True,
+    min_margin=0.0,
+    min_seeds=1,
+):
+    if not isinstance(higher_is_better, bool):
+        raise ValueError("higher_is_better must be a boolean")  # noqa: TRY004
+    margin = _finite_number(min_margin, "min_margin")
+    if margin < 0.0:
+        raise ValueError("min_margin must be >= 0")
+    if isinstance(min_seeds, bool) or not isinstance(min_seeds, int) or min_seeds < 1:
+        raise ValueError("min_seeds must be an integer >= 1")
+    cand = _coerce_score_series(candidate_scores, "candidate_scores", min_seeds)
+    floor = _coerce_score_series(floor_scores, "floor_scores", min_seeds)
+    dummy = _coerce_score_series(dummy_scores, "dummy_scores", min_seeds)
+    cand_mean = statistics.fmean(cand)
+    floor_mean = statistics.fmean(floor)
+    dummy_mean = statistics.fmean(dummy)
+    margin_vs_dummy = (cand_mean - dummy_mean) if higher_is_better else (dummy_mean - cand_mean)
+    margin_vs_floor = (cand_mean - floor_mean) if higher_is_better else (floor_mean - cand_mean)
+    if margin_vs_dummy <= 0.0:
+        raise GuardError(
+            "FLOOR_BASELINE_NOT_BEATEN",
+            f"candidate ({cand_mean:.6g}) fails to beat dummy ({dummy_mean:.6g})",
+        )
+    beat_floor = (margin_vs_floor > 0.0) if margin == 0.0 else (margin_vs_floor >= margin)
+    if not beat_floor:
+        raise GuardError(
+            "FLOOR_BASELINE_NOT_BEATEN",
+            f"candidate ({cand_mean:.6g}) fails to beat floor ({floor_mean:.6g}) "
+            f"by margin {margin:.6g} (observed margin={margin_vs_floor:.6g})",
+        )
+    return {
+        "ok": True,
+        "candidate_mean": cand_mean,
+        "floor_mean": floor_mean,
+        "dummy_mean": dummy_mean,
+        "margin_vs_floor": margin_vs_floor,
+        "margin_vs_dummy": margin_vs_dummy,
     }

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -600,6 +601,147 @@ def main() -> int:
             boot_bad.returncode == 1 and "BASELINE_DRIFT" in boot_bad.stderr,
             f"tampered --boot must fail with BASELINE_DRIFT, got rc={boot_bad.returncode}, err={boot_bad.stderr!r}",
         )
+
+        # 8. v2.3: target_slices protection + data_manifest (sha256sum & JSON, --data-root, traversal, symlink/junction)
+        r_dm = base / "v23_data_manifest"
+        _init_git_repo(r_dm)
+        (r_dm / "locked").mkdir()
+        (r_dm / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        (r_dm / "prepare_and_eval").mkdir()
+        ext_root = base / "external_data"
+        (ext_root / "sub").mkdir(parents=True)
+        d1 = ext_root / "train.bin"
+        d2 = ext_root / "sub" / "val.bin"
+        d1.write_bytes(b"mol1,1.23\r\nmol2,4.56\n")
+        d2.write_bytes(b"mol3,7.89\n")
+        h1 = hashlib.sha256(d1.read_bytes()).hexdigest()
+        h2 = hashlib.sha256(d2.read_bytes()).hexdigest()
+        (r_dm / "prepare_and_eval" / "data.sha256").write_text(
+            f"# frozen external datasets\n{h1}  train.bin\n{h2} *sub/val.bin\n",
+            encoding="utf-8",
+        )
+        c_dm = _base_contract(pass_cmd)
+        c_dm["frozen_paths"] = ["contract.json", "locked/eval.py", "prepare_and_eval/"]
+        c_dm["data_manifest"] = "prepare_and_eval/data.sha256"
+        c_dm["target_slices"] = [
+            {"name": "ood_scaffold", "metric": "mae", "direction": "lower", "min_delta": 0.0, "min_n": 20}
+        ]
+        (r_dm / "contract.json").write_text(json.dumps(c_dm, indent=2) + "\n", encoding="utf-8")
+        _git(r_dm, "add", ".")
+        _git(r_dm, "commit", "-m", "v2.3 sealed data_manifest + target_slices")
+        _git(r_dm, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+
+        # 8a. Valid sha256sum manifest with --data-root (also run without PYTHONUTF8=1!)
+        res_dm_ok = ba.verify_baseline_anchor(r_dm, run_smoke=False, data_root=ext_root)
+        _expect(
+            res_dm_ok["ok"] and res_dm_ok["data_manifest_checked"] == 2 and "data=ok(2)" in res_dm_ok["anchor_line"],
+            f"v2.3 valid sha256sum manifest failed: {res_dm_ok}",
+        )
+        env_no_utf8 = {k: v for k, v in os.environ.items() if k not in {"PYTHONUTF8", "PYTHONIOENCODING"}}
+        cli_dm_ok = subprocess.run(
+            [sys.executable, "-B", "-O", str(ANCHOR_SCRIPT), "--repo", str(r_dm), "--data-root", str(ext_root), "--no-smoke"],
+            text=True, capture_output=True, encoding="utf-8", errors="replace", env=env_no_utf8, check=False,
+        )
+        _expect(cli_dm_ok.returncode == 0 and "data=ok(2)" in cli_dm_ok.stdout, f"CLI --data-root failed: {cli_dm_ok}")
+
+        # 8b. Tampering target_slices or deleting data_manifest in working-tree contract.json -> BASELINE_CONTRACT_DRIFT
+        c_ts_tamper = json.loads((r_dm / "contract.json").read_text(encoding="utf-8"))
+        c_ts_tamper["target_slices"][0]["min_n"] = True
+        (r_dm / "contract.json").write_text(json.dumps(c_ts_tamper, indent=2) + "\n", encoding="utf-8")
+        _expect(
+            ba.verify_baseline_anchor(r_dm, run_smoke=False, data_root=ext_root)["status"] == "BASELINE_CONTRACT_DRIFT",
+            "tampering target_slices must fail with BASELINE_CONTRACT_DRIFT",
+        )
+        c_dm_drop = json.loads((r_dm / "contract.json").read_text(encoding="utf-8"))
+        c_dm_drop["target_slices"] = c_dm["target_slices"]
+        del c_dm_drop["data_manifest"]
+        (r_dm / "contract.json").write_text(json.dumps(c_dm_drop, indent=2) + "\n", encoding="utf-8")
+        _expect(
+            ba.verify_baseline_anchor(r_dm, run_smoke=False, data_root=ext_root)["status"] == "BASELINE_CONTRACT_DRIFT",
+            "dropping data_manifest from contract must fail with BASELINE_CONTRACT_DRIFT",
+        )
+        (r_dm / "contract.json").write_text(json.dumps(c_dm, indent=2) + "\n", encoding="utf-8")
+
+        # 8c. Byte mismatch -> DATA_MANIFEST_MISMATCH; missing file -> DATA_MANIFEST_MISSING
+        d1.write_bytes(b"mol1,1.23\nmol2,4.56\n")  # CRLF -> LF must still mismatch exact bytes!
+        cli_dm_bad = _run_cli(ANCHOR_SCRIPT, "--repo", str(r_dm), "--data-root", str(ext_root), "--no-smoke")
+        _expect(
+            cli_dm_bad.returncode == 1 and "DATA_MANIFEST_MISMATCH" in cli_dm_bad.stderr,
+            f"byte mismatch must fail with DATA_MANIFEST_MISMATCH: {cli_dm_bad}",
+        )
+        d1.unlink()
+        res_dm_miss = ba.verify_baseline_anchor(r_dm, run_smoke=False, data_root=ext_root)
+        _expect(res_dm_miss["status"] == "DATA_MANIFEST_MISSING", f"missing file must fail: {res_dm_miss}")
+        d1.write_bytes(b"mol1,1.23\r\nmol2,4.56\n")
+
+        # 8d. Symlink / Windows junction escape in data_manifest path -> DATA_MANIFEST_UNSAFE_PATH
+        ext_link_root = base / "ext_link_root"
+        ext_link_root.mkdir()
+        (ext_link_root / "train.bin").write_bytes(d1.read_bytes())
+        link_sub = ext_link_root / "sub"
+        linked_ok = False
+        if os.name == "nt":
+            mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_sub), str(ext_root / "sub")], capture_output=True, check=False)
+            linked_ok = mk.returncode == 0
+        else:
+            os.symlink(ext_root / "sub", link_sub)
+            linked_ok = True
+        _expect(linked_ok, "failed creating test junction/symlink for escape probe")
+        res_link = ba.verify_baseline_anchor(r_dm, run_smoke=False, data_root=ext_link_root)
+        _expect(
+            not res_link["ok"] and res_link["status"] == "DATA_MANIFEST_UNSAFE_PATH",
+            f"symlink/junction in data_manifest must fail with DATA_MANIFEST_UNSAFE_PATH, got {res_link}",
+        )
+
+        # 8e. JSON manifest formats, unfrozen manifest, empty manifest, and ../ traversal
+        for case_name, frozen_list, dm_file, dm_content, expected_status in [
+            (
+                "json_files_ok",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({"files": [{"path": "train.bin", "sha256": h1}]}),
+                "PASS",
+            ),
+            (
+                "unfrozen_manifest",
+                ["contract.json", "locked/eval.py"],
+                "prepare_and_eval/data.json",
+                json.dumps({"train.bin": h1}),
+                "BASELINE_CONTRACT_DRIFT",
+            ),
+            (
+                "empty_manifest",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({"files": []}),
+                "BASELINE_CONTRACT_DRIFT",
+            ),
+            (
+                "traversal_manifest",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({"../outside.bin": h1}),
+                "DATA_MANIFEST_UNSAFE_PATH",
+            ),
+        ]:
+            rcase = base / f"dm_{case_name}"
+            _init_git_repo(rcase)
+            (rcase / "locked").mkdir()
+            (rcase / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+            (rcase / "prepare_and_eval").mkdir()
+            (rcase / dm_file).write_text(dm_content, encoding="utf-8")
+            cc = _base_contract(pass_cmd)
+            cc["frozen_paths"] = frozen_list
+            cc["data_manifest"] = dm_file
+            (rcase / "contract.json").write_text(json.dumps(cc, indent=2) + "\n", encoding="utf-8")
+            _git(rcase, "add", ".")
+            _git(rcase, "commit", "-m", case_name)
+            _git(rcase, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+            r_res = ba.verify_baseline_anchor(rcase, run_smoke=False, data_root=ext_root)
+            _expect(
+                r_res["status"] == expected_status,
+                f"data_manifest case {case_name}: expected {expected_status}, got {r_res}",
+            )
 
     print("ALL BASELINE_ANCHOR DoD-1 & DoD-2 TESTS PASSED!")
     return 0

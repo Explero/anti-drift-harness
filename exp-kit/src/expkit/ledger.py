@@ -7,6 +7,11 @@ from importlib.resources import files
 from pathlib import Path
 
 from .audit import require_receipt
+from .checks import (
+    _is_link_or_reparse,
+    assert_leave_one_out_ablation,
+    assert_target_slices_pass,
+)
 from .common import (
     DEFAULT_RECORDS_ROOT,
     DEFAULT_RUNS_ROOT,
@@ -17,6 +22,7 @@ from .common import (
 )
 from .contract import validate_contract_gate
 from .mlflow_sync import import_ledger_to_mlflow
+from .v1_guards import GuardError
 
 
 def render_markdown(lines):
@@ -58,7 +64,262 @@ def read_metrics(run_dir):
     return final_metrics, None
 
 
-def record_verdict(run_id, verdict, reason, project, failure_class=None, decision_id=None):
+def _compute_simplicity_flag(row, baselines, config, baseline_value):
+    metric = config.get("primary_metric", "")
+    metrics = row.get("final_metrics")
+    if baseline_value is None or not metric or not metrics or metric not in metrics:
+        return None, None
+    delta = metrics[metric] - baseline_value
+    if not config.get("higher_is_better", True):
+        delta = -delta
+    rules = config.get("simplicity", {})
+    diff = row.get("diff_vs_base") or {}
+    memory_key = "peak_rss_mb"
+    if (
+        metrics
+        and "peak_gpu_mem_mb" in metrics
+        and all("peak_gpu_mem_mb" in base["final_metrics"] for base in baselines)
+    ):
+        memory_key = "peak_gpu_mem_mb"
+        run_memory = metrics[memory_key]
+        baseline_memories = [base["final_metrics"][memory_key] for base in baselines]
+    else:
+        run_memory = row.get(memory_key)
+        baseline_memories = [base.get(memory_key) for base in baselines]
+    memory_increase = False
+    if run_memory is not None and all(value is not None for value in baseline_memories):
+        mean_memory = sum(baseline_memories) / len(baseline_memories)
+        if mean_memory > 0:
+            memory_increase = run_memory / mean_memory - 1 > rules.get(
+                "max_peak_mem_increase", 0.05
+            )
+    if delta < config.get("delta", 0.5) and (
+        diff.get("added_lines", 0) > rules.get("max_added_lines", 50) or memory_increase
+    ):
+        return delta, "suggest_discard"
+    if diff.get("deleted_lines", 0) > diff.get("added_lines", 0) and abs(delta) < config.get(
+        "delta", 0.5
+    ):
+        return delta, "suggest_keep"
+    return delta, None
+
+
+def _check_strict_simplicity(run_id, manifest, run_dir, runs_root, project_dir):
+    config = read_project_config(project_dir)
+    metric = config.get("primary_metric", "")
+    baseline_ids = set(config.get("baseline_runs", []))
+    final_metrics, _ = read_metrics(run_dir)
+    baselines = []
+    for base_id in sorted(baseline_ids):
+        base_dir = runs_root / base_id
+        base_manifest_path = base_dir / "manifest.json"
+        if not base_manifest_path.is_file():
+            continue
+        base_manifest = json.loads(base_manifest_path.read_text())
+        base_metrics, _ = read_metrics(base_dir)
+        if (
+            effective_exec_status(base_manifest) == "ok"
+            and base_metrics
+            and metric in base_metrics
+        ):
+            baselines.append({**base_manifest, "final_metrics": base_metrics})
+    baseline_value = (
+        sum(b["final_metrics"][metric] for b in baselines) / len(baselines) if baselines else None
+    )
+    _, flag = _compute_simplicity_flag(
+        {**manifest, "final_metrics": final_metrics}, baselines, config, baseline_value
+    )
+    if flag is None and (project_dir / "ledger.jsonl").is_file():
+        for line in (project_dir / "ledger.jsonl").read_text().splitlines():
+            if line.strip():
+                item = json.loads(line)
+                if item.get("run_id") == run_id:
+                    flag = item.get("simplicity_flag")
+    if flag == "suggest_discard":
+        raise GuardError(
+            "SIMPLICITY_SUGGEST_DISCARD",
+            f"run {run_id} flagged suggest_discard under --strict-simplicity",
+        )
+
+
+def _check_target_slices_for_keep(run_id, run_dir, runs_root, project_dir, contract, baseline_id):
+    slices_spec = contract.get("target_slices")
+    if slices_spec is None:
+        return
+    cand_path = run_dir / "slice_metrics.json"
+    if not cand_path.is_file():
+        raise GuardError(
+            "TARGET_SLICE_MISSING",
+            f"contract requires target_slices but {cand_path.name} is missing for run {run_id}",
+        )
+    try:
+        cand_metrics = json.loads(cand_path.read_text())
+    except (OSError, ValueError) as error:
+        raise GuardError("TARGET_SLICE_MISSING", f"invalid candidate slice_metrics.json: {error}")
+    resolved_base = baseline_id
+    if not resolved_base:
+        config = read_project_config(project_dir)
+        base_runs = config.get("baseline_runs") or []
+        if len(base_runs) == 1:
+            resolved_base = str(base_runs[0])
+        else:
+            raise GuardError(
+                "TARGET_SLICE_MISSING",
+                "provide --baseline-run (or single baseline_runs entry in project.toml) "
+                "for target_slices verification",
+            )
+    if str(resolved_base) == str(run_id):
+        raise GuardError(
+            "TARGET_SLICE_MISSING", "baseline_run_id cannot equal candidate run_id"
+        )
+    base_path = runs_root / str(resolved_base) / "slice_metrics.json"
+    if not base_path.is_file():
+        raise GuardError(
+            "TARGET_SLICE_MISSING",
+            f"baseline run {resolved_base!r} is missing slice_metrics.json",
+        )
+    try:
+        base_metrics = json.loads(base_path.read_text())
+    except (OSError, ValueError) as error:
+        raise GuardError("TARGET_SLICE_MISSING", f"invalid baseline slice_metrics.json: {error}")
+    assert_target_slices_pass(cand_metrics, base_metrics, slices_spec, overall_passed=True)
+
+
+def _check_ablation_for_keep(ablation_runs):
+    if ablation_runs is None:
+        return
+    if not isinstance(ablation_runs, dict):
+        raise ValueError("ablation_runs must be a JSON object")  # noqa: TRY004
+    allowed = {"full_runs", "minus_module_runs", "min_seeds", "z", "variance_mode", "min_modules"}
+    unknown = set(ablation_runs) - allowed
+    if unknown or "full_runs" not in ablation_runs or "minus_module_runs" not in ablation_runs:
+        raise ValueError(
+            "ablation_runs must contain full_runs and minus_module_runs "
+            f"(unknown={sorted(unknown)})"
+        )
+    kwargs = {
+        k: ablation_runs[k]
+        for k in ("min_seeds", "z", "variance_mode", "min_modules")
+        if k in ablation_runs
+    }
+    assert_leave_one_out_ablation(
+        ablation_runs["full_runs"], ablation_runs["minus_module_runs"], **kwargs
+    )
+
+
+def _safe_remove_discarded_worktree(reset_worktree, manifest):
+    raw_str = os.fspath(reset_worktree) if isinstance(reset_worktree, (str, os.PathLike)) else ""
+    if not isinstance(raw_str, str) or not raw_str.strip():
+        raise ValueError("WORKTREE_RESET_UNSAFE: reset_worktree path must be non-empty")
+    raw_path = Path(raw_str)
+    if _is_link_or_reparse(raw_path):
+        raise ValueError(f"WORKTREE_RESET_UNSAFE: symlink/reparse path disallowed: {raw_path}")
+    if not raw_path.exists() or not raw_path.is_dir():
+        raise ValueError(f"WORKTREE_RESET_UNSAFE: worktree directory does not exist: {raw_path}")
+    wt = raw_path.resolve()
+    if (raw_path.parent.resolve() / raw_path.name) != wt:
+        raise ValueError(f"WORKTREE_RESET_UNSAFE: path resolves through symlink: {raw_path}")
+    cwd = Path.cwd().resolve()
+    if cwd == wt or cwd.is_relative_to(wt):
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: refusing to remove current working directory: {wt}"
+        )
+    git_pointer = wt / ".git"
+    if _is_link_or_reparse(git_pointer) or not git_pointer.is_file():
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: {wt} is not a linked secondary worktree (.git file missing)"
+        )
+    top_res = command("git", "-C", str(wt), "rev-parse", "--show-toplevel", check=False)
+    if top_res.returncode != 0 or Path(top_res.stdout.strip()).resolve() != wt:
+        raise ValueError(f"WORKTREE_RESET_UNSAFE: {wt} is not a git worktree root")
+    wt_list_res = command("git", "-C", str(wt), "worktree", "list", "--porcelain", check=False)
+    if wt_list_res.returncode != 0:
+        raise ValueError(f"WORKTREE_RESET_UNSAFE: git worktree list failed: {wt_list_res.stderr}")
+    worktrees = [
+        Path(line[len("worktree ") :].strip()).resolve()
+        for line in wt_list_res.stdout.splitlines()
+        if line.startswith("worktree ")
+    ]
+    if len(worktrees) < 2 or wt == worktrees[0] or wt not in worktrees[1:]:
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: {wt} is main checkout or not a registered secondary worktree"
+        )
+    main_wt = worktrees[0]
+    branch_res = command("git", "-C", str(wt), "branch", "--show-current", check=False)
+    wt_branch = branch_res.stdout.strip() if branch_res.returncode == 0 else ""
+    if not wt_branch:
+        raise ValueError(f"WORKTREE_RESET_UNSAFE: detached HEAD worktree disallowed: {wt}")
+    protected = {"main", "master"}
+    origin_head = command(
+        "git", "-C", str(main_wt), "symbolic-ref", "-q", "refs/remotes/origin/HEAD", check=False
+    ).stdout.strip()
+    if origin_head.startswith("refs/remotes/origin/"):
+        protected.add(origin_head.removeprefix("refs/remotes/origin/"))
+    if wt_branch in protected or wt_branch.startswith("release/"):
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: refusing to reset protected branch {wt_branch!r}"
+        )
+    wt_common_res = command(
+        "git", "-C", str(wt), "rev-parse", "--path-format=absolute", "--git-common-dir", check=False
+    )
+    if wt_common_res.returncode != 0:
+        raise ValueError("WORKTREE_RESET_UNSAFE: failed resolving worktree git-common-dir")
+    wt_common = Path(wt_common_res.stdout.strip()).resolve()
+    recorded_repo = manifest.get("repo_path") or manifest.get("repo_root")
+    if not recorded_repo:
+        raise ValueError("WORKTREE_RESET_UNSAFE: manifest is missing repo_path")
+    rec_path = Path(recorded_repo)
+    if not rec_path.is_dir():
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: manifest repo_path does not exist: {recorded_repo}"
+        )
+    rec_common_res = command(
+        "git",
+        "-C",
+        str(rec_path),
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        check=False,
+    )
+    if rec_common_res.returncode != 0:
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: manifest repo_path is not a git repo: {recorded_repo}"
+        )
+    if Path(rec_common_res.stdout.strip()).resolve() != wt_common:
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: worktree {wt} belongs to a different repository"
+        )
+    recorded_branch = manifest.get("git_branch")
+    if not recorded_branch:
+        raise ValueError("WORKTREE_RESET_UNSAFE: manifest is missing git_branch")
+    if wt_branch != recorded_branch:
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: worktree branch {wt_branch!r} != manifest branch "
+            f"{recorded_branch!r}"
+        )
+    remove_res = command(
+        "git", "-C", str(main_wt), "worktree", "remove", "--force", str(wt), check=False
+    )
+    if remove_res.returncode != 0 or wt.exists():
+        raise ValueError(
+            f"WORKTREE_RESET_UNSAFE: git worktree remove failed: {remove_res.stderr.strip()}"
+        )
+
+
+def record_verdict(
+    run_id,
+    verdict,
+    reason,
+    project,
+    failure_class=None,
+    decision_id=None,
+    *,
+    reset_worktree=None,
+    ablation_runs=None,
+    baseline_run_id=None,
+    strict_simplicity=False,
+):
     runs_root = Path(os.getenv("EXPKIT_RUNS_ROOT", DEFAULT_RUNS_ROOT)) / project
     run_dir = runs_root / run_id
     manifest_path = run_dir / "manifest.json"
@@ -66,14 +327,23 @@ def record_verdict(run_id, verdict, reason, project, failure_class=None, decisio
         raise ValueError(f"unknown run_id: {run_id}")
     if not reason.strip():
         raise ValueError("reason must not be empty")
+    if reset_worktree is not None and verdict != "discard":
+        raise ValueError(
+            "RESET_WORKTREE_ONLY_FOR_DISCARD: --reset-worktree is only valid for discard verdicts"
+        )
+    if ablation_runs is not None and verdict != "keep":
+        raise ValueError(
+            "ABLATION_ONLY_FOR_KEEP: --ablation-json is only valid for keep verdicts"
+        )
     manifest = json.loads(manifest_path.read_text())
     if verdict == "keep" and manifest.get("stage") == "scout":
         raise ValueError("SCOUT_CANNOT_KEEP: scout runs cannot be kept")
+    contract = None
     if verdict == "keep":
         config_path = run_dir / "code" / manifest.get("config_path", "")
         recorded = manifest.get("repo_path") or manifest.get("repo_root")
         trunk_repo = Path(recorded) if recorded else None
-        validate_contract_gate(
+        contract = validate_contract_gate(
             run_dir / "code",
             claim=manifest.get("claim_id"),
             config_path=config_path,
@@ -87,6 +357,13 @@ def record_verdict(run_id, verdict, reason, project, failure_class=None, decisio
     project_dir.mkdir(parents=True, exist_ok=True)
     if verdict == "keep":
         require_receipt("R4", project_dir=project_dir, root=run_dir, run_id=run_id)
+        if isinstance(contract, dict):
+            _check_target_slices_for_keep(
+                run_id, run_dir, runs_root, project_dir, contract, baseline_run_id
+            )
+        _check_ablation_for_keep(ablation_runs)
+        if strict_simplicity:
+            _check_strict_simplicity(run_id, manifest, run_dir, runs_root, project_dir)
     now = datetime.datetime.now().astimezone()
     user = os.getenv("USER", "unknown")
     by = f"agent:{user}" if os.getenv("EXPKIT_AGENT") == "1" else user
@@ -131,6 +408,8 @@ def record_verdict(run_id, verdict, reason, project, failure_class=None, decisio
         },
     )
     compile_recall(project, runs_root=runs_root.parent, records_root=records_root)
+    if verdict == "discard" and reset_worktree is not None:
+        _safe_remove_discarded_worktree(reset_worktree, manifest)
 
 
 def read_project_config(project_dir):
@@ -217,42 +496,9 @@ def build_ledger(project, import_mlflow=False):
         row["simplicity_flag"] = None
         if row["effective_exec_status"] != "ok":
             continue
-        metrics = row["final_metrics"]
-        if baseline_value is None or not metric or not metrics or metric not in metrics:
-            continue
-        delta = metrics[metric] - baseline_value
-        if not config.get("higher_is_better", True):
-            delta = -delta
+        delta, flag = _compute_simplicity_flag(row, baselines, config, baseline_value)
         row["delta_vs_baseline"] = delta
-        rules = config.get("simplicity", {})
-        diff = row.get("diff_vs_base") or {}
-        memory_key = "peak_rss_mb"
-        if (
-            metrics
-            and "peak_gpu_mem_mb" in metrics
-            and all("peak_gpu_mem_mb" in base["final_metrics"] for base in baselines)
-        ):
-            memory_key = "peak_gpu_mem_mb"
-            run_memory = metrics[memory_key]
-            baseline_memories = [base["final_metrics"][memory_key] for base in baselines]
-        else:
-            run_memory = row.get(memory_key)
-            baseline_memories = [base.get(memory_key) for base in baselines]
-        memory_increase = False
-        if run_memory is not None and all(value is not None for value in baseline_memories):
-            mean_memory = sum(baseline_memories) / len(baseline_memories)
-            if mean_memory > 0:
-                memory_increase = run_memory / mean_memory - 1 > rules.get(
-                    "max_peak_mem_increase", 0.05
-                )
-        if delta < config.get("delta", 0.5) and (
-            diff.get("added_lines", 0) > rules.get("max_added_lines", 50) or memory_increase
-        ):
-            row["simplicity_flag"] = "suggest_discard"
-        elif diff.get("deleted_lines", 0) > diff.get("added_lines", 0) and abs(delta) < config.get(
-            "delta", 0.5
-        ):
-            row["simplicity_flag"] = "suggest_keep"
+        row["simplicity_flag"] = flag
     failure_streaks = {}
     threshold = config.get("delta", 0.5)
     for row in rows:

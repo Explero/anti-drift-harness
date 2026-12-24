@@ -18,7 +18,7 @@ Long-running multi-agent workflows fail in predictable ways:
 flowchart TD
     L1["Layer 1: Universal Runtime Guard (local-guard/)<br/>Zero-dependency Python hooks for any software or research repo"]
     L2["Layer 2: Slim Maps & Core Governance Skills (rules/ + skills/)<br/><=100-line navigation maps + handoff, redteam, pin, sharpen"]
-    L3["Layer 3: Experimental Workspace Gatekeeper (exp-kit/ v2.1-final)<br/>Optional — only for ML/scientific experiment workspaces"]
+    L3["Layer 3: Experimental Workspace Gatekeeper (exp-kit/ v2.3)<br/>Optional — only for ML/scientific experiment workspaces"]
 
     L1 -->|"Enforces watermarks, worktree, main lock, single-writer, contract lock"| L2
     L2 -->|"Separates authoring from independent read-only audit"| L3
@@ -54,10 +54,10 @@ anti-drift-harness/
 │   │   └── chem-sharpen/                # S0/S3 scientific project framing & Walking Skeleton protocol
 │   └── codex/
 │       └── project-handoff/             # Codex compaction/size handoff reminder hook + tests
-├── exp-kit/                             # Layer 3 — Experimental workspace gatekeeper (v2.1-final)
+├── exp-kit/                             # Layer 3 — Experimental workspace gatekeeper (v2.3)
 │   ├── pyproject.toml
-│   ├── src/expkit/                      # Trunk-anchored locks, scout channel, empirical checks
-│   └── tests/                           # 653 tests (zero-assert -O safe)
+│   ├── src/expkit/                      # Trunk-anchored locks, scout channel, empirical & v2.3 gates
+│   └── tests/                           # 660+ tests (zero-assert -O safe)
 └── docs/
     ├── ARCHITECTURE.md                  # Deep dive into all 3 layers & threat model
     └── INSTALLATION.md                  # Step-by-step setup & verification commands
@@ -73,7 +73,7 @@ Pure Python standard library (`0` external dependencies). Enforces four invarian
 - **Mandatory `worktree` & Direct `main`/`master` Protection**: Blocks write delegations missing `isolation: "worktree"` (with actionable fix instructions) and blocks direct `git commit`/`git push` on protected trunk branches unless explicitly overridden by a human (`HUMAN_MAIN_OVERRIDE=1`).
 - **Single-Writer Lock per Repository**: Prevents concurrent write agents from colliding in the same repo while allowing parallel read-only `research`/`review` tasks (with TTL/release safety).
 - **Tamper Protection on Locked `contract.json`, `.git/`, & `baseline/*` Tags**: Best-effort defense-in-depth shell/tool guard (not an OS sandbox) blocking `write_file`/`edit_file` on locked `contract.json` or `.git/` internals, whole-tree git resets/restores/stashes, output-flag overwrites, dangerous `git config` aliases/filters, `git replace`, and mutating `git tag`/`update-ref`/`fetch`/`push` operations on `baseline/*` tags unless overridden by a human (`HUMAN_CONTRACT_UNLOCK=1` / `HUMAN_REANCHOR=1`). The cryptographic backstop is `baseline_anchor.py` verifying signed/remote-protected Git tags directly against raw Git blob objects.
-- **Signed/Protected Baseline-Anchored Handoff (`local-guard/hooks/baseline_anchor.py`)**: Prevents "poisoned batons" across session resets. After human sign-off on a signed (`git tag -s` + `git verify-tag`) or remote-protected `baseline/<project>/vN` tag, both outgoing `--lint` and incoming `--boot` read rules strictly from `git show refs/tags/<tag>:contract.json` (`--no-replace-objects`, rejecting `refs/replace/`), enforce signing ratchets, verify ancestry (`git merge-base --is-ancestor`), detect edits/untracked files/`--skip-worktree`/`--assume-unchanged` in `frozen_paths`, run mandatory `<=15s` E2E/golden `smoke_cmd` (pass `--no-smoke` on untrusted freshly cloned repos before inspecting), and emit `CORE_EFFORT_LOW` if `<30%` of recent non-merge commits touched `core_paths`.
+- **Signed/Protected Baseline-Anchored Handoff (`local-guard/hooks/baseline_anchor.py`)**: Prevents "poisoned batons" across session resets. After human sign-off on a signed (`git tag -s` + `git verify-tag`) or remote-protected `baseline/<project>/vN` tag, both outgoing `--lint` and incoming `--boot` read rules strictly from `git show refs/tags/<tag>:contract.json` (`--no-replace-objects`, rejecting `refs/replace/`), protect `target_slices` & `data_manifest` against tampering, verify optional external SHA-256 `data_manifest` files (JSON or `sha256sum`, `--data-root`, anti-traversal/symlink/junction), enforce signing ratchets, verify ancestry (`git merge-base --is-ancestor`), detect edits/untracked files/`--skip-worktree`/`--assume-unchanged` in `frozen_paths`, run mandatory `<=15s` E2E/golden `smoke_cmd` (pass `--no-smoke` on untrusted freshly cloned repos before inspecting), and emit `CORE_EFFORT_LOW` if `<30%` of recent non-merge commits touched `core_paths`.
 - **Reuse-Before-Build Companion Wheels (Optional Plug-Ins)**: Pair `smoke_cmd` and data entrypoints with mature open-source tools instead of custom glue — `pytest-regressions` / `syrupy` (golden numeric & API snapshots), `Pandera` (row-conservation & physical range contracts like `T < Tc`), `Hypothesis` (property tests against hardcoded cheats), and `ast-grep` + `ruff` + `import-linter` (AST & layer checks).
 
 ### Layer 2 — Slim Maps & Core Skills (`rules/` + `skills/`)
@@ -82,14 +82,14 @@ Pure Python standard library (`0` external dependencies). Enforces four invarian
 - **Human-Gated 1-Page Idea Board (`skills/gemini/pin/`)**: Overwrite-not-append 3-section Markdown board (`<= 45` lines, `<= 2400` chars) with mechanical `--lint` enforcement.
 - **Two-Stage Independent Review (`skills/gemini/redteam/`)**: Stage 1 checks alignment with the original end-to-end goal & `contract.json`; Stage 2 audits line-by-line source, raw outputs, DoD-1 unit probes, and DoD-2 entrypoint failure tests.
 
-### Layer 3 — `exp-kit` v2.1-final (`exp-kit/`)
+### Layer 3 — `exp-kit` v2.3 (`exp-kit/`)
 Scoped strictly to ML / scientific experiment workspaces (completely optional for general software projects):
-- **Trunk-Anchored Git Hooks**: Locks `main`/`master`/`origin/HEAD` and locked `contract.json` even against `git commit --no-verify`, detached HEAD, orphan branches, or pre-lock branches (`reference-transaction` + `pre-commit`).
-- **`--stage scout` Exploration Channel**: Allows fast, low-friction prototyping without locking iteration, while mechanically preventing `scout` runs from issuing `verdict keep`.
+- **Trunk-Anchored Git Hooks & External Data Sealing**: Locks `main`/`master`/`origin/HEAD`, `target_slices`, and `data_manifest` in locked `contract.json` even against `git commit --no-verify`, detached HEAD, orphan branches, or pre-lock branches (`reference-transaction` + `pre-commit`). Ships Vault Holdout runbook (`prepare_and_eval/VAULT_HOLDOUT.md`, opt-in via `--with-chem-templates`) and `verify_data_manifest` / `check_split_tanimoto_leakage`.
+- **`--stage scout` & Karpathy Single-Variable Loop**: Allows fast prototyping without unlocking `verdict keep`; `expkit verdict <run_id> discard --reset-worktree <path>` durably logs dead-ends before safely removing verified secondary experiment worktrees; `assert_leave_one_out_ablation` (`--ablation-json`), `assert_single_hypothesis_scope`, and `--strict-simplicity` prevent redundant patch bloat.
+- **Pre-Flight Sanity Gates**: `assert_y_scrambling_collapses` / `run_y_scrambling_check`, `assert_can_overfit` (Overfit N=32), and `assert_beats_floor_baseline` (Dummy + traditional ML floor), bundled into `<80`-line `prepare_and_eval/r2_sanity_gates.py`.
+- **Pre-Registered `target_slices` & Error Diff Tables**: `assert_target_slices_pass` enforces overall pass + fixed-denominator non-regression/gain on pre-registered hard slices in `compare_arms` and `verdict keep`; `expkit inspect-errors <run_id> --compare-to <base> --diff-table --top-k 5` renders Top-K regressions and improvements on `dev-diag`/`val` (enforcing `FINAL_TEST_FORBIDDEN` without altering `receipt_sha` or `CASE_TARGETING_FORBIDDEN`), paired with optional `discover_error_slices`.
 - **Empirical Anti-Falsification Guards (`checks.py`)**:
-  - `assert_non_vacuous_checks`: Catches Python `all([]) == True` vacuous passes, key-count mismatches, and mathematically unattainable discrete exact-test p-values (`2^(-n_clusters) * n_comparisons < alpha`).
-  - `assert_domain_bounds_and_baseline_parity`: Enforces physical/domain bounds and fair baseline optimization budgets (e.g., preventing silent `maxiter=1` degradation).
-  - Stratified `variance_mode` (`stochastic` | `multistart` | `deterministic`): Enforces `std > 0` where stochasticity is expected without forcing artificial noise into deterministic solvers.
+  - `assert_non_vacuous_checks`, `assert_domain_bounds_and_baseline_parity`, and stratified `variance_mode` (`stochastic` | `multistart` | `deterministic`).
 
 ## Quick Verification (Run All Tests)
 

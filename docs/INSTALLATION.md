@@ -63,12 +63,19 @@ ruff check
 python -B -O -m pytest -q
 ```
 
-Initialize a new experiment repository:
+Initialize a new experiment repository (pass `--with-chem-templates` to also scaffold `prepare_and_eval/r2_sanity_gates.py` and `prepare_and_eval/VAULT_HOLDOUT.md`):
 ```bash
-expkit init-project --project my-experiment --repo /path/to/experiment-repo
+expkit init-project --name my-experiment --repo /path/to/experiment-repo --with-chem-templates
 ```
 
-Run exploratory iterations freely without unlocking `keep`:
+Run exploratory iterations freely without unlocking `keep`, inspect Top-5 regressions/improvements vs baseline, and safely discard failed worktrees:
 ```bash
 expkit launch --project my-experiment --stage scout ...
+expkit inspect-errors <run_id> --project my-experiment --compare-to <base_id> --diff-table --top-k 5
+expkit verdict <run_id> discard --project my-experiment --reason "no slice gain" --reset-worktree /path/to/wt
+```
+
+Verify external dataset manifests against a signed baseline tag (Layer 1, stdlib-only):
+```bash
+python -B -O local-guard/hooks/baseline_anchor.py --repo /path/to/repo --data-root /data/public
 ```

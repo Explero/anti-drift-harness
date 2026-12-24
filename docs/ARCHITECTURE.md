@@ -37,12 +37,11 @@
 - **Adversarial Verification (`skills/gemini/redteam/`)**:
   - `R1` (plan feasibility, data/compute floor, novelty collision), `R2` (data pipeline & zero-leakage split), `R3` (model/mask/loss/fixed-denominator checks), `R4` (raw-prediction recomputation, target-slice regression check, matched-HPO multi-seed `compare_arms`).
 
-### Layer 3: Experimental Workspace Gatekeeper (`exp-kit/` v2.1-final)
-- **Trunk-Anchored Immutability**: `reference-transaction` and `pre-commit` hooks protect `main`/`master`/`origin/HEAD` and locked `contract.json` against `--no-verify`, detached HEAD commits, orphan branches, and pre-lock branch forks.
-- **Exploration vs. Confirmatory Separation**:
-  - `--stage scout`: Fast prototyping without bureaucratic lockouts, structurally unable to pass `verdict keep`.
-  - `--stage confirmatory` & `verdict keep`: Require intact trunk-anchored `contract.json`, verified goal coverage, clean working tree, and matching audit records when `require_audit = true`.
+### Layer 3: Experimental Workspace Gatekeeper (`exp-kit/` v2.3)
+- **Trunk-Anchored Immutability & External Data Sealing**: `reference-transaction` and `pre-commit` hooks protect `main`/`master`/`origin/HEAD` and locked `contract.json` (including `target_slices` and `data_manifest`) against `--no-verify`, detached HEAD commits, orphan branches, and pre-lock branch forks. `baseline_anchor.py` (Layer 1) and `verify_data_manifest` (Layer 3) hash raw external dataset bytes with anti-traversal/anti-symlink/anti-junction checks.
+- **Physical Vault Holdout & Chemical Split Guard**: Human-owned `chmod 700 private_test/` + read-only Apptainer mounts (`optional__prepare_and_eval--VAULT_HOLDOUT.md`) isolate final held-out labels at the OS level, while `check_split_tanimoto_leakage` blocks near-duplicate molecule leakage across train/val/test splits.
+- **Karpathy Single-Variable Loop & Ablation**: `--stage scout` isolates prototyping from `keep`; `verdict discard --reset-worktree <path>` logs dead-ends first and removes only verified secondary worktrees matching the run's repo and non-trunk branch; `assert_leave_one_out_ablation` (`--ablation-json`), `assert_single_hypothesis_scope`, and `--strict-simplicity` reject redundant complexity.
+- **Pre-Flight Sanity Gates**: `assert_y_scrambling_collapses` / `run_y_scrambling_check`, `assert_can_overfit` (N=32), and `assert_beats_floor_baseline` catch leakage, broken gradients, and weak deep models before large GPU runs.
+- **Pre-Registered Hard Slices & Error Diffs**: `assert_target_slices_pass` prevents gaming averages across easy subsets in `compare_arms` and `verdict keep`; `expkit inspect-errors --compare-to <base> --diff-table --top-k 5` surfaces Top-K regressions and improvements strictly on `dev-diag`/`val` while preserving `FINAL_TEST_FORBIDDEN`, `receipt_sha`, and `CASE_TARGETING_FORBIDDEN`.
 - **Statistical & Domain Integrity (`expkit.checks`)**:
-  - `assert_non_vacuous_checks`: Non-empty checks + expected key count + discrete test power reachability (`2^(-n_clusters) * n_comparisons < alpha`).
-  - `assert_domain_bounds_and_baseline_parity`: Physical/domain hard bounds + fair baseline budget verification.
-  - `compare_arms(..., variance_mode=...)`: Explicit `stochastic` / `multistart` / `deterministic` modes.
+  - `assert_non_vacuous_checks`, `assert_domain_bounds_and_baseline_parity`, and `compare_arms(..., variance_mode=...)`.

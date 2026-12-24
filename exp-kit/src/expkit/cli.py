@@ -15,6 +15,7 @@ from .common import (
     ensure_records_repo,
     git,
 )
+from .diagnostics import build_error_diff_table
 from .eval_test import eval_test
 from .freeze import freeze
 from .hooks import install_hooks
@@ -56,6 +57,10 @@ def _main():
     verdict_parser.add_argument("--reason", required=True)
     verdict_parser.add_argument("--failure-class")
     verdict_parser.add_argument("--decision-id")
+    verdict_parser.add_argument("--reset-worktree")
+    verdict_parser.add_argument("--ablation-json")
+    verdict_parser.add_argument("--baseline-run")
+    verdict_parser.add_argument("--strict-simplicity", action="store_true")
     freeze_parser = subcommands.add_parser("freeze")
     freeze_parser.add_argument("--project", required=True)
     freeze_parser.add_argument("--refreeze", action="store_true")
@@ -68,6 +73,7 @@ def _main():
     init_parser.add_argument("name", nargs="?")
     init_parser.add_argument("--name", dest="project_name")
     init_parser.add_argument("--repo", required=True)
+    init_parser.add_argument("--with-chem-templates", action="store_true")
     install_parser = subcommands.add_parser("install-hooks")
     install_parser.add_argument("--repo")
     install_parser.add_argument("--python")
@@ -90,6 +96,9 @@ def _main():
     inspect_parser.add_argument("--project", required=True)
     inspect_parser.add_argument("--compare-to")
     inspect_parser.add_argument("--print-sha", action="store_true")
+    inspect_parser.add_argument("--diff-table", action="store_true")
+    inspect_parser.add_argument("--top-k", type=int, default=5)
+    inspect_parser.add_argument("--split", default="dev-diag")
     reflect_parser = subcommands.add_parser("reflect")
     for name in ("project", "champion", "latest", "hypothesis", "tag", "falsifier"):
         reflect_parser.add_argument("--" + name, required=True)
@@ -102,6 +111,22 @@ def _main():
     recall_parser.add_argument("--project", required=True)
     options = parser.parse_args()
     if options.action == "inspect-errors":
+        if options.diff_table:
+            if not options.compare_to:
+                parser.error("inspect-errors --diff-table requires --compare-to")
+            if options.print_sha:
+                parser.error("inspect-errors --diff-table cannot be combined with --print-sha")
+            diff_result = build_error_diff_table(
+                options.project,
+                options.run_id,
+                options.compare_to,
+                top_k=options.top_k,
+                split=options.split,
+            )
+            print(diff_result["markdown"], end="")
+            return 0
+        if options.split != "dev-diag":
+            parser.error("inspect-errors --split is only valid with --diff-table")
         result = inspect_errors(options.project, options.run_id, compare_to=options.compare_to)
         print(result["receipt_sha"] if options.print_sha else result["block"])
         return 0
@@ -230,7 +255,11 @@ def _main():
     if options.action == "init-project":
         if bool(options.name) == bool(options.project_name):
             init_parser.error("provide one project name as a positional argument or --name")
-        init_project(options.project_name or options.name, options.repo)
+        init_project(
+            options.project_name or options.name,
+            options.repo,
+            with_chem_templates=options.with_chem_templates,
+        )
         return
     if options.action == "install-hooks":
         install_hooks(options.python, options.repo)
@@ -243,6 +272,12 @@ def _main():
             return 1
         return 0
     if options.action == "verdict":
+        ablation_runs = None
+        if options.ablation_json:
+            try:
+                ablation_runs = json.loads(Path(options.ablation_json).read_text())
+            except (OSError, ValueError) as error:
+                raise ValueError(f"invalid --ablation-json file: {error}") from error
         record_verdict(
             options.run_id,
             options.verdict,
@@ -250,6 +285,10 @@ def _main():
             options.project,
             failure_class=options.failure_class,
             decision_id=options.decision_id,
+            reset_worktree=options.reset_worktree,
+            ablation_runs=ablation_runs,
+            baseline_run_id=options.baseline_run,
+            strict_simplicity=options.strict_simplicity,
         )
         return
     if options.action == "freeze":

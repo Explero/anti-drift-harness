@@ -39,7 +39,15 @@ LOCK_TTL_SECONDS = int(os.environ.get("RUNTIME_GUARD_LOCK_TTL", "1500"))
 READONLY_ROLES = frozenset({"research", "review"})
 MAIN_BRANCHES = frozenset({"main", "master"})
 PROTECTED_CONTRACT_KEYS = frozenset(
-    {"claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha"}
+    {
+        "claim_id",
+        "core_e2e_goal",
+        "domain_redlines",
+        "min_clusters",
+        "alpha",
+        "target_slices",
+        "data_manifest",
+    }
 )
 GIT_VALUE_OPTS = frozenset(
     {"-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}

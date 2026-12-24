@@ -3,7 +3,31 @@ import math
 import subprocess
 from pathlib import Path
 
-from .checks import validate_redline_rule
+from .checks import (
+    validate_redline_rule,
+    validate_safe_relative_path,
+    validate_target_slices,
+)
+
+PROTECTED_KEYS = (
+    "claim_id",
+    "core_e2e_goal",
+    "domain_redlines",
+    "min_clusters",
+    "alpha",
+    "target_slices",
+    "data_manifest",
+)
+
+
+def _strict_json_equal(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
 
 
 def validate_contract_gate(
@@ -72,21 +96,25 @@ def validate_contract_gate(
                 candidate = json.loads(result.stdout)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha")
             if isinstance(candidate, dict) and (
                 candidate.get("locked") is True
-                or (candidate.get("locked") is not False and any(k in candidate for k in protected))
+                or (
+                    candidate.get("locked") is not False
+                    and any(k in candidate for k in PROTECTED_KEYS)
+                )
             ):
                 trunk_contract = candidate
                 break
-    if trunk_contract is not None:
-        protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha")
-        if (
-            not isinstance(contract, dict)
-            or any(contract.get(k) != trunk_contract.get(k) for k in protected)
-            or contract.get("locked") is not True
-        ):
-            raise ValueError("CONTRACT_TAMPERED: contract differs from locked trunk contract")
+    if trunk_contract is not None and (
+        not isinstance(contract, dict)
+        or any(
+            (k in trunk_contract) != (k in contract)
+            or (k in trunk_contract and not _strict_json_equal(contract[k], trunk_contract[k]))
+            for k in PROTECTED_KEYS
+        )
+        or contract.get("locked") is not True
+    ):
+        raise ValueError("CONTRACT_TAMPERED: contract differs from locked trunk contract")
     if source is None:
         return None
     required = (
@@ -129,6 +157,16 @@ def validate_contract_gate(
     for rule in contract["domain_redlines"]:
         try:
             validate_redline_rule(rule)
+        except ValueError as error:
+            raise ValueError(f"CONTRACT_INVALID: {error}") from error
+    if "target_slices" in contract:
+        try:
+            validate_target_slices(contract["target_slices"])
+        except ValueError as error:
+            raise ValueError(f"CONTRACT_INVALID: {error}") from error
+    if "data_manifest" in contract:
+        try:
+            validate_safe_relative_path(contract["data_manifest"], "data_manifest")
         except ValueError as error:
             raise ValueError(f"CONTRACT_INVALID: {error}") from error
     if 2 ** (-contract["min_clusters"]) >= alpha:

@@ -799,12 +799,34 @@ def main() -> int:
                 f"HUMAN_REANCHOR=1 must allow `{reanchor_cmd}`",
             )
 
-        # 7. DoD-1 unit sanity for tool_call wrapper
+        # 7. DoD-1 unit sanity for tool_call wrapper & v2.3 protected contract keys
         en, ea = rg._extract_tool(
             "call_mcp_tool",
             {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": {"name": "delegate_task", "arguments": {"role": "review"}}},
         )
         _expect(en == "delegate_task" and ea.get("role") == "review", f"_extract_tool failed: {en}, {ea}")
+        for key_name, key_val in [
+            ("target_slices", [{"name": "ood", "metric": "mae", "direction": "lower", "min_delta": 0.0, "min_n": 20}]),
+            ("data_manifest", "prepare_and_eval/data.sha256"),
+        ]:
+            c_dir = base / f"v23_{key_name}"
+            c_dir.mkdir(parents=True, exist_ok=True)
+            c_file = c_dir / "contract.json"
+            c_file.write_text(json.dumps({key_name: key_val}, indent=2) + "\n", encoding="utf-8")
+            _expect(rg._is_locked_contract(c_file), f"contract with {key_name} must be locked by runtime_guard")
+            _, deny_edit = _run_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "c-v23",
+                    "cwd": str(c_dir),
+                    "toolCall": {"id": "t-v23", "name": "edit_file", "args": {"Path": str(c_file)}},
+                },
+                state_env,
+            )
+            _expect(
+                deny_edit.get("decision") == "deny" and "CONTRACT_LOCKED" in deny_edit.get("reason", ""),
+                f"edit_file on {key_name} contract must be denied: {deny_edit}",
+            )
 
     print("ALL RUNTIME_GUARD DoD-1 & DoD-2 TESTS PASSED (including P0-01..P0-05 & P1-03 red-team probes)!")
     return 0
