@@ -17,7 +17,7 @@ from pathlib import Path
 
 PROTECTED_KEYS = (
     "claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha",
-    "target_slices", "data_manifest",
+    "target_slices", "data_manifest", "ablation_policy",
     "locked", "frozen_paths", "core_paths", "smoke_cmd", "require_signed_tag",
 )
 BASELINE_TAG_RE = re.compile(r"^baseline/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
@@ -253,9 +253,18 @@ def _run_smoke_cmd(cmd: str, cwd: Path, timeout: int = 15) -> tuple[int, str]:
     return proc.returncode, msg
 
 
-_WIN_RESERVED_NAMES = frozenset(
-    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+_WIN_RESERVED_RE = re.compile(
+    r"^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b2\u00b3\u00b9])$",
+    re.IGNORECASE,
 )
+
+
+def _is_win_reserved_segment(part: str) -> bool:
+    stem = part.split(".", 1)[0].rstrip(" ")
+    if _WIN_RESERVED_RE.fullmatch(stem):
+        return True
+    isreserved = getattr(os.path, "isreserved", None)
+    return bool(isreserved is not None and isreserved(part))
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -310,7 +319,7 @@ def _safe_manifest_entry_path(raw: object) -> tuple[str | None, str | None]:
             or part in {".", ".."}
             or part != part.strip()
             or part.endswith(".")
-            or part.split(".", 1)[0].lower() in _WIN_RESERVED_NAMES
+            or _is_win_reserved_segment(part)
         ):
             return None, f"manifest entry path segment is unsafe: {raw!r}"
     p = Path(norm)
@@ -379,25 +388,46 @@ def _parse_data_manifest(raw_bytes: bytes, manifest_rel: str) -> tuple[list[tupl
     return entries, None, None
 
 
-def _open_and_hash_safe(root_resolved: Path, rel: str) -> tuple[str | None, tuple[int, int] | None, str | None, str | None]:
+def _open_and_hash_safe(
+    root_resolved: Path, rel: str, *, root_fd: int | None = None
+) -> tuple[str | None, tuple[int, int] | None, str | None, str | None]:
     parts = Path(rel).parts
     if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
         dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         cur_fd = None
+        owns_cur = False
         file_fd = None
         try:
-            cur_fd = os.open(str(root_resolved), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            if root_fd is not None:
+                cur_fd = root_fd
+                owns_cur = False
+            else:
+                cur_fd = os.open(
+                    str(root_resolved),
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                )
+                owns_cur = True
             for part in parts[:-1]:
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-                os.close(cur_fd)
+                if owns_cur:
+                    os.close(cur_fd)
                 cur_fd = next_fd
+                owns_cur = True
             file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = None
+            if owns_cur:
+                os.close(cur_fd)
+                cur_fd = None
+                owns_cur = False
             st_fd = os.fstat(file_fd)
             if not stat.S_ISREG(st_fd.st_mode):
                 os.close(file_fd)
+                file_fd = None
                 return None, None, "DATA_MANIFEST_MISSING", f"data_manifest entry is not a regular file: {rel}"
             h = hashlib.sha256()
             with os.fdopen(file_fd, "rb") as fh:
@@ -415,7 +445,7 @@ def _open_and_hash_safe(root_resolved: Path, rel: str) -> tuple[str | None, tupl
                 return None, None, "DATA_MANIFEST_UNSAFE_PATH", f"symlink/unsafe component in data_manifest path: {rel}"
             return None, None, "DATA_MANIFEST_MISSING", f"cannot open data_manifest file {rel}: {exc}"
         finally:
-            if cur_fd is not None:
+            if owns_cur and cur_fd is not None:
                 os.close(cur_fd)
             if file_fd is not None:
                 os.close(file_fd)
@@ -500,16 +530,41 @@ def _verify_data_manifest(
         return 0, "DATA_MANIFEST_MISSING", f"data_root does not exist or is not a directory: {chosen_root}"
     root_resolved = root_path.resolve()
 
+    root_fd: int | None = None
+    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+        try:
+            st_root_lstat = os.lstat(root_resolved)
+            root_fd = os.open(
+                str(root_resolved),
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            )
+            st_root_fd = os.fstat(root_fd)
+            if not stat.S_ISDIR(st_root_fd.st_mode) or (st_root_fd.st_dev, st_root_fd.st_ino) != (
+                st_root_lstat.st_dev,
+                st_root_lstat.st_ino,
+            ):
+                os.close(root_fd)
+                return 0, "DATA_MANIFEST_UNSAFE_PATH", f"data_root changed during open: {chosen_root}"
+        except OSError as exc:
+            if root_fd is not None:
+                os.close(root_fd)
+            code = "DATA_MANIFEST_UNSAFE_PATH" if getattr(exc, "errno", None) in {errno.ELOOP, errno.ENOTDIR} else "DATA_MANIFEST_MISSING"
+            return 0, code, f"unsafe or unreadable data_root {chosen_root}: {exc}"
+
     seen_identities: set[tuple[int, int]] = set()
-    for rel, expected_sha in entries:
-        actual_sha, ident, err_code, err_msg = _open_and_hash_safe(root_resolved, rel)
-        if err_code or actual_sha is None or ident is None:
-            return 0, err_code or "DATA_MANIFEST_MISSING", err_msg or f"failed verifying {rel}"
-        if ident in seen_identities:
-            return 0, "BASELINE_CONTRACT_DRIFT", f"duplicate underlying file identity in data_manifest: {rel}"
-        seen_identities.add(ident)
-        if actual_sha != expected_sha:
-            return 0, "DATA_MANIFEST_MISMATCH", f"sha256 mismatch for {rel}: expected {expected_sha[:12]}, got {actual_sha[:12]}"
+    try:
+        for rel, expected_sha in entries:
+            actual_sha, ident, err_code, err_msg = _open_and_hash_safe(root_resolved, rel, root_fd=root_fd)
+            if err_code or actual_sha is None or ident is None:
+                return 0, err_code or "DATA_MANIFEST_MISSING", err_msg or f"failed verifying {rel}"
+            if ident in seen_identities:
+                return 0, "BASELINE_CONTRACT_DRIFT", f"duplicate underlying file identity in data_manifest: {rel}"
+            seen_identities.add(ident)
+            if actual_sha != expected_sha:
+                return 0, "DATA_MANIFEST_MISMATCH", f"sha256 mismatch for {rel}: expected {expected_sha[:12]}, got {actual_sha[:12]}"
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
     return len(entries), None, None
 
 

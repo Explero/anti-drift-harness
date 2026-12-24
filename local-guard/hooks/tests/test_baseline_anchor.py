@@ -758,6 +758,27 @@ def main() -> int:
                 f'{{"train.bin": "{"0" * 64}", "train.bin": "{h1}"}}',
                 "BASELINE_CONTRACT_DRIFT",
             ),
+            (
+                "win_reserved_con_space",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({"CON .txt": h1}),
+                "DATA_MANIFEST_UNSAFE_PATH",
+            ),
+            (
+                "win_reserved_com_sup1",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({"COM\u00b9.txt": h1}),
+                "DATA_MANIFEST_UNSAFE_PATH",
+            ),
+            (
+                "win_reserved_conin",
+                ["contract.json", "locked/eval.py", "prepare_and_eval/"],
+                "prepare_and_eval/data.json",
+                json.dumps({"CONIN$": h1}),
+                "DATA_MANIFEST_UNSAFE_PATH",
+            ),
         ]:
             rcase = base / f"dm_{case_name}"
             _init_git_repo(rcase)

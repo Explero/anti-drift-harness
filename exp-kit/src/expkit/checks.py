@@ -11,35 +11,26 @@ import statistics
 from collections.abc import Mapping
 from pathlib import Path
 
+from ._strict_io import load_json_no_dups
 from .chem import check_split_tanimoto_leakage  # noqa: F401
 from .v1_guards import GuardError
 
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$")
 _TARGET_SLICE_KEYS = frozenset({"name", "metric", "direction", "min_delta", "min_n"})
-_WIN_RESERVED_NAMES = frozenset(
-    {
-        "con",
-        "prn",
-        "aux",
-        "nul",
-        *(f"com{i}" for i in range(1, 10)),
-        *(f"lpt{i}" for i in range(1, 10)),
-    }
+_WIN_RESERVED_RE = re.compile(
+    r"^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b2\u00b3\u00b9])$",
+    re.IGNORECASE,
 )
 _BOUNDARY_TOL = 1e-12
 
 
-def load_json_no_dups(raw_text, label="JSON"):
-    def _no_dup_pairs(pairs):
-        out = {}
-        for key, value in pairs:
-            if key in out:
-                raise ValueError(f"duplicate JSON key {key!r} in {label}")
-            out[key] = value
-        return out
-
-    return json.loads(raw_text.lstrip("\ufeff"), object_pairs_hook=_no_dup_pairs)
+def _is_win_reserved_segment(part: str) -> bool:
+    stem = part.split(".", 1)[0].rstrip(" ")
+    if _WIN_RESERVED_RE.fullmatch(stem):
+        return True
+    isreserved = getattr(os.path, "isreserved", None)
+    return bool(isreserved is not None and isreserved(part))
 
 _REDLINE_KEYS = {
     "field",
@@ -713,11 +704,12 @@ def compare_arms(
         "mean_candidate": mean_candidate,
     }
     if target_slices is not None:
+        overall_non_regressed = verdict != "LOSS" and delta >= -_BOUNDARY_TOL
         result["slice_results"] = assert_target_slices_pass(
             candidate_slice_metrics,
             baseline_slice_metrics,
             target_slices,
-            overall_passed=(verdict == "WIN"),
+            overall_passed=overall_non_regressed,
         )
     return result
 
@@ -744,7 +736,7 @@ def validate_safe_relative_path(raw_path, field_name="path"):
             or part in {".", ".."}
             or part != part.strip()
             or part.endswith(".")
-            or part.split(".", 1)[0].lower() in _WIN_RESERVED_NAMES
+            or _is_win_reserved_segment(part)
         ):
             raise ValueError(f"{field_name} has unsafe path segment: {raw_path!r}")
     parsed = Path(norm)
@@ -766,7 +758,9 @@ def _is_link_or_reparse(path: Path) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
-def _open_and_hash_safe_file(root_resolved: Path, rel: str) -> tuple[str, tuple[int, int]]:
+def _open_and_hash_safe_file(
+    root_resolved: Path, rel: str, *, root_fd: int | None = None
+) -> tuple[str, tuple[int, int]]:
     parts = Path(rel).parts
     if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
         dir_flags = (
@@ -775,18 +769,33 @@ def _open_and_hash_safe_file(root_resolved: Path, rel: str) -> tuple[str, tuple[
             | os.O_NOFOLLOW
             | getattr(os, "O_CLOEXEC", 0)
         )
-        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         cur_fd = None
+        owns_cur = False
         file_fd = None
         try:
-            cur_fd = os.open(str(root_resolved), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            if root_fd is not None:
+                cur_fd = root_fd
+                owns_cur = False
+            else:
+                cur_fd = os.open(str(root_resolved), dir_flags)
+                owns_cur = True
             for part in parts[:-1]:
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-                os.close(cur_fd)
+                if owns_cur:
+                    os.close(cur_fd)
                 cur_fd = next_fd
+                owns_cur = True
             file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = None
+            if owns_cur:
+                os.close(cur_fd)
+                cur_fd = None
+                owns_cur = False
             st_fd = os.fstat(file_fd)
             if not stat.S_ISREG(st_fd.st_mode):
                 raise GuardError("DATA_MANIFEST_MISSING", f"not a regular file: {rel}")
@@ -807,7 +816,7 @@ def _open_and_hash_safe_file(root_resolved: Path, rel: str) -> tuple[str, tuple[
                 ) from error
             raise GuardError("DATA_MANIFEST_MISSING", f"cannot open data file: {rel}") from error
         finally:
-            if cur_fd is not None:
+            if owns_cur and cur_fd is not None:
                 os.close(cur_fd)
             if file_fd is not None:
                 os.close(file_fd)
@@ -924,19 +933,56 @@ def verify_data_manifest(manifest_path, data_root):
     if not entries:
         raise GuardError("DATA_MANIFEST_MISMATCH", "manifest contains zero entries")
 
+    root_fd = None
+    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+        try:
+            st_root_lstat = os.lstat(root_resolved)
+            root_fd = os.open(
+                str(root_resolved),
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | os.O_NOFOLLOW
+                | getattr(os, "O_CLOEXEC", 0),
+            )
+            st_root_fd = os.fstat(root_fd)
+            if not stat.S_ISDIR(st_root_fd.st_mode) or (
+                st_root_fd.st_dev,
+                st_root_fd.st_ino,
+            ) != (st_root_lstat.st_dev, st_root_lstat.st_ino):
+                raise GuardError(
+                    "DATA_MANIFEST_UNSAFE_PATH", f"data_root changed during open: {rpath}"
+                )
+        except GuardError:
+            if root_fd is not None:
+                os.close(root_fd)
+            raise
+        except OSError as error:
+            if root_fd is not None:
+                os.close(root_fd)
+            code = (
+                "DATA_MANIFEST_UNSAFE_PATH"
+                if error.errno in {errno.ELOOP, errno.ENOTDIR}
+                else "DATA_MANIFEST_MISSING"
+            )
+            raise GuardError(code, f"unsafe or unreadable data_root {rpath}: {error}") from error
+
     seen_identities = set()
-    for rel, expected_sha in entries:
-        actual_sha, ident = _open_and_hash_safe_file(root_resolved, rel)
-        if ident in seen_identities:
-            raise GuardError(
-                "DATA_MANIFEST_MISMATCH", f"duplicate underlying file identity: {rel}"
-            )
-        seen_identities.add(ident)
-        if actual_sha != expected_sha:
-            raise GuardError(
-                "DATA_MANIFEST_MISMATCH",
-                f"{rel}: expected {expected_sha[:12]}, got {actual_sha[:12]}",
-            )
+    try:
+        for rel, expected_sha in entries:
+            actual_sha, ident = _open_and_hash_safe_file(root_resolved, rel, root_fd=root_fd)
+            if ident in seen_identities:
+                raise GuardError(
+                    "DATA_MANIFEST_MISMATCH", f"duplicate underlying file identity: {rel}"
+                )
+            seen_identities.add(ident)
+            if actual_sha != expected_sha:
+                raise GuardError(
+                    "DATA_MANIFEST_MISMATCH",
+                    f"{rel}: expected {expected_sha[:12]}, got {actual_sha[:12]}",
+                )
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
     return {"ok": True, "checked": len(entries)}
 
 
@@ -1035,7 +1081,8 @@ def assert_target_slices_pass(
         cand_val = _finite_number(cand[metric], f"candidate[{name}][{metric}]")
         base_val = _finite_number(base[metric], f"baseline[{name}][{metric}]")
         gain = (cand_val - base_val) if direction == "higher" else (base_val - cand_val)
-        if gain + _BOUNDARY_TOL < min_delta:
+        tol = min(_BOUNDARY_TOL, min_delta * 1e-9) if min_delta > 0.0 else _BOUNDARY_TOL
+        if (min_delta > 0.0 and gain <= 0.0) or (gain + tol < min_delta):
             raise GuardError(
                 "TARGET_SLICE_REGRESSION",
                 f"slice {name!r} ({metric}): gain={gain:.6g} < min_delta={min_delta:.6g} "
@@ -1247,10 +1294,11 @@ def run_y_scrambling_check(
         n_permutations=n_permutations,
         random_state=random_state,
     )
-    if float(sk_pvalue) >= float(alpha):
+    sk_p = _finite_number(sk_pvalue, "sk_pvalue")
+    if not 0.0 < sk_p <= 1.0 or sk_p >= float(alpha):
         raise GuardError(
             "Y_SCRAMBLE_LEAKAGE_DETECTED",
-            f"sklearn permutation_test_score p={float(sk_pvalue):.6g} >= alpha={alpha}",
+            f"sklearn permutation_test_score p={sk_p:.6g} >= alpha={alpha}",
         )
     dummy = dummy_estimator
     if dummy is None:
@@ -1316,6 +1364,7 @@ def assert_beats_floor_baseline(
             "candidate_scores, floor_scores, and dummy_scores must have aligned seed counts "
             f"(got {len(cand)}, {len(floor)}, {len(dummy)})"
         )
+    margin_tol = min(_BOUNDARY_TOL, margin * 1e-9)
     for idx, (c_val, f_val, d_val) in enumerate(zip(cand, floor, dummy, strict=True)):
         d_diff = (c_val - d_val) if higher_is_better else (d_val - c_val)
         f_diff = (c_val - f_val) if higher_is_better else (f_val - c_val)
@@ -1324,9 +1373,7 @@ def assert_beats_floor_baseline(
                 "FLOOR_BASELINE_NOT_BEATEN",
                 f"seed[{idx}] candidate ({c_val:.6g}) fails to beat dummy ({d_val:.6g})",
             )
-        seed_beats = (
-            (f_diff > 0.0) if margin == 0.0 else (f_diff + _BOUNDARY_TOL >= margin)
-        )
+        seed_beats = f_diff > 0.0 and (margin == 0.0 or f_diff + margin_tol >= margin)
         if not seed_beats:
             raise GuardError(
                 "FLOOR_BASELINE_NOT_BEATEN",
@@ -1343,10 +1390,8 @@ def assert_beats_floor_baseline(
             "FLOOR_BASELINE_NOT_BEATEN",
             f"candidate ({cand_mean:.6g}) fails to beat dummy ({dummy_mean:.6g})",
         )
-    beat_floor = (
-        (margin_vs_floor > 0.0)
-        if margin == 0.0
-        else (margin_vs_floor + _BOUNDARY_TOL >= margin)
+    beat_floor = margin_vs_floor > 0.0 and (
+        margin == 0.0 or margin_vs_floor + margin_tol >= margin
     )
     if not beat_floor:
         raise GuardError(

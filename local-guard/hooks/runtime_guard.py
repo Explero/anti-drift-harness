@@ -47,6 +47,7 @@ PROTECTED_CONTRACT_KEYS = frozenset(
         "alpha",
         "target_slices",
         "data_manifest",
+        "ablation_policy",
     }
 )
 GIT_VALUE_OPTS = frozenset(
@@ -422,15 +423,8 @@ def _is_link_or_reparse(path: Path) -> bool:
 
 def _is_locked_contract(path: Path) -> bool:
     norm_name = _normalize_win_name(path.name)
-    if norm_name != "contract.json":
-        try:
-            resolved = path.resolve()
-        except OSError:
-            return False
-        if _normalize_win_name(resolved.name) != "contract.json":
-            return False
-        candidate = resolved
-    else:
+    candidate: Path | None = None
+    if norm_name == "contract.json":
         canonical = path.parent / "contract.json"
         if path.name != "contract.json" and canonical.is_file():
             candidate = canonical
@@ -439,6 +433,28 @@ def _is_locked_contract(path: Path) -> bool:
         elif canonical.is_file():
             candidate = canonical
         else:
+            return False
+    else:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if _normalize_win_name(resolved.name) == "contract.json" and resolved.is_file():
+            candidate = resolved
+        elif path.is_file():
+            check_cands = [path.parent / "contract.json"]
+            git_root = _find_git_root(path.parent)
+            if git_root is not None:
+                check_cands.append(git_root / "contract.json")
+            for cc in check_cands:
+                if cc.is_file():
+                    try:
+                        if os.path.samefile(path, cc):
+                            candidate = cc
+                            break
+                    except OSError:
+                        continue
+        if candidate is None:
             return False
     if not candidate.is_file():
         return False

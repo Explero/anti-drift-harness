@@ -75,7 +75,7 @@ if [ "$1" = "prepared" ]; then
                 git rev-parse -q --verify "$trunk_ref" >/dev/null 2>&1 || continue
                 git show "$trunk_ref:contract.json" 2>/dev/null | python3 -c '
 import json, sys
-protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest")
+protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest", "ablation_policy")
 try: value = json.load(sys.stdin)
 except Exception: raise SystemExit(1)
 raise SystemExit(0 if isinstance(value, dict) and (value.get("locked") is True or (value.get("locked") is not False and any(k in value for k in protected))) else 1)
@@ -88,13 +88,29 @@ def eq(a, b):
     if isinstance(a, dict): return a.keys() == b.keys() and all(eq(a[k], b[k]) for k in a)
     if isinstance(a, list): return len(a) == len(b) and all(eq(x, y) for x, y in zip(a, b))
     return a == b
+def nd(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out: raise ValueError("dup")
+        out[k] = v
+    return out
+def norm_fp(raw):
+    fp = str(raw).strip().replace("\\\\", "/").rstrip("/")
+    while fp.startswith("./"): fp = fp[2:]
+    return fp
 before=json.load(sys.stdin); new=sys.argv[1:][0]
-protected=("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest")
-try: after=json.loads(subprocess.run(["git","show",new+":contract.json"],check=True,capture_output=True,text=True).stdout)
+protected=("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest", "ablation_policy")
+try: after=json.loads(subprocess.run(["git","show",new+":contract.json"],check=True,capture_output=True,text=True).stdout, object_pairs_hook=nd)
 except Exception: print("BLOCKED BY REFERENCE-TRANSACTION: locked contract deleted or invalid",file=sys.stderr); raise SystemExit(1)
 if not isinstance(after,dict) or any((k in before)!=(k in after) or (k in before and not eq(before[k],after[k])) for k in protected) or (before.get("locked") is True and after.get("locked") is not True):
  print("BLOCKED BY REFERENCE-TRANSACTION: locked contract changed",file=sys.stderr); raise SystemExit(1)
-' "$new" || exit 1
+for raw_fp in (before.get("frozen_paths") or []):
+ fp = norm_fp(raw_fp)
+ if not fp or fp.lower() == "contract.json": continue
+ a = subprocess.run(["git","rev-parse","-q","--verify",sys.argv[2]+":"+fp],capture_output=True,text=True).stdout.strip()
+ b = subprocess.run(["git","rev-parse","-q","--verify",new+":"+fp],capture_output=True,text=True).stdout.strip()
+ if a != b: print("BLOCKED BY REFERENCE-TRANSACTION: frozen_path "+fp+" changed",file=sys.stderr); raise SystemExit(1)
+' "$new" "$trunk_ref" || exit 1
             done
             if [ "$trunk_locked" -eq 0 ]; then
             base_oid="$old"
@@ -120,7 +136,7 @@ def eq(a, b):
 raw = sys.stdin.read()
 if not raw:
     raise SystemExit(0)
-protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest")
+protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest", "ablation_policy")
 try:
     before = json.loads(raw)
 except Exception:
@@ -132,11 +148,21 @@ locked = before.get("locked") is True or (
 )
 if not locked:
     raise SystemExit(0)
-new, = sys.argv[1:]
+new, base_ref = sys.argv[1:3]
+def nd(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out: raise ValueError("dup")
+        out[k] = v
+    return out
+def norm_fp(raw):
+    fp = str(raw).strip().replace("\\\\", "/").rstrip("/")
+    while fp.startswith("./"): fp = fp[2:]
+    return fp
 try:
     after_raw = subprocess.run(["git", "show", new + ":contract.json"],
         check=True, capture_output=True, text=True).stdout
-    after = json.loads(after_raw)
+    after = json.loads(after_raw, object_pairs_hook=nd)
 except Exception:
     print("BLOCKED BY REFERENCE-TRANSACTION: locked contract deleted or invalid",
           file=sys.stderr)
@@ -145,7 +171,16 @@ if not isinstance(after, dict) or any((k in before) != (k in after) or (k in bef
         or (before.get("locked") is True and after.get("locked") is not True):
     print("BLOCKED BY REFERENCE-TRANSACTION: locked contract changed", file=sys.stderr)
     raise SystemExit(1)
-' "$new" || exit 1
+for raw_fp in (before.get("frozen_paths") or []):
+    fp = norm_fp(raw_fp)
+    if not fp or fp.lower() == "contract.json":
+        continue
+    a = subprocess.run(["git", "rev-parse", "-q", "--verify", base_ref + ":" + fp], capture_output=True, text=True).stdout.strip()
+    b = subprocess.run(["git", "rev-parse", "-q", "--verify", new + ":" + fp], capture_output=True, text=True).stdout.strip()
+    if a != b:
+        print("BLOCKED BY REFERENCE-TRANSACTION: frozen_path " + fp + " changed", file=sys.stderr)
+        raise SystemExit(1)
+' "$new" "$base_oid" || exit 1
             elif [ "$skip_contract" -eq 0 ] \
                 && [ "$old" = "0000000000000000000000000000000000000000" ]; then
                 for existing_ref in $(git for-each-ref --format='%(refname)' refs/heads/); do
@@ -164,7 +199,7 @@ try:
     before = json.loads(raw)
 except Exception:
     raise SystemExit(0)
-protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest")
+protected = ("claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha", "frozen_paths", "target_slices", "data_manifest", "ablation_policy")
 locked = isinstance(before, dict) and (before.get("locked") is True or
     (before.get("locked") is not False and any(k in before for k in protected)))
 if not locked:
@@ -225,7 +260,7 @@ def eq(a, b):
     if isinstance(a, dict): return a.keys() == b.keys() and all(eq(a[k], b[k]) for k in a)
     if isinstance(a, list): return len(a) == len(b) and all(eq(x, y) for x, y in zip(a, b))
     return a == b
-protected = ('claim_id', 'core_e2e_goal', 'domain_redlines', 'min_clusters', 'alpha', 'frozen_paths', 'target_slices', 'data_manifest')
+protected = ('claim_id', 'core_e2e_goal', 'domain_redlines', 'min_clusters', 'alpha', 'frozen_paths', 'target_slices', 'data_manifest', 'ablation_policy')
 head_exists, stage_exists = map(int, sys.argv[1:3])
 trunk_dir = Path(sys.argv[3])
 paths = sys.argv[4:]

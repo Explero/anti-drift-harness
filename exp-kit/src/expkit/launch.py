@@ -277,13 +277,14 @@ def launch(options):
     )
     gpu = [line.strip() for line in gpu_result.stdout.splitlines()] or None
     contract_path = root / "contract.json"
-    contract_sha = (
-        hashlib.sha256(contract_path.read_bytes()).hexdigest()
+    contract_extra = (
+        {"contract_sha256": hashlib.sha256(contract_path.read_bytes()).hexdigest()}
         if contract_path.is_file()
-        else None
+        else {}
     )
     manifest = {
         **provenance,
+        **contract_extra,
         "hyp_type": hyp_type,
         "hyp_fingerprint": hyp_fingerprint,
         "failure_class": None,
@@ -293,7 +294,6 @@ def launch(options):
         "stage": options.stage,
         "launched_by_agent": launched_by_agent,
         "claim_id": options.claim,
-        "contract_sha256": contract_sha,
         "repo_path": str(Path.cwd()),
         "git_branch": git("branch", "--show-current") or None,
         "git_sha": git_sha,

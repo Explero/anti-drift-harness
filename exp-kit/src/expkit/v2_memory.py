@@ -14,6 +14,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ._strict_io import load_run_split_manifest, read_jsonl_no_dups
 from .common import DEFAULT_RECORDS_ROOT, DEFAULT_RUNS_ROOT
 from .v1_guards import GuardError, check_id_sets
 
@@ -152,7 +153,7 @@ def load_predictions(run_dir, python_bin=None):
         _fail("AMBIGUOUS_PREDICTIONS", "both preds.parquet and preds.jsonl exist")
     if jl.exists():
         try:
-            rows = _read(jl, "lines")
+            rows = read_jsonl_no_dups(jl)
         except (ValueError, UnicodeError) as err:
             _fail("MALFORMED_PREDS", str(err))
     else:
@@ -265,33 +266,33 @@ def inspect_errors(project, run_id, compare_to=None, runs_root=None, records_roo
     runs, records, cfg, *_ = _state(project, runs_root, records_root)
 
     def load_hard(rid):
-        d, rel = runs / rid, "prepare_and_eval/split_manifest.json"
+        d = runs / rid
         mf = _read(d / "manifest.json")
         ver = mf.get("eval_version", cfg.get("eval_version", TAGGER_VERSION))
-        sp, test_ids = _read(d / "code" / rel) or _read(d / rel), set()
-        if sp:
-            s = sp.get("splits", sp)
-            ds, vs, ts = s.get("dev-diag", []), s.get("val", []), s.get("test", [])
-            test_ids = set(map(str, ts))
-            if ds and vs:
-                check_id_sets(ds, vs, ts)
-            elif ds and test_ids:
-                check_id_sets(ds, ts, validation_split="test")
+        dev_allowed, _, test_ids = load_run_split_manifest(d)
         rows = load_predictions(d, mf.get("python"))
         for r in rows:
+            sid = str(r["sample_id"]).strip()
             sp_n = str(r.get("split", "")).strip().casefold()
-            if sp_n in _FINAL_SPLITS or str(r["sample_id"]) in test_ids:
+            if not sid:
+                _fail("MALFORMED_PREDS", "blank sample_id")
+            if sp_n in _FINAL_SPLITS or sid in test_ids:
                 _fail("FINAL_TEST_FORBIDDEN", "final-test predictions are forbidden")
             if r.get("split") not in {"train", "dev-diag", "val"}:
                 _fail("MALFORMED_PREDS", f"invalid split {r.get('split')!r}")
-        dev_ids = [str(r["sample_id"]) for r in rows if r["split"] == "dev-diag"]
-        if dev_ids and (val_ids := [str(r["sample_id"]) for r in rows if r["split"] == "val"]):
+        dev_ids = [str(r["sample_id"]).strip() for r in rows if r["split"] == "dev-diag"]
+        val_ids = [str(r["sample_id"]).strip() for r in rows if r["split"] == "val"]
+        if dev_ids and val_ids:
             check_id_sets(dev_ids, val_ids)
         hs = [dict(r) for r in rows if r.get("split") == "dev-diag" and r.get("hard_slice", True)]
         if len(hs) < 150:
             _fail("BLOCKED_INSUFFICIENT_DEV_DIAG", f"BLOCKED: n_hard_dev={len(hs)} < 150")
-        _ = len({str(r["sample_id"]) for r in hs}) == len(hs) or _fail("MALFORMED_PREDS", "dup ID")
+        if len({str(r["sample_id"]).strip() for r in hs}) != len(hs):
+            _fail("MALFORMED_PREDS", "dup ID")
         for r in hs:
+            sid = str(r["sample_id"]).strip()
+            if dev_allowed is not None and sid not in dev_allowed:
+                _fail("FINAL_TEST_FORBIDDEN", f"sample_id {sid!r} not in dev-diag manifest")
             _ = (_is_num(r["y_true"]) and _is_num(r["y_pred"])) or _fail("MALFORMED_PREDS", "nan")
             sm, raw = r.get("smiles"), set(r.get("tags", [])) & VALID_TAGS
             r["tags"] = tag_reaction_smiles(sm, ver) if sm else sorted(raw)

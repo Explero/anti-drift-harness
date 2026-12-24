@@ -5,9 +5,9 @@ import math
 import statistics
 from collections.abc import Sequence
 
+from ._strict_io import FINAL_SPLITS, load_run_split_manifest
 from .v1_guards import GuardError, check_id_sets
 from .v2_memory import (
-    _FINAL_SPLITS,
     TAGGER_VERSION,
     _fail,
     _is_num,
@@ -17,11 +17,6 @@ from .v2_memory import (
 )
 
 _ALLOWED_DIFF_SPLITS = frozenset({"dev-diag", "val"})
-_TEST_MANIFEST_KEYS = frozenset(
-    {*_FINAL_SPLITS, *(f"{name}_ids" for name in _FINAL_SPLITS)}
-)
-_DEV_MANIFEST_KEYS = frozenset({"dev-diag", "dev_diag", "dev-diag_ids", "dev_diag_ids"})
-_VAL_MANIFEST_KEYS = frozenset({"val", "val_ids"})
 
 
 def _escape_md_cell(value: object) -> str:
@@ -32,76 +27,11 @@ def _escape_md_cell(value: object) -> str:
     return text.replace("`", r"\`")
 
 
-def _normalize_id_list(raw: object, key_name: str) -> set[str]:
-    if not isinstance(raw, list):
-        _fail("MALFORMED_PREDS", f"split_manifest entry {key_name!r} must be a list")
-    out: set[str] = set()
-    for item in raw:
-        norm = str(item).strip()
-        if not norm:
-            _fail("EMPTY_SPLIT_SET", f"blank sample ID in split_manifest[{key_name!r}]")
-        out.add(norm)
-    return out
-
-
-def _extract_split_manifest_sets(
-    split_manifest: object,
-) -> tuple[set[str] | None, set[str] | None, set[str]]:
-    if not isinstance(split_manifest, dict):
-        _fail("MALFORMED_PREDS", "split_manifest.json must be a JSON object")
-    containers: list[dict] = [split_manifest]
-    nested = split_manifest.get("splits")
-    if nested is not None:
-        if not isinstance(nested, dict):
-            _fail("MALFORMED_PREDS", "split_manifest['splits'] must be a JSON object")
-        containers.append(nested)
-
-    dev_sets: list[set[str]] = []
-    val_sets: list[set[str]] = []
-    test_ids: set[str] = set()
-    for mapping in containers:
-        for raw_key, raw_val in mapping.items():
-            if raw_key == "splits":
-                continue
-            key_norm = str(raw_key).strip().casefold()
-            if key_norm in _TEST_MANIFEST_KEYS or (
-                "test" in key_norm and key_norm not in _DEV_MANIFEST_KEYS
-            ) or "holdout" in key_norm:
-                test_ids |= _normalize_id_list(raw_val, str(raw_key))
-            elif key_norm in _DEV_MANIFEST_KEYS:
-                dev_sets.append(_normalize_id_list(raw_val, str(raw_key)))
-            elif key_norm in _VAL_MANIFEST_KEYS:
-                val_sets.append(_normalize_id_list(raw_val, str(raw_key)))
-
-    if len(dev_sets) > 1 and any(s != dev_sets[0] for s in dev_sets[1:]):
-        _fail("MALFORMED_PREDS", "ambiguous dev-diag entries in split_manifest.json")
-    if len(val_sets) > 1 and any(s != val_sets[0] for s in val_sets[1:]):
-        _fail("MALFORMED_PREDS", "ambiguous val entries in split_manifest.json")
-    dev_allowed = dev_sets[0] if dev_sets else None
-    val_allowed = val_sets[0] if val_sets else None
-
-    if dev_allowed and val_allowed:
-        check_id_sets(sorted(dev_allowed), sorted(val_allowed), sorted(test_ids))
-    elif dev_allowed and test_ids and (dev_allowed & test_ids):
-        _fail("TEST_SET_CONTAMINATION", "dev-diag IDs overlap held-out test IDs")
-    elif val_allowed and test_ids and (val_allowed & test_ids):
-        _fail("TEST_SET_CONTAMINATION", "val IDs overlap held-out test IDs")
-    return dev_allowed, val_allowed, test_ids
-
-
 def _load_validated_split(runs, cfg, run_id: str, split: str) -> tuple[dict[str, dict], str]:
     run_dir = runs / run_id
     manifest = _read(run_dir / "manifest.json")
     eval_ver = manifest.get("eval_version", cfg.get("eval_version", TAGGER_VERSION))
-    rel = "prepare_and_eval/split_manifest.json"
-    code_sp = _read(run_dir / "code" / rel)
-    root_sp = _read(run_dir / rel)
-    split_manifest = code_sp or root_sp
-    dev_allowed: set[str] | None = None
-    val_allowed: set[str] | None = None
-    test_ids: set[str] = set()
-    if split_manifest:
-        dev_allowed, val_allowed, test_ids = _extract_split_manifest_sets(split_manifest)
+    dev_allowed, val_allowed, test_ids = load_run_split_manifest(run_dir)
 
     rows = load_predictions(run_dir, manifest.get("python"))
     for row in rows:
@@ -109,7 +39,7 @@ def _load_validated_split(runs, cfg, run_id: str, split: str) -> tuple[dict[str,
         if not sid:
             _fail("MALFORMED_PREDS", "blank sample_id in predictions")
         sp_norm = str(row.get("split", "")).strip().casefold()
-        if sp_norm in _FINAL_SPLITS or sid in test_ids:
+        if sp_norm in FINAL_SPLITS or sid in test_ids:
             _fail("FINAL_TEST_FORBIDDEN", "final-test predictions are forbidden")
         if row.get("split") not in {"train", "dev-diag", "val"}:
             _fail("MALFORMED_PREDS", f"invalid split {row.get('split')!r}")
@@ -191,7 +121,7 @@ def build_error_diff_table(
     if not isinstance(split, str) or not split.strip():
         _fail("MALFORMED_PREDS", "split must be 'dev-diag' or 'val'")
     split_norm = split.strip()
-    if split_norm.casefold() in _FINAL_SPLITS:
+    if split_norm.casefold() in FINAL_SPLITS:
         _fail("FINAL_TEST_FORBIDDEN", f"final-test split {split!r} is forbidden")
     if split_norm not in _ALLOWED_DIFF_SPLITS:
         _fail("MALFORMED_PREDS", f"diff table only supports dev-diag or val, got {split!r}")

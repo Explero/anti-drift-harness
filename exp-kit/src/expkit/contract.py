@@ -21,6 +21,7 @@ PROTECTED_KEYS = (
     "frozen_paths",
     "target_slices",
     "data_manifest",
+    "ablation_policy",
 )
 
 
@@ -90,6 +91,7 @@ def validate_contract_gate(
         if candidate_ref not in candidates:
             candidates.append(candidate_ref)
     trunk_contract = None
+    trunk_ref = None
     for ref in candidates if anchor_repo.is_dir() else ():
         result = subprocess.run(
             ["git", "show", f"{ref}:contract.json"],
@@ -112,6 +114,7 @@ def validate_contract_gate(
                 )
             ):
                 trunk_contract = candidate
+                trunk_ref = ref
                 break
     if trunk_contract is not None and (
         not isinstance(contract, dict)
@@ -225,12 +228,86 @@ def validate_contract_gate(
                 raise ValueError(
                     f"CONTRACT_INVALID: data_manifest file missing at {dm_norm}"
                 )
-            env_root = os.getenv("EXPKIT_DATA_ROOT") or os.getenv("BASELINE_DATA_ROOT")
-            if verify_manifest_data or data_root is not None or env_root is not None:
-                chosen_root = data_root if data_root is not None else (
-                    env_root if env_root is not None else repo_path
+            if trunk_ref is not None and anchor_repo.is_dir():
+                trunk_dm = subprocess.run(
+                    ["git", "show", f"{trunk_ref}:{dm_norm}"],
+                    cwd=anchor_repo,
+                    capture_output=True,
+                    check=False,
                 )
+                if trunk_dm.returncode != 0:
+                    raise ValueError(
+                        f"CONTRACT_TAMPERED: data_manifest '{dm_norm}' missing on locked trunk"
+                    )
+                if manifest_file.read_bytes() != trunk_dm.stdout:
+                    raise ValueError(
+                        f"CONTRACT_TAMPERED: data_manifest '{dm_norm}' differs from locked trunk"
+                    )
+            env_set = ("EXPKIT_DATA_ROOT" in os.environ) or ("BASELINE_DATA_ROOT" in os.environ)
+            if verify_manifest_data or data_root is not None or env_set:
+                if data_root is not None:
+                    chosen_root = data_root
+                elif "EXPKIT_DATA_ROOT" in os.environ:
+                    chosen_root = os.environ["EXPKIT_DATA_ROOT"]
+                elif "BASELINE_DATA_ROOT" in os.environ:
+                    chosen_root = os.environ["BASELINE_DATA_ROOT"]
+                else:
+                    chosen_root = repo_path
                 verify_data_manifest(manifest_file, chosen_root)
+    if (
+        trunk_contract is not None
+        and trunk_ref is not None
+        and anchor_repo.is_dir()
+        and repo_path.is_dir()
+        and isinstance(trunk_contract.get("frozen_paths"), list)
+    ):
+        for raw_fp in trunk_contract["frozen_paths"]:
+            if not isinstance(raw_fp, str) or not raw_fp.strip():
+                continue
+            fp_norm = validate_safe_relative_path(raw_fp.rstrip("/"), "frozen_paths")
+            if fp_norm.lower() == "contract.json":
+                continue
+            ls_trunk = subprocess.run(
+                ["git", "ls-tree", "-r", "-z", trunk_ref, "--", fp_norm],
+                cwd=anchor_repo,
+                capture_output=True,
+                check=False,
+            )
+            if ls_trunk.returncode != 0 or not ls_trunk.stdout:
+                raise ValueError(
+                    f"CONTRACT_TAMPERED: frozen_path '{fp_norm}' missing on locked trunk"
+                )
+            expected_files = {}
+            for entry in ls_trunk.stdout.split(b"\x00"):
+                if not entry:
+                    continue
+                meta_b, path_b = entry.split(b"\t", 1)
+                expected_files[path_b.decode("utf-8", "surrogateescape")] = (
+                    meta_b.decode("ascii").split()[2]
+                )
+            target = repo_path / fp_norm
+            actual_files = set()
+            if target.is_file():
+                actual_files.add(target.relative_to(repo_path).as_posix())
+            elif target.is_dir():
+                for child in target.rglob("*"):
+                    if child.is_file():
+                        actual_files.add(child.relative_to(repo_path).as_posix())
+            if actual_files != set(expected_files):
+                raise ValueError(
+                    f"CONTRACT_TAMPERED: frozen_path '{fp_norm}' file set differs from locked trunk"
+                )
+            for rel_f, blob_sha in expected_files.items():
+                blob = subprocess.run(
+                    ["git", "cat-file", "blob", blob_sha],
+                    cwd=anchor_repo,
+                    capture_output=True,
+                    check=False,
+                )
+                if blob.returncode != 0 or (repo_path / rel_f).read_bytes() != blob.stdout:
+                    raise ValueError(
+                        f"CONTRACT_TAMPERED: frozen file '{rel_f}' differs from locked trunk"
+                    )
     if 2 ** (-contract["min_clusters"]) >= alpha:
         raise ValueError("CONTRACT_INVALID: min_clusters cannot achieve alpha")
     if claim is not None and claim != contract["claim_id"]:
