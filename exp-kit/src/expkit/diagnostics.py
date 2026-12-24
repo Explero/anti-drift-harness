@@ -28,6 +28,8 @@ from .v2_memory import (
 )
 
 _ALLOWED_DIFF_SPLITS = frozenset({"dev-diag", "val"})
+_INT_CHUNK_DIGITS = 500
+_INT_CHUNK_BASE = 10**_INT_CHUNK_DIGITS
 _DIFF_PROV_KEYS = (
     "data_hash",
     "split_manifest_hash",
@@ -35,6 +37,24 @@ _DIFF_PROV_KEYS = (
     "split_manifest_present",
     "data_manifest_sha256",
 )
+
+
+def _is_hex64(text: str) -> bool:
+    return len(text) == 64 and all(c in "0123456789abcdefABCDEF" for c in text)
+
+
+def _format_exact_int(val: int, *, signed: bool = False) -> str:
+    try:
+        return f"{val:+d}" if signed else f"{val:d}"
+    except ValueError:
+        sign = "-" if val < 0 else ("+" if signed else "")
+        rem = abs(val)
+        chunks: list[str] = []
+        while rem >= _INT_CHUNK_BASE:
+            rem, part = divmod(rem, _INT_CHUNK_BASE)
+            chunks.append(f"{part:0{_INT_CHUNK_DIGITS}d}")
+        chunks.append(str(rem))
+        return sign + "".join(reversed(chunks))
 
 
 def _is_exact_num(val: object) -> bool:
@@ -56,7 +76,7 @@ def _escape_md_cell(value: object) -> str:
 def _norm_prov_val(val: object) -> object:
     if isinstance(val, str):
         s = val.strip()
-        if len(s) == 64 and all(c in "0123456789abcdefABCDEF" for c in s):
+        if _is_hex64(s):
             return s.lower()
         return s
     return val
@@ -80,11 +100,11 @@ def _provenance_sig(run_dir: Path, manifest: dict) -> dict[str, object]:
         split_sha = digests[0] if digests else None
     present = manifest.get("split_manifest_present", split_sha is not None)
 
-    raw_dm = manifest.get("data_manifest_sha256")
-    if "data_manifest_sha256" in manifest and raw_dm is not None:
-        if not isinstance(raw_dm, str) or not raw_dm.strip():
+    if "data_manifest_sha256" in manifest:
+        raw_dm = manifest["data_manifest_sha256"]
+        if not isinstance(raw_dm, str) or not _is_hex64(raw_dm.strip()):
             _fail("INVALID_ERROR_RECEIPT", "invalid data_manifest_sha256 in manifest")
-        mf_dm_sha: str | None = str(_norm_prov_val(raw_dm))
+        mf_dm_sha: str | None = raw_dm.strip().lower()
     else:
         mf_dm_sha = None
     dm_sha = mf_dm_sha
@@ -105,11 +125,9 @@ def _provenance_sig(run_dir: Path, manifest: dict) -> dict[str, object]:
             )
         except (OSError, ValueError) as error:
             _fail("INVALID_ERROR_RECEIPT", f"invalid archived contract.json: {error}")
-        if (
-            isinstance(c_obj, dict)
-            and "data_manifest" in c_obj
-            and c_obj["data_manifest"] is not None
-        ):
+        if not isinstance(c_obj, dict):
+            _fail("INVALID_ERROR_RECEIPT", "archived contract.json must be a JSON object")
+        if "data_manifest" in c_obj:
             try:
                 dm_rel = validate_safe_relative_path(c_obj["data_manifest"], "data_manifest")
             except ValueError as error:
@@ -130,6 +148,11 @@ def _provenance_sig(run_dir: Path, manifest: dict) -> dict[str, object]:
                     "data_manifest_sha256 disagrees with archived data_manifest",
                 )
             dm_sha = disk_dm_sha
+        elif mf_dm_sha is not None:
+            _fail(
+                "INVALID_ERROR_RECEIPT",
+                "manifest records data_manifest_sha256 but archived contract.json omits it",
+            )
 
     return {
         "data_hash": _norm_prov_val(manifest.get("data_hash")),
@@ -143,8 +166,10 @@ def _provenance_sig(run_dir: Path, manifest: dict) -> dict[str, object]:
 def _load_validated_split(
     runs, project: str, cfg, run_id: str, split: str
 ) -> tuple[dict[str, dict], str, dict[str, object]]:
+    # Fail closed (R3 P0-03): v2.3 diff-table requires local split_manifest.json whenever
+    # a 64-hex split_manifest_hash is recorded; legacy v2.1 inspect_errors stays compatible.
     run_dir, manifest, dev_allowed, val_allowed, test_ids = load_validated_diag_run(
-        runs.parent, project, run_id, cfg
+        runs.parent, project, run_id, cfg, require_local_split_if_hashed=True
     )
     eval_ver = manifest.get("eval_version", cfg.get("eval_version", TAGGER_VERSION))
     prov = _provenance_sig(run_dir, manifest)
@@ -207,7 +232,7 @@ def _to_finite_num(val: Fraction, *, prefer_int: bool = False) -> int | float | 
 
 def _fmt_cell(val: float | Decimal, *, signed: bool = False) -> str:
     if isinstance(val, int) and not isinstance(val, bool):
-        return f"{val:+d}" if signed else f"{val:d}"
+        return _format_exact_int(val, signed=signed)
     spec = "+.4g" if signed else ".4g"
     return format(val, spec)
 

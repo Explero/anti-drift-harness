@@ -768,6 +768,49 @@ def test_error_diff_table_readonly_and_leak_proof(monkeypatch):
     (d_arc_a / "code/locked/data.sha256").write_bytes(b"frozen-list-B")
     with pytest.raises(GuardError, match="INVALID_ERROR_RECEIPT"):
         build_error_diff_table("p", "r18_arc_a", "r18_dm_old", split="val")
+    # R19 P1: non-64-hex / null data_manifest_sha256 and non-object / stripped contract.json
+    for bad_dm, suffix in (("garbage", "nonhex"), (None, "null")):
+        _write_run(
+            runs_root, "p", f"r19_{suffix}_old",
+            manifest={"data_hash": "a" * 64, "data_manifest_sha256": bad_dm},
+            rows=[{"sample_id": "s", "split": "val", "y_true": 0, "y_pred": 0}],
+        )
+        _write_run(
+            runs_root, "p", f"r19_{suffix}_new",
+            manifest={"data_hash": "a" * 64, "data_manifest_sha256": bad_dm},
+            rows=[{"sample_id": "s", "split": "val", "y_true": 0, "y_pred": 1}],
+        )
+        with pytest.raises(GuardError, match="INVALID_ERROR_RECEIPT"):
+            build_error_diff_table("p", f"r19_{suffix}_new", f"r19_{suffix}_old", split="val")
+    for raw_c, suffix in (("[]", "nonobj"), ("{}", "stripped"), ('{"data_manifest":null}', "dmn")):
+        d_bad_c = _write_run(
+            runs_root, "p", f"r19_{suffix}",
+            manifest={"data_hash": "a" * 64, "data_manifest_sha256": dm_sha_a},
+            rows=[{"sample_id": "s", "split": "val", "y_true": 0, "y_pred": 1}],
+        )
+        (d_bad_c / "code").mkdir(parents=True)
+        (d_bad_c / "code/contract.json").write_text(raw_c)
+        with pytest.raises(GuardError, match="INVALID_ERROR_RECEIPT"):
+            build_error_diff_table("p", f"r19_{suffix}", "r18_dm_old", split="val")
+    # R19 P2: 4300-digit JSON ints whose derived error has 4301 digits MUST render without crash!
+    int_limit = sys.get_int_max_str_digits()
+    max_json_int = 10**int_limit - 1
+    _write_run(
+        runs_root, "p", "r19_lim_old",
+        rows=[{"sample_id": "s", "split": "val", "y_true": -max_json_int, "y_pred": -max_json_int}],
+    )
+    _write_run(
+        runs_root, "p", "r19_lim_new",
+        rows=[{"sample_id": "s", "split": "val", "y_true": -max_json_int, "y_pred": max_json_int}],
+    )
+    lim_res = build_error_diff_table("p", "r19_lim_new", "r19_lim_old", split="val")
+    _req(
+        len(lim_res["regressions"]) == 1
+        and lim_res["regressions"][0]["err_new"] == 2 * max_json_int
+        and lim_res["regressions"][0]["delta_err"] == 2 * max_json_int
+        and ("+1" + "9" * (int_limit - 1) + "8") in lim_res["markdown"],
+        "4301-digit derived error render failed",
+    )
     # R17 P1-2: diff table MUST reject differing data_hash OR differing SMILES for same sample_id!
     _write_run(
         runs_root, "p", "r17_dh_old",
