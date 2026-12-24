@@ -583,11 +583,27 @@ def parse_yaml_strict(text: str):
             seen_keys.add(key)
             seen_typed.add(key_tag)
         loader.flatten_mapping(node)
+        merged_types: dict[object, type] = {}
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            try:
+                hash((type(key), key))
+            except TypeError as exc:
+                raise ValueError(f"unhashable YAML mapping key: {key!r}") from exc
+            prev_type = merged_types.get(key)
+            if prev_type is not None and prev_type is not type(key):
+                raise ValueError(f"colliding YAML key types across merge: {key!r}")
+            merged_types[key] = type(key)
         return loader.construct_mapping(node, deep=deep)
+
+    def _construct_strict_set(loader, node):
+        mapping = _construct_strict_mapping(loader, node, deep=True)
+        return set(mapping.keys())
 
     _StrictYamlLoader.add_constructor(
         yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_strict_mapping
     )
+    _StrictYamlLoader.add_constructor("tag:yaml.org,2002:set", _construct_strict_set)
     try:
         return yaml.load(text.lstrip("\ufeff"), Loader=_StrictYamlLoader)
     except yaml.YAMLError as exc:
@@ -738,6 +754,17 @@ def normalize_yaml_text_cfg(text: str, ignored_keys: frozenset[str]) -> bytes:
     return canonicalize_cfg_bytes(parsed, ignored_keys)
 
 
+def encode_v2_compat_cfg(obj, ignored_keys: frozenset[str]) -> bytes:
+    """Encode cleaned config identically to v2.1 JSON canonical form when JSON-representable."""
+    cleaned = strip_benign_cfg(obj, ignored_keys, depth=0)
+    try:
+        return json.dumps(
+            cleaned, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return canonicalize_cfg_bytes(obj, ignored_keys)
+
+
 def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[str]) -> bytes:
     if isinstance(config_bytes, bytes):
         try:
@@ -747,11 +774,14 @@ def normalize_config_bytes(config_bytes: bytes | str, ignored_keys: frozenset[st
     else:
         raw = str(config_bytes).lstrip("\ufeff")
     try:
-        return canonicalize_cfg_bytes(load_json_no_dups(raw, "config"), ignored_keys)
+        return encode_v2_compat_cfg(load_json_no_dups(raw, "config"), ignored_keys)
     except (ValueError, TypeError):
         pass
     try:
-        return canonicalize_cfg_bytes(tomllib.loads(raw), ignored_keys)
+        return encode_v2_compat_cfg(tomllib.loads(raw), ignored_keys)
     except (ValueError, TypeError):
         pass
-    return normalize_yaml_text_cfg(raw, ignored_keys)
+    try:
+        return encode_v2_compat_cfg(parse_yaml_strict(raw), ignored_keys)
+    except (ImportError, ValueError):
+        return _normalize_yaml_text_fallback(raw, ignored_keys)

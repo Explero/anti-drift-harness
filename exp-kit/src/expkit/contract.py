@@ -183,36 +183,70 @@ def validate_contract_gate(
         csha = manifest["contract_sha256"]
         if not isinstance(csha, str) or not _HEX64_RE.fullmatch(csha.strip()):
             raise ValueError("CONTRACT_TAMPERED: manifest contract_sha256 is null or invalid")
-    if trunk_repo is not None:
-        trunk_path = Path(trunk_repo)
-        if not trunk_path.is_dir():
-            raise ValueError("CONTRACT_TAMPERED: recorded trunk repository does not exist")
-        assert_git_no_replace_or_grafts(trunk_path)
-        inside = _git_clean(trunk_path, "rev-parse", "--is-inside-work-tree", text=True)
-        if inside.returncode != 0 or inside.stdout.strip() != "true":
-            raise ValueError("CONTRACT_TAMPERED: recorded trunk repository is not a git repo")
     if is_link_or_reparse(repo_path / ".git"):
         raise ValueError("CONTRACT_TAMPERED: .git symlink is disallowed")
     is_archived_snapshot = isinstance(manifest, dict) and not (repo_path / ".git").exists()
+    effective_trunk = None
+    if trunk_repo is not None:
+        if isinstance(manifest, dict):
+            gsha_check = manifest.get("git_sha")
+            if not isinstance(gsha_check, str) or not _HEX40_RE.fullmatch(gsha_check.strip()):
+                raise ValueError("CONTRACT_TAMPERED: manifest git_sha is missing or invalid")
+        trunk_path = Path(trunk_repo)
+        if trunk_path.exists():
+            if not trunk_path.is_dir():
+                raise ValueError("CONTRACT_TAMPERED: recorded trunk repository is not a git repo")
+            assert_git_no_replace_or_grafts(trunk_path)
+            inside = _git_clean(trunk_path, "rev-parse", "--is-inside-work-tree", text=True)
+            if inside.returncode != 0 or inside.stdout.strip() != "true":
+                raise ValueError("CONTRACT_TAMPERED: recorded trunk repository is not a git repo")
+            effective_trunk = trunk_path
+        else:
+            v23_mf_keys = (
+                "contract_sha256",
+                "data_manifest_sha256",
+                "data_root",
+                "split_manifest_present",
+                "split_manifest_sha256",
+            )
+            v23_c_keys = ("target_slices", "data_manifest", "ablation_policy", "frozen_paths")
+            legacy_offline_ok = is_archived_snapshot and not any(
+                k in manifest for k in v23_mf_keys
+            )
+            if legacy_offline_ok and (path.is_file() or is_link_or_reparse(path)):
+                if is_link_or_reparse(path):
+                    raise ValueError("CONTRACT_TAMPERED: contract.json symlink is disallowed")
+                try:
+                    snap_b, _ = read_bytes_no_symlink(
+                        path, stop_at=repo_path, label="contract.json"
+                    )
+                    snap_c = load_json_no_dups(snap_b.decode("utf-8-sig"), "contract.json")
+                except (OSError, UnicodeDecodeError, ValueError):
+                    legacy_offline_ok = False
+                else:
+                    if not isinstance(snap_c, dict) or any(k in snap_c for k in v23_c_keys):
+                        legacy_offline_ok = False
+            if not legacy_offline_ok:
+                raise ValueError("CONTRACT_TAMPERED: recorded trunk repository does not exist")
     if repo_path.is_dir() and not is_archived_snapshot:
         assert_git_no_replace_or_grafts(repo_path)
     anchor_repo = (
-        Path(trunk_repo)
-        if trunk_repo is not None
+        effective_trunk
+        if effective_trunk is not None
         else (None if is_archived_snapshot else repo_path)
     )
     commit_contract_bytes = None
     if anchor_repo is not None and anchor_repo.is_dir():
-        if trunk_repo is None:
+        if effective_trunk is None:
             assert_git_no_replace_or_grafts(anchor_repo)
-        if isinstance(manifest, dict) and (trunk_repo is not None or "git_sha" in manifest):
+        if isinstance(manifest, dict) and (effective_trunk is not None or "git_sha" in manifest):
             gsha = manifest.get("git_sha")
             if not isinstance(gsha, str) or not _HEX40_RE.fullmatch(gsha.strip()):
                 raise ValueError("CONTRACT_TAMPERED: manifest git_sha is missing or invalid")
             inside = _git_clean(anchor_repo, "rev-parse", "--is-inside-work-tree", text=True)
             is_git_repo = inside.returncode == 0 and inside.stdout.strip() == "true"
             if not is_git_repo:
-                if trunk_repo is not None:
+                if effective_trunk is not None:
                     raise ValueError(
                         "CONTRACT_TAMPERED: recorded trunk repository is not a git repo"
                     )

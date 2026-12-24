@@ -1841,6 +1841,20 @@ def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
             == _normalize_ablation_text_cfg(q_cuda.decode()),
             "ablation normalizer failed on quoted '#' before train.device",
         )
+    # R9 P1-3: exact v2.1/v2.2 JSON hyp_fingerprint backward compatibility
+    expected_v21_fp = hashlib.sha256(b"diff-sig\0" + b'{"lr":0.1}').hexdigest()[:16]
+    _req(
+        compute_hyp_fingerprint("diff-sig", json.dumps({"lr": 0.1, "seed": 1})) == expected_v21_fp,
+        "v2.1 JSON hyp_fingerprint backward compatibility broken",
+    )
+    # R9 P2-1: strict YAML loader rejects cross-type merge collision and !!set {true, 1}
+    if not IS_WINDOWS:
+        from expkit._strict_io import parse_yaml_strict
+
+        with pytest.raises(ValueError, match="colliding YAML key"):
+            parse_yaml_strict("defaults: &base\n  true: one\nmerged:\n  <<: *base\n  1: two\n")
+        with pytest.raises(ValueError, match="duplicate YAML key"):
+            parse_yaml_strict("settings: !!set {true: null, 1: null}\n")
     if not IS_WINDOWS:
         from expkit.ledger import _discover_candidate_modules
 
@@ -2342,6 +2356,156 @@ def test_r6_cli_ablation_simplicity_contract_and_launch_regressions(tmp_path, mo
             and "ABLATION_EVIDENCE_MISMATCH" in r_b8.stderr
             and not (records / "r8_block_scalar/verdicts.jsonl").exists(),
             f"r8_block_scalar: rc={r_b8.returncode} err={r_b8.stderr}",
+        )
+
+        # R9 P1-1: switching config_path from cfg.yaml to other.yaml while editing other.yaml
+        # MUST fail closed!
+        _conf("r9_cfg_switch", "[ablation]\nmin_modules = 2\n")
+        s9_cfg = b"epochs: 20\n"
+        s9_sha = hashlib.sha256(s9_cfg).hexdigest()
+        s9_full, s9_minus = [], {"alpha": [], "beta": []}
+        for grp, bucket, center in [
+            ("full", s9_full, 0.6),
+            ("alpha", s9_minus["alpha"], 0.90),
+            ("beta", s9_minus["beta"], 0.92),
+        ]:
+            for seed, delta in [(7, 0.0), (8, 0.01), (9, -0.01)]:
+                rid = f"{grp}{seed}"
+                mods = ["alpha", "beta"] if grp == "full" else [m for m in ("alpha", "beta") if m != grp]  # noqa: E501
+                gsha = ("1" if grp == "full" else ("2" if grp == "alpha" else "3")) * 40
+                cpath = "other.yaml" if grp == "alpha" else "cfg.yaml"
+                rd = _write_run(
+                    runs, "r9_cfg_switch", rid,
+                    manifest={
+                        "seed": seed, "git_sha": gsha,
+                        "config_path": cpath, "config_sha256": s9_sha,
+                    },
+                    final_metrics={"val_mae": center + delta},
+                )
+                (rd / "code/modules").mkdir(parents=True)
+                for m in mods:
+                    (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+                (rd / "code/cfg.yaml").write_bytes(
+                    b"recipe: |\n  end" if grp == "alpha" else s9_cfg
+                )
+                (rd / "code/other.yaml").write_bytes(s9_cfg)
+                bucket.append({
+                    "run_id": rid, "seed": seed, "val_error": center + delta,
+                    "tuning_trials": 2, "search_space_id": "grid", "selected_on": "val",
+                })
+        ab_s9 = tmp_path / "r9_cfg_switch.json"
+        ab_s9.write_text(json.dumps({"full_runs": s9_full, "minus_module_runs": s9_minus}))
+        r_s9 = _cli(
+            "verdict", "full7", "keep", "--project", "r9_cfg_switch", "--reason", "r9",
+            "--ablation-json", str(ab_s9), env=env,
+        )
+        _req(
+            r_s9.returncode == 1
+            and "ABLATION_EVIDENCE_MISMATCH" in r_s9.stderr
+            and not (records / "r9_cfg_switch/verdicts.jsonl").exists(),
+            f"r9_cfg_switch: rc={r_s9.returncode} err={r_s9.stderr}",
+        )
+
+        # R9 P1-2: CLI arg tampering (--extra-epochs 0 -> 20) in full_runs, file-removal, or
+        # config-toggle ablation MUST fail closed!
+        for case_mode in ("full_arg", "files_arg", "toggle_arg"):
+            proj_cmd = f"r9_cmd_{case_mode}"
+            _conf(proj_cmd, "[ablation]\nmin_modules = 2\n")
+            cm_full, cm_minus = [], {"alpha": [], "beta": []}
+            for grp, bucket, center in [
+                ("full", cm_full, 0.6),
+                ("alpha", cm_minus["alpha"], 0.90),
+                ("beta", cm_minus["beta"], 0.92),
+            ]:
+                for seed, delta in [(7, 0.0), (8, 0.01), (9, -0.01)]:
+                    rid = f"{grp}{seed}"
+                    is_tog = case_mode == "toggle_arg"
+                    mods = (
+                        ["alpha", "beta"]
+                        if (grp == "full" or is_tog)
+                        else [m for m in ("alpha", "beta") if m != grp]
+                    )
+                    cfg_obj = {"epochs": 10}
+                    if is_tog:
+                        cfg_obj["modules"] = {m: m != grp for m in ("alpha", "beta")}
+                    cfg_b = json.dumps(cfg_obj).encode()
+                    gsha = (
+                        "1" if (grp == "full" or is_tog) else ("2" if grp == "alpha" else "3")
+                    ) * 40
+                    tamper_cmd = (
+                        (case_mode == "full_arg" and rid == "full8")
+                        or (case_mode != "full_arg" and grp == "alpha")
+                    )
+                    extra_ep = "20" if tamper_cmd else "0"
+                    rd = _write_run(
+                        runs, proj_cmd, rid,
+                        manifest={
+                            "seed": seed, "git_sha": gsha,
+                            "config_path": "cfg.json",
+                            "config_sha256": hashlib.sha256(cfg_b).hexdigest(),
+                            "command": [
+                                "python", "train.py", "--seed", str(seed),
+                                "--extra-epochs", extra_ep,
+                            ],
+                        },
+                        final_metrics={"val_mae": center + delta},
+                    )
+                    (rd / "code/modules").mkdir(parents=True)
+                    for m in mods:
+                        (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+                    (rd / "code/cfg.json").write_bytes(cfg_b)
+                    bucket.append({
+                        "run_id": rid, "seed": seed, "val_error": center + delta,
+                        "tuning_trials": 2, "search_space_id": "grid", "selected_on": "val",
+                    })
+            ab_cm = tmp_path / f"{proj_cmd}.json"
+            ab_cm.write_text(json.dumps({"full_runs": cm_full, "minus_module_runs": cm_minus}))
+            r_cm = _cli(
+                "verdict", "full7", "keep", "--project", proj_cmd, "--reason", "r9",
+                "--ablation-json", str(ab_cm), env=env,
+            )
+            _req(
+                r_cm.returncode == 1
+                and "ABLATION_EVIDENCE_MISMATCH" in r_cm.stderr
+                and not (records / proj_cmd / "verdicts.jsonl").exists(),
+                f"{proj_cmd}: rc={r_cm.returncode} err={r_cm.stderr}",
+            )
+
+        # R9 P1-4: archived v2.1 37-key run whose original repo_path was moved/deleted MUST pass
+        # verdict keep, while a v2.3 run with missing repo_path still fails CONTRACT_TAMPERED!
+        _conf("r9_v21_arch")
+        moved_repo = tmp_path / "moved_away_v21_repo"
+        rd_v21 = _write_run(
+            runs, "r9_v21_arch", "v21_snap",
+            manifest={
+                "claim_id": "C", "command": "legacy goal",
+                "repo_path": str(moved_repo), "git_sha": "a" * 40,
+            },
+            final_metrics={"val_mae": 0.5},
+        )
+        (rd_v21 / "code").mkdir(parents=True)
+        (rd_v21 / "code/contract.json").write_text(json.dumps(legacy_c))
+        r_v21 = _cli("verdict", "v21_snap", "keep", "--project", "r9_v21_arch", "--reason", "r9", env=env)  # noqa: E501
+        _req(r_v21.returncode == 0, f"r9_v21_arch: rc={r_v21.returncode} err={r_v21.stderr}")
+
+        rd_v23_miss = _write_run(
+            runs, "r9_v21_arch", "v23_snap_miss",
+            manifest={
+                "claim_id": "C", "command": "legacy goal",
+                "repo_path": str(moved_repo), "git_sha": "a" * 40,
+                "contract_sha256": hashlib.sha256(json.dumps(legacy_c).encode()).hexdigest(),
+            },
+            final_metrics={"val_mae": 0.5},
+        )
+        (rd_v23_miss / "code").mkdir(parents=True)
+        (rd_v23_miss / "code/contract.json").write_text(json.dumps(legacy_c))
+        r_v23m = _cli(
+            "verdict", "v23_snap_miss", "keep", "--project", "r9_v21_arch", "--reason", "r9",
+            env=env,
+        )
+        _req(
+            r_v23m.returncode == 1 and "CONTRACT_TAMPERED" in r_v23m.stderr,
+            f"r9_v23_miss: rc={r_v23m.returncode} err={r_v23m.stderr}",
         )
     finally:
         os.chdir(old_cwd)

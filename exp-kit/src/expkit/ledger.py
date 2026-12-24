@@ -484,6 +484,90 @@ def _normalize_ablation_text_cfg(text: str) -> bytes:
     return normalize_yaml_text_cfg(text, _BENIGN_CFG_KEYS)
 
 
+_SEED_FLAGS = frozenset({"--seed", "-s", "--random-seed", "--random_seed"})
+_SEED_EQ_RE = re.compile(r"^(--seed|--random-seed|--random_seed|-s)=(.+)$", re.IGNORECASE)
+
+
+def _normalize_ablation_command(run_dir: Path, manifest: dict, norm_cfg_rel: str, label: str):
+    if "command" not in manifest:
+        return None
+    cmd = manifest["command"]
+    seed_val = manifest.get("seed")
+    seed_str = (
+        str(seed_val) if isinstance(seed_val, int) and not isinstance(seed_val, bool) else None
+    )
+    code_dir = run_dir / "code"
+    cfg_path = code_dir / norm_cfg_rel
+    repls = sorted(
+        {
+            (str(cfg_path.resolve()), "<CONFIG>"),
+            (str(cfg_path), "<CONFIG>"),
+            (str(code_dir.resolve()), "<CODE_DIR>"),
+            (str(code_dir), "<CODE_DIR>"),
+            (str(run_dir.resolve()), "<RUN_DIR>"),
+            (str(run_dir), "<RUN_DIR>"),
+        },
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+
+    def _norm_paths(text: str) -> str:
+        out = text
+        for src, dst in repls:
+            if src:
+                out = out.replace(src, dst)
+        return out
+
+    if isinstance(cmd, str):
+        if not cmd.strip():
+            raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} empty command string")
+        norm = _norm_paths(cmd)
+        if seed_str is not None:
+            norm = re.sub(
+                r"(?i)((?:--seed|--random-seed|--random_seed|-s)(?:=|\s+))"
+                + re.escape(seed_str)
+                + r"(?=\s|$)",
+                r"\1<SEED>",
+                norm,
+            )
+        return ("str", norm)
+    if isinstance(cmd, list) and cmd and all(isinstance(tok, str) for tok in cmd):
+        out_tokens = []
+        prev_tok = ""
+        for tok in cmd:
+            cur = _norm_paths(tok)
+            prev_is_other_flag = prev_tok.startswith("-") and prev_tok.lower() not in _SEED_FLAGS
+            if seed_str is not None and cur == seed_str and not prev_is_other_flag:
+                cur = "<SEED>"
+            else:
+                m_eq = _SEED_EQ_RE.fullmatch(cur)
+                if m_eq and seed_str is not None and m_eq.group(2) == seed_str:
+                    cur = f"{m_eq.group(1)}=<SEED>"
+            prev_tok = cur
+            out_tokens.append(cur)
+        return ("list", tuple(out_tokens))
+    raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} invalid command in manifest")
+
+
+def _code_snapshot_matches_full(
+    cand_all: dict[str, str],
+    ref_all: dict[str, str],
+    cand_cfg_rel: str,
+    ref_cfg_rel: str,
+    *,
+    allow_cfg_path_switch: bool,
+) -> bool:
+    if cand_cfg_rel == ref_cfg_rel:
+        return {k: v for k, v in cand_all.items() if k != cand_cfg_rel} == {
+            k: v for k, v in ref_all.items() if k != ref_cfg_rel
+        }
+    if not allow_cfg_path_switch or ref_cfg_rel.casefold().startswith("modules/"):
+        return False
+    if ref_cfg_rel in cand_all:
+        return ref_all == cand_all
+    return {k: v for k, v in ref_all.items() if k != ref_cfg_rel} == cand_all
+
+
 def _snapshot_code_hashes(code_root: Path, *, exclude_rels: set[str], label: str) -> dict[str, str]:
     import hashlib
 
@@ -882,19 +966,29 @@ def _check_ablation_for_keep(
         _, ref_norm_cfg, ref_cfg_rel = _require_verified_run_config(
             ref_dir, ref_mf, f"{arm_label}:{ref_id}"
         )
-        if cand_cfg_rel == ref_cfg_rel:
-            exclude_cfgs = {cand_cfg_rel}
-        elif not cand_cfg_rel.casefold().startswith(
-            "modules/"
-        ) and not ref_cfg_rel.casefold().startswith("modules/"):
-            exclude_cfgs = {cand_cfg_rel, ref_cfg_rel}
-        else:
-            exclude_cfgs = set()
-        cand_code_hashes = _snapshot_code_hashes(
-            run_dir / "code", exclude_rels=exclude_cfgs, label=f"cand:{run_id}"
+        for exec_key in ("python", "scale", "stage"):
+            c_v, r_v = manifest.get(exec_key), ref_mf.get(exec_key)
+            if (c_v is not None or r_v is not None) and r_v != c_v:
+                raise GuardError(
+                    "ABLATION_EVIDENCE_MISMATCH",
+                    f"ablation run {ref_id} {exec_key} mismatch: {r_v!r} != {c_v!r}",
+                )
+        cand_cmd_norm = _normalize_ablation_command(
+            run_dir, manifest, cand_cfg_rel, f"cand:{run_id}"
         )
-        ref_code_hashes = _snapshot_code_hashes(
-            ref_dir / "code", exclude_rels=exclude_cfgs, label=f"{arm_label}:{ref_id}"
+        ref_cmd_norm = _normalize_ablation_command(
+            ref_dir, ref_mf, ref_cfg_rel, f"{arm_label}:{ref_id}"
+        )
+        if cand_cmd_norm != ref_cmd_norm:
+            raise GuardError(
+                "ABLATION_EVIDENCE_MISMATCH",
+                f"ablation {arm_label} run {ref_id} command differs from candidate",
+            )
+        cand_all_hashes = _snapshot_code_hashes(
+            run_dir / "code", exclude_rels=set(), label=f"cand:{run_id}"
+        )
+        ref_all_hashes = _snapshot_code_hashes(
+            ref_dir / "code", exclude_rels=set(), label=f"{arm_label}:{ref_id}"
         )
         if removed_mod is None:
             if ref_id == run_id:
@@ -912,7 +1006,13 @@ def _check_ablation_for_keep(
                     "ABLATION_EVIDENCE_MISMATCH",
                     f"full_runs entry {ref_id} git_sha differs from candidate",
                 )
-            if ref_code_hashes != cand_code_hashes:
+            if not _code_snapshot_matches_full(
+                cand_all_hashes,
+                ref_all_hashes,
+                cand_cfg_rel,
+                ref_cfg_rel,
+                allow_cfg_path_switch=False,
+            ):
                 raise GuardError(
                     "ABLATION_EVIDENCE_MISMATCH",
                     f"full_runs entry {ref_id} code snapshot differs from candidate",
@@ -928,13 +1028,19 @@ def _check_ablation_for_keep(
                 expected_minus = sorted(set(discovered_mods) - {removed_mod})
                 target_mod_rel = f"modules/{removed_mod}.py"
                 expected_minus_hashes = {
-                    k: v for k, v in cand_code_hashes.items() if k != target_mod_rel
+                    k: v
+                    for k, v in cand_all_hashes.items()
+                    if k not in {cand_cfg_rel, target_mod_rel}
+                }
+                ref_minus_hashes = {
+                    k: v for k, v in ref_all_hashes.items() if k != ref_cfg_rel
                 }
                 removed_by_files = (
-                    ref_mods == expected_minus
-                    and target_mod_rel in cand_code_hashes
-                    and target_mod_rel not in ref_code_hashes
-                    and ref_code_hashes == expected_minus_hashes
+                    ref_cfg_rel == cand_cfg_rel
+                    and ref_mods == expected_minus
+                    and target_mod_rel in cand_all_hashes
+                    and target_mod_rel not in ref_all_hashes
+                    and ref_minus_hashes == expected_minus_hashes
                     and (
                         not (cand_git_sha and ref_mf.get("git_sha"))
                         or ref_mf["git_sha"] != cand_git_sha
@@ -943,7 +1049,13 @@ def _check_ablation_for_keep(
                 )
                 removed_by_cfg = (
                     ref_mods == discovered_mods
-                    and ref_code_hashes == cand_code_hashes
+                    and _code_snapshot_matches_full(
+                        cand_all_hashes,
+                        ref_all_hashes,
+                        cand_cfg_rel,
+                        ref_cfg_rel,
+                        allow_cfg_path_switch=True,
+                    )
                     and _config_disables_only_module(
                         ref_dir, ref_mf, run_dir, manifest, removed_mod, discovered_mods
                     )
@@ -956,7 +1068,13 @@ def _check_ablation_for_keep(
                     )
             else:
                 removed_by_cfg = (
-                    ref_code_hashes == cand_code_hashes
+                    _code_snapshot_matches_full(
+                        cand_all_hashes,
+                        ref_all_hashes,
+                        cand_cfg_rel,
+                        ref_cfg_rel,
+                        allow_cfg_path_switch=True,
+                    )
                     and _config_disables_only_module(
                         ref_dir, ref_mf, run_dir, manifest, removed_mod, sorted(minus_runs.keys())
                     )
