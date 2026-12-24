@@ -1760,3 +1760,287 @@ def test_posix_cli_verdict_discard_reset_worktree_and_keep_gates(tmp_path):
         "--ablation-json", str(ab_good), env=env,
     )
     _req(k_no_hib.returncode != 0 and "TARGET_SLICE_FAILED" in k_no_hib.stderr, k_no_hib.stderr)
+
+
+def test_r6_runtime_config_fingerprint_and_module_discovery(tmp_path):
+    from expkit.v2_memory import compute_hyp_fingerprint
+
+    # P0-2: nested runtime.epochs MUST NOT be stripped in JSON or YAML flow mappings
+    _req(
+        compute_hyp_fingerprint("d", json.dumps({"runtime": {"epochs": 100}}))
+        != compute_hyp_fingerprint("d", json.dumps({"runtime": {"epochs": 1}})),
+        "JSON nested runtime.epochs was collapsed",
+    )
+    _req(
+        compute_hyp_fingerprint("d", b"runtime: {epochs: 100}\n")
+        != compute_hyp_fingerprint("d", b"runtime: {epochs: 1}\n"),
+        "YAML flow runtime.epochs was collapsed",
+    )
+    # Benign leaf runtime.host and seed still collapse identically
+    _req(
+        compute_hyp_fingerprint("d", json.dumps({"seed": 1, "runtime": {"host": "a"}, "lr": 0.1}))
+        == compute_hyp_fingerprint(
+            "d", json.dumps({"seed": 2, "runtime": {"host": "b"}, "lr": 0.1})
+        ),
+        "benign runtime.host/seed should still match",
+    )
+    if not IS_WINDOWS:
+        from expkit.ledger import _discover_candidate_modules
+
+        # P1-1: deleted module in diff_vs_base.changed_files MUST NOT be re-added when code/ exists
+        rdir = tmp_path / "run_del"
+        (rdir / "code/modules").mkdir(parents=True)
+        (rdir / "code/modules/beta.py").write_text("x = 1\n")
+        mf = {"diff_vs_base": {"changed_files": ["modules/alpha.py"]}}
+        _req(_discover_candidate_modules(rdir, mf) == ["beta"], "deleted alpha was re-added")
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX expkit CLI/launch integration test")
+def test_r6_cli_ablation_simplicity_contract_and_launch_regressions(tmp_path, monkeypatch):
+    from test_launch import make_repo, options
+
+    from expkit.launch import launch
+
+    runs = tmp_path / "runs"
+    records = tmp_path / "records"
+    env = {
+        **os.environ,
+        "EXPKIT_RUNS_ROOT": str(runs),
+        "EXPKIT_RECORDS_ROOT": str(records),
+        "EXPKIT_AGENT": "0",
+    }
+
+    def _conf(proj, extra=""):
+        pdir = records / proj
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "project.toml").write_text(
+            'primary_metric = "val_mae"\nhigher_is_better = false\nrequire_audit = false\n'
+            + extra
+        )
+
+    def _run_ab(case, kind, target_rid, change):
+        proj = f"ab_{case}"
+        _conf(proj, "[ablation]\nmin_modules = 2\n")
+        full, minus = [], {"alpha": [], "beta": []}
+        for grp, bucket, center in [
+            ("full", full, 0.6),
+            ("alpha", minus["alpha"], 0.90),
+            ("beta", minus["beta"], 0.92),
+        ]:
+            for seed, delta in [(7, 0.0), (8, 0.01), (9, -0.01)]:
+                rid = f"{grp}{seed}"
+                is_tgt = rid == target_rid
+                mods = ["alpha", "beta"]
+                cfg = {"epochs": 100}
+                if kind == "toggle":
+                    cfg["modules"] = {m: m != grp for m in mods}
+                elif grp != "full":
+                    mods.remove(grp)
+                if kind == "none":
+                    mods = []
+                if change == "nested":
+                    cfg = {"runtime": {"epochs": 100}}
+                    if kind == "toggle":
+                        cfg["modules"] = {m: m != grp for m in ["alpha", "beta"]}
+                raw = b"runtime: {epochs: 100}\n" if change == "flow" else json.dumps(cfg).encode()
+                rel = "cfg.yaml" if change == "flow" else "cfg.json"
+                gsha = (
+                    "1" if grp == "full" or kind == "toggle" else ("2" if grp == "alpha" else "3")
+                ) * 40
+                mf = {
+                    "seed": seed,
+                    "config_path": rel,
+                    "config_sha256": hashlib.sha256(raw).hexdigest(),
+                    "git_sha": gsha,
+                }
+                if is_tgt:
+                    if change in ("tamper", "epoch", "nested", "flow", "redirect"):
+                        raw = raw.replace(b"100", b"1")
+                    if change in ("epoch", "nested", "flow"):
+                        mf["config_sha256"] = hashlib.sha256(raw).hexdigest()
+                    if change == "nohash":
+                        mf.pop("config_sha256")
+                    if change == "redirect":
+                        mf["config_path"] = "../copy.json"
+                        (runs / proj / rid).mkdir(parents=True, exist_ok=True)
+                        (runs / proj / rid / "copy.json").write_text('{"epochs": 100}')
+                rd = _write_run(runs, proj, rid, manifest=mf, final_metrics={"val_mae": center + delta})  # noqa: E501
+                (rd / "code/modules").mkdir(parents=True, exist_ok=True)
+                for m in mods:
+                    (rd / f"code/modules/{m}.py").write_text("x = 1\n")
+                if not (is_tgt and change == "missing"):
+                    (rd / "code" / rel).write_bytes(raw)
+                bucket.append({
+                    "run_id": rid,
+                    "seed": seed,
+                    "val_error": center + delta,
+                    "tuning_trials": 2,
+                    "search_space_id": "grid",
+                    "selected_on": "val",
+                })
+        ab_file = tmp_path / f"{case}.json"
+        ab_file.write_text(json.dumps({"full_runs": full, "minus_module_runs": minus}))
+        res = _cli(
+            "verdict", "full7", "keep", "--project", proj, "--reason", "r6",
+            "--ablation-json", str(ab_file), env=env,
+        )
+        return res, (records / proj / "verdicts.jsonl").exists()
+
+    # P0-1 & P0-2: all 10 extended negative ablation cases MUST fail with 0 verdicts written
+    for kind, rid, change in [
+        ("none", "alpha7", "missing"),
+        ("none", "alpha7", "tamper"),
+        ("none", "alpha7", "epoch"),
+        ("files", "full8", "nohash"),
+        ("files", "alpha7", "nohash"),
+        ("files", "full8", "nested"),
+        ("files", "alpha7", "nested"),
+        ("toggle", "beta9", "nested"),
+        ("files", "alpha7", "flow"),
+        ("files", "alpha7", "redirect"),
+    ]:
+        res, persisted = _run_ab(f"{kind}_{rid}_{change}", kind, rid, change)
+        _req(
+            res.returncode == 1 and "ABLATION_EVIDENCE_MISMATCH" in res.stderr and not persisted,
+            f"{kind}/{rid}/{change}: rc={res.returncode} err={res.stderr}",
+        )
+
+    # P1-2: multi-baseline strict-simplicity rejects hardlinked final_metrics (no denominator drop)
+    _conf("simp_multi", 'baseline_runs = ["strong", "weak"]\ndelta = 0.05\n')
+    for rid, val in [("strong", 0.1), ("weak", 0.9), ("cand", 0.5)]:
+        _write_run(
+            runs, "simp_multi", rid,
+            manifest={"diff_vs_base": {"added_lines": 100, "deleted_lines": 0}},
+            final_metrics={"val_mae": val},
+        )
+    hl_fm = tmp_path / "extra_strong_fm.json"
+    os.link(runs / "simp_multi/strong/final_metrics.json", hl_fm)
+    res_hl = _cli(
+        "verdict", "cand", "keep", "--project", "simp_multi", "--reason", "r6",
+        "--strict-simplicity", env=env,
+    )
+    hl_fm.unlink()
+    _req(
+        res_hl.returncode == 1
+        and "SIMPLICITY_EVIDENCE_MISSING" in res_hl.stderr
+        and not (records / "simp_multi/verdicts.jsonl").exists(),
+        res_hl.stderr,
+    )
+
+    # P1-3 & P1-4: outer-git archive passes; non-git repo_path with bad/null SHA fails
+    legacy_c = {
+        "claim_id": "C",
+        "core_e2e_goal": "legacy goal",
+        "domain_redlines": [],
+        "min_clusters": 5,
+        "alpha": 0.05,
+        "locked": True,
+        "passes": False,
+    }
+    _conf("arch_proj")
+    for rid, extra_mf, expect_rc in [
+        ("nested_git_arch", {}, 0),
+        ("bad_sha_nongit", {"repo_path": str(tmp_path), "git_sha": "bad"}, 1),
+        ("null_sha_nongit", {"repo_path": str(tmp_path), "git_sha": None}, 1),
+        ("missing_sha_nongit", {"repo_path": str(tmp_path)}, 1),
+    ]:
+        base_mf = {"claim_id": "C", "command": "legacy goal", **extra_mf}
+        if rid != "missing_sha_nongit":
+            base_mf.setdefault("git_sha", "1" * 40)
+        rd = _write_run(runs, "arch_proj", rid, manifest=base_mf, final_metrics={"val_mae": 0.5})
+        (rd / "code").mkdir(parents=True, exist_ok=True)
+        (rd / "code/contract.json").write_text(json.dumps(legacy_c))
+        if rid == "nested_git_arch":
+            _git(rd, "init", "-b", "main")
+        r_arch = _cli("verdict", rid, "keep", "--project", "arch_proj", "--reason", "r6", env=env)
+        _req(
+            r_arch.returncode == expect_rc
+            and (expect_rc == 0 or "CONTRACT_TAMPERED" in r_arch.stderr),
+            f"{rid}: rc={r_arch.returncode} err={r_arch.stderr}",
+        )
+
+    # P1-5: legacy contract with frozen_paths stays 37 keys; ablation_policy adds contract_sha256
+    monkeypatch.setenv("EXPKIT_RECORDS_ROOT", str(records))
+    monkeypatch.setenv("EXPKIT_AGENT", "0")
+    old_cwd = Path.cwd()
+    try:
+        for mode, extra_c, expect_sha in [
+            ("frozen_only", {"frozen_paths": ["contract.json"]}, False),
+            ("with_ablation", {"ablation_policy": {"min_seeds": 3}}, True),
+        ]:
+            l_parent = tmp_path / f"launch_{mode}"
+            l_parent.mkdir()
+            rdir_repo = make_repo(l_parent)
+            c_raw = json.dumps({**legacy_c, **extra_c}).encode()
+            (rdir_repo / "contract.json").write_bytes(c_raw)
+            _git(rdir_repo, "add", "contract.json")
+            _git(rdir_repo, "commit", "-m", mode)
+            os.chdir(rdir_repo)
+            l_runs = tmp_path / f"lruns_{mode}"
+            monkeypatch.setenv("EXPKIT_RUNS_ROOT", str(l_runs))
+            opt = options(rdir_repo, l_runs)
+            opt.project = f"lp_{mode}"
+            opt.claim = "C"
+            opt.stage = "confirmatory"
+            opt.command = [*opt.command, "legacy goal"]
+            launch(opt)
+            mf_l = json.loads(next((l_runs / opt.project).glob("*/manifest.json")).read_text())
+            _req(
+                ("contract_sha256" in mf_l) is expect_sha,
+                f"{mode}: keys={len(mf_l)} has_sha={'contract_sha256' in mf_l}",
+            )
+            _req(len(mf_l) == (38 if expect_sha else 37), f"{mode}: len={len(mf_l)}")
+
+        # P1-1 end-to-end: real launch with base=main after git rm modules/alpha.py passes keep!
+        monkeypatch.setenv("EXPKIT_RUNS_ROOT", str(runs))
+        rm_parent = tmp_path / "rm_repo"
+        rm_parent.mkdir()
+        rm_repo = make_repo(rm_parent)
+        (rm_repo / "modules").mkdir()
+        for m in ("alpha", "beta"):
+            (rm_repo / f"modules/{m}.py").write_text("x = 1\n")
+        (rm_repo / "train.py").write_text(
+            "import json, os, pathlib\n"
+            "mods = sorted(p.stem for p in pathlib.Path('modules').glob('*.py'))\n"
+            "val = {('alpha', 'beta'): 0.6, ('beta',): 0.9, ('alpha',): 0.92}[tuple(mods)]"
+            " + (int(os.environ['EXPKIT_SEED']) - 8) * 0.01\n"
+            "(pathlib.Path(os.environ['EXPKIT_RUN_DIR']) / 'final_metrics.json')"
+            ".write_text(json.dumps({'val_mae': val}))\n"
+        )
+        _git(rm_repo, "add", ".")
+        _git(rm_repo, "commit", "-m", "add modules")
+        for m in ("alpha", "beta"):
+            _git(rm_repo, "checkout", "-b", f"feat/minus_{m}", "main")
+            _git(rm_repo, "rm", f"modules/{m}.py")
+            _git(rm_repo, "commit", "-m", f"rm {m}")
+        os.chdir(rm_repo)
+        _conf("main_base_ab", "[ablation]\nmin_modules = 2\n")
+        full_e, minus_e = [], {"alpha": [], "beta": []}
+        for grp, bucket in [("main", full_e), ("alpha", minus_e["alpha"]), ("beta", minus_e["beta"])]:  # noqa: E501
+            _git(rm_repo, "checkout", "main" if grp == "main" else f"feat/minus_{grp}")
+            for seed in (7, 8, 9):
+                opt = options(rm_repo, runs)
+                opt.project = "main_base_ab"
+                opt.base = "main"
+                opt.seed = seed
+                prev = set((runs / "main_base_ab").glob("*")) if (runs / "main_base_ab").exists() else set()  # noqa: E501
+                launch(opt)
+                (new_rd,) = set((runs / "main_base_ab").glob("*")) - prev
+                val = json.loads((new_rd / "final_metrics.json").read_text())["val_mae"]
+                bucket.append({
+                    "run_id": new_rd.name,
+                    "seed": seed,
+                    "val_error": val,
+                    "tuning_trials": 2,
+                    "search_space_id": "grid",
+                    "selected_on": "val",
+                })
+        ab_real = tmp_path / "ab_real_main.json"
+        ab_real.write_text(json.dumps({"full_runs": full_e, "minus_module_runs": minus_e}))
+        r_real = _cli(
+            "verdict", full_e[0]["run_id"], "keep", "--project", "main_base_ab",
+            "--reason", "real main base", "--ablation-json", str(ab_real), env=env,
+        )
+        _req(r_real.returncode == 0, r_real.stderr)
+    finally:
+        os.chdir(old_cwd)

@@ -21,7 +21,7 @@ from .v1_guards import GuardError, check_id_sets
 TAGGER_VERSION = "v1"
 _TAG_S = "ring3 ring4 hyperval_PS formal_charge metal atom_map_mismatch"
 VALID_TAGS = frozenset(re.findall(r"\S+", f"{_TAG_S} heavy_le15 heavy_16_30 heavy_gt30"))
-_CFG_S = "seed num_workers output_dir run_dir runtime python device timestamp host"
+_CFG_S = "seed num_workers output_dir run_dir python device timestamp host"
 _IGNORED_CFG = frozenset(re.findall(r"\S+", _CFG_S))
 _M1 = "LiBeNaMgAlKCaScTiVCrMnFeCoNiCuZnGaRbSrYZrNbMoTcRuRhPdAgCdInSnCsBa"
 _M2 = "LaCePrNdPmSmEuGdTbDyHoErTmYbLuHfTaWReOsIrPtAuHgTlPbBi"
@@ -111,8 +111,8 @@ def _normalize_config(config_bytes):
         for ln in raw.splitlines():
             m = re.match(r"^(\w+)\s*:\s*$", ln)
             sec = m[1] if m else (sec if ln[:1].isspace() else "")
-            km = re.match(r"^(\s*)(\w+)\s*:", ln)
-            if not (km and km[2] in _IGNORED_CFG and (not km[1] or sec in ("train", "runtime"))):
+            km = re.match(r"^(\s*)(\w+)\s*:\s*([^\s{\[#].*)?$", ln)
+            if not (km and km[2] in _IGNORED_CFG and km[3] and (not km[1] or sec in ("train", "runtime"))):  # noqa: E501
                 out.append(ln)
         return "\n".join(out).encode()
 
@@ -121,7 +121,7 @@ def _normalize_config(config_bytes):
             return [clean(v) for v in x] if isinstance(x, list) else x
         is_tr = isinstance(val, dict) and (x is val.get("train") or x is val.get("runtime"))
         drop_k = _IGNORED_CFG if (x is val or is_tr) else ()
-        return {k: clean(v) for k, v in sorted(x.items()) if k not in drop_k}
+        return {k: clean(v) for k, v in sorted(x.items()) if k not in drop_k or isinstance(v, (dict, list))}  # noqa: E501
 
     return json.dumps(clean(val), sort_keys=True, separators=(",", ":")).encode()
 

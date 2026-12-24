@@ -19,6 +19,7 @@ from .audit import require_receipt
 from .checks import (
     assert_leave_one_out_ablation,
     assert_target_slices_pass,
+    validate_safe_relative_path,
 )
 from .common import (
     DEFAULT_RECORDS_ROOT,
@@ -41,8 +42,9 @@ _PROV_COMPARE_KEYS = (
     "eval_version",
 )
 _BENIGN_CFG_KEYS = frozenset(
-    {"seed", "num_workers", "output_dir", "run_dir", "runtime", "python", "device", "timestamp", "host"}  # noqa: E501
+    {"seed", "num_workers", "output_dir", "run_dir", "python", "device", "timestamp", "host"}
 )
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _git_clean_cmd(repo, *args, text=True):
@@ -194,7 +196,13 @@ def _check_strict_simplicity(run_id, manifest, run_dir, runs_root, project_dir):
             f"run {run_id} is missing valid final_metrics.json[{metric!r}] for --strict-simplicity",
         )
     baseline_ids = set(config.get("baseline_runs", []))
+    if not baseline_ids:
+        raise GuardError(
+            "SIMPLICITY_EVIDENCE_MISSING",
+            "no valid baseline_runs with primary_metric available for --strict-simplicity",
+        )
     baselines = []
+    seen_base_idents: set[tuple[int, int]] = set()
     for base_id in sorted(baseline_ids):
         try:
             _, base_dir = resolve_run_dir(runs_root.parent, runs_root.name, str(base_id))
@@ -204,7 +212,10 @@ def _check_strict_simplicity(run_id, manifest, run_dir, runs_root, project_dir):
             ) from error
         base_manifest_path = base_dir / "manifest.json"
         if base_manifest_path.is_symlink() or not base_manifest_path.is_file():
-            continue
+            raise GuardError(
+                "SIMPLICITY_EVIDENCE_MISSING",
+                f"baseline {base_id!r} missing valid manifest.json for --strict-simplicity",
+            )
         try:
             base_manifest, _, _ = read_strict_json_file(
                 base_manifest_path,
@@ -221,26 +232,29 @@ def _check_strict_simplicity(run_id, manifest, run_dir, runs_root, project_dir):
             raise GuardError(
                 "SIMPLICITY_EVIDENCE_MISSING", f"baseline manifest for {base_id!r} must be object"
             )
-        base_metrics, base_final_ident, base_err = _read_metrics_with_ident(base_dir)
-        if base_final_ident is not None and base_final_ident == cand_final_ident:
+        if (
+            "exec_status" not in base_manifest
+            or not isinstance(base_manifest.get("exec_status"), str)
+            or effective_exec_status(base_manifest) != "ok"
+        ):
             raise GuardError(
                 "SIMPLICITY_EVIDENCE_MISSING",
-                f"baseline {base_id!r} final_metrics.json aliases candidate",
+                f"baseline {base_id!r} exec_status is not ok for --strict-simplicity",
             )
-        if (
-            "exec_status" in base_manifest
-            and isinstance(base_manifest.get("exec_status"), str)
-            and effective_exec_status(base_manifest) == "ok"
-            and not base_err
-            and base_metrics
-            and metric in base_metrics
-        ):
-            baselines.append({**base_manifest, "final_metrics": base_metrics})
-    if not baselines:
-        raise GuardError(
-            "SIMPLICITY_EVIDENCE_MISSING",
-            "no valid baseline_runs with primary_metric available for --strict-simplicity",
-        )
+        base_metrics, base_final_ident, base_err = _read_metrics_with_ident(base_dir)
+        if base_err or not base_metrics or metric not in base_metrics or base_final_ident is None:
+            raise GuardError(
+                "SIMPLICITY_EVIDENCE_MISSING",
+                f"baseline {base_id!r} missing valid final_metrics.json[{metric!r}] "
+                f"for --strict-simplicity: {base_err or 'missing metric'}",
+            )
+        if base_final_ident == cand_final_ident or base_final_ident in seen_base_idents:
+            raise GuardError(
+                "SIMPLICITY_EVIDENCE_MISSING",
+                f"baseline {base_id!r} final_metrics.json aliases candidate or another baseline",
+            )
+        seen_base_idents.add(base_final_ident)
+        baselines.append({**base_manifest, "final_metrics": base_metrics})
     baseline_value = sum(b["final_metrics"][metric] for b in baselines) / len(baselines)
     _, flag = _compute_simplicity_flag(
         {**manifest, "final_metrics": final_metrics}, baselines, config, baseline_value
@@ -436,9 +450,11 @@ def _check_target_slices_for_keep(
 def _discover_candidate_modules(run_dir, manifest):
     ignored = {"__init__.py", "registry.py"}
     mods = set()
-    modules_dir = run_dir / "code" / "modules"
-    if is_link_or_reparse(run_dir / "code") or is_link_or_reparse(modules_dir):
+    code_dir = run_dir / "code"
+    modules_dir = code_dir / "modules"
+    if is_link_or_reparse(code_dir) or is_link_or_reparse(modules_dir):
         raise GuardError("ABLATION_EVIDENCE_MISMATCH", "symlink disallowed in code/modules")
+    has_code_dir = code_dir.is_dir()
     if modules_dir.is_dir():
         for path in sorted(modules_dir.rglob("*.py")):
             if is_link_or_reparse(path):
@@ -447,60 +463,96 @@ def _discover_candidate_modules(run_dir, manifest):
                 )
             if path.name.casefold() not in ignored:
                 mods.add(path.relative_to(modules_dir).with_suffix("").as_posix())
-    diff = manifest.get("diff_vs_base") or {}
-    for changed in diff.get("changed_files") or []:
-        norm = str(changed).replace("\\", "/")
-        if (
-            norm.casefold().startswith("modules/")
-            and norm.casefold().endswith(".py")
-            and Path(norm).name.casefold() not in ignored
-        ):
-            mods.add(norm[len("modules/") : -3])
+    if not has_code_dir:
+        diff = manifest.get("diff_vs_base") or {}
+        for changed in diff.get("changed_files") or []:
+            norm = str(changed).replace("\\", "/")
+            if (
+                norm.casefold().startswith("modules/")
+                and norm.casefold().endswith(".py")
+                and Path(norm).name.casefold() not in ignored
+            ):
+                mods.add(norm[len("modules/") : -3])
     return sorted(mods)
+
+
+def _normalize_ablation_text_cfg(text: str) -> bytes:
+    lines = text.splitlines()
+    sec = ""
+    out = []
+    for idx, ln in enumerate(lines):
+        m = re.match(r"^(\w+)\s*:\s*(?:#.*)?$", ln)
+        sec = m[1] if m else (sec if ln[:1].isspace() else "")
+        km = re.match(r"^([ \t]*)(\w+)\s*:(.*)$", ln)
+        if km and km[2] in _BENIGN_CFG_KEYS and (not km[1] or sec in ("train", "runtime")):
+            val = km[3].split("#", 1)[0].strip()
+            has_child = False
+            for nxt in lines[idx + 1 :]:
+                if not nxt.strip() or nxt.lstrip().startswith("#"):
+                    continue
+                has_child = len(nxt) - len(nxt.lstrip(" \t")) > len(km[1])
+                break
+            if val and val[0] not in ("{", "[", "|", ">", "&", "*") and not has_child:
+                continue
+        out.append(ln)
+    return "\n".join(out).encode("utf-8")
 
 
 def _require_verified_run_config(run_dir, manifest, label):
     import hashlib
-
-    from .v2_memory import _normalize_config
 
     cfg_rel = manifest.get("config_path")
     if not isinstance(cfg_rel, str) or not cfg_rel.strip():
         raise GuardError(
             "ABLATION_EVIDENCE_MISMATCH", f"{label} missing config_path for config verification"
         )
-    cfg_path = run_dir / "code" / cfg_rel
-    if cfg_path.is_symlink() or not cfg_path.is_file():
+    try:
+        norm_rel = validate_safe_relative_path(cfg_rel, "config_path")
+    except ValueError as error:
         raise GuardError(
-            "ABLATION_EVIDENCE_MISMATCH", f"{label} config file missing or symlink: {cfg_rel}"
+            "ABLATION_EVIDENCE_MISMATCH", f"{label} unsafe config_path {cfg_rel!r}: {error}"
+        ) from error
+    code_root = run_dir / "code"
+    if is_link_or_reparse(code_root) or not code_root.is_dir():
+        raise GuardError(
+            "ABLATION_EVIDENCE_MISMATCH", f"{label} missing code snapshot for config verification"
+        )
+    cfg_path = code_root / norm_rel
+    if cfg_path.is_symlink() or is_link_or_reparse(cfg_path) or not cfg_path.is_file():
+        raise GuardError(
+            "ABLATION_EVIDENCE_MISMATCH", f"{label} config file missing or symlink: {norm_rel}"
+        )
+    if not cfg_path.resolve().is_relative_to(code_root.resolve()):
+        raise GuardError(
+            "ABLATION_EVIDENCE_MISMATCH", f"{label} config_path escapes code snapshot: {cfg_rel!r}"
         )
     try:
         raw, _ = read_bytes_no_symlink(
-            cfg_path, stop_at=run_dir / "code", label=cfg_rel, require_single_link=True
+            cfg_path, stop_at=code_root, label=norm_rel, require_single_link=True
         )
     except (OSError, ValueError) as error:
         raise GuardError(
-            "ABLATION_EVIDENCE_MISMATCH", f"{label} cannot read config {cfg_rel}: {error}"
+            "ABLATION_EVIDENCE_MISMATCH", f"{label} cannot read config {norm_rel}: {error}"
         ) from error
-    if "config_sha256" in manifest:
-        expected_sha = manifest["config_sha256"]
-        if (
-            not isinstance(expected_sha, str)
-            or hashlib.sha256(raw).hexdigest() != expected_sha.strip().lower()
-        ):
-            raise GuardError(
-                "ABLATION_EVIDENCE_MISMATCH",
-                f"{label} config {cfg_rel} sha256 does not match manifest config_sha256",
-            )
+    expected_sha = manifest.get("config_sha256")
+    if (
+        not isinstance(expected_sha, str)
+        or not _HEX64_RE.fullmatch(expected_sha.strip())
+        or hashlib.sha256(raw).hexdigest() != expected_sha.strip().lower()
+    ):
+        raise GuardError(
+            "ABLATION_EVIDENCE_MISMATCH",
+            f"{label} missing or mismatched config_sha256 for {norm_rel}",
+        )
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as error:
         raise GuardError(
-            "ABLATION_EVIDENCE_MISMATCH", f"{label} config {cfg_rel} is not valid UTF-8"
+            "ABLATION_EVIDENCE_MISMATCH", f"{label} config {norm_rel} is not valid UTF-8"
         ) from error
-    if cfg_rel.lower().endswith(".json"):
+    if norm_rel.lower().endswith(".json"):
         try:
-            obj = load_json_no_dups(text, cfg_rel)
+            obj = load_json_no_dups(text, norm_rel)
         except ValueError as error:
             raise GuardError(
                 "ABLATION_EVIDENCE_MISMATCH", f"{label} invalid JSON config: {error}"
@@ -508,7 +560,7 @@ def _require_verified_run_config(run_dir, manifest, label):
         if not isinstance(obj, dict):
             raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} JSON config must be object")
         return obj, _strip_benign_cfg(obj)
-    if cfg_rel.lower().endswith(".toml"):
+    if norm_rel.lower().endswith(".toml"):
         try:
             obj = tomllib.loads(text)
         except ValueError as error:
@@ -518,7 +570,7 @@ def _require_verified_run_config(run_dir, manifest, label):
         if not isinstance(obj, dict):
             raise GuardError("ABLATION_EVIDENCE_MISMATCH", f"{label} TOML config must be object")
         return obj, _strip_benign_cfg(obj)
-    return None, _normalize_config(raw)
+    return None, _normalize_ablation_text_cfg(text)
 
 
 def _load_verified_run_config(run_dir, manifest):
@@ -529,15 +581,17 @@ def _load_verified_run_config(run_dir, manifest):
     return parsed
 
 
-def _strip_benign_cfg(obj, *, is_root=True):
+def _strip_benign_cfg(obj, *, allow_strip=True):
     if isinstance(obj, dict):
-        return {
-            k: _strip_benign_cfg(v, is_root=False)
-            for k, v in obj.items()
-            if not (is_root and k in _BENIGN_CFG_KEYS)
-        }
+        out = {}
+        for k, v in obj.items():
+            if allow_strip and k in _BENIGN_CFG_KEYS and not isinstance(v, (dict, list)):
+                continue
+            child_allow = allow_strip and k in ("train", "runtime") and isinstance(v, dict)
+            out[k] = _strip_benign_cfg(v, allow_strip=child_allow)
+        return out
     if isinstance(obj, list):
-        return [_strip_benign_cfg(x, is_root=False) for x in obj]
+        return [_strip_benign_cfg(x, allow_strip=False) for x in obj]
     return obj
 
 
@@ -798,6 +852,13 @@ def _check_ablation_for_keep(
             )
         cand_has_cfg = bool(manifest.get("config_path")) or ("config_sha256" in manifest)
         ref_has_cfg = bool(ref_mf.get("config_path")) or ("config_sha256" in ref_mf)
+        cand_norm_cfg = None
+        ref_norm_cfg = None
+        if cand_has_cfg or ref_has_cfg:
+            _, cand_norm_cfg = _require_verified_run_config(run_dir, manifest, f"cand:{run_id}")
+            _, ref_norm_cfg = _require_verified_run_config(
+                ref_dir, ref_mf, f"{arm_label}:{ref_id}"
+            )
         if removed_mod is None:
             if ref_id == run_id:
                 cand_found_in_full = True
@@ -814,16 +875,11 @@ def _check_ablation_for_keep(
                     "ABLATION_EVIDENCE_MISMATCH",
                     f"full_runs entry {ref_id} git_sha differs from candidate",
                 )
-            if cand_has_cfg or ref_has_cfg:
-                _, cand_norm_cfg = _require_verified_run_config(run_dir, manifest, f"cand:{run_id}")
-                _, ref_norm_cfg = _require_verified_run_config(
-                    ref_dir, ref_mf, f"full_runs:{ref_id}"
+            if (cand_has_cfg or ref_has_cfg) and not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg):
+                raise GuardError(
+                    "ABLATION_EVIDENCE_MISMATCH",
+                    f"full_runs entry {ref_id} normalized config differs from candidate",
                 )
-                if not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg):
-                    raise GuardError(
-                        "ABLATION_EVIDENCE_MISMATCH",
-                        f"full_runs entry {ref_id} normalized config differs from candidate",
-                    )
         else:
             if discovered_mods:
                 ref_mods = _discover_candidate_modules(ref_dir, ref_mf)
@@ -832,15 +888,12 @@ def _check_ablation_for_keep(
                     not (cand_git_sha and ref_mf.get("git_sha"))
                     or ref_mf["git_sha"] != cand_git_sha
                 )
-                if removed_by_files and (cand_has_cfg or ref_has_cfg):
-                    _, cand_norm_cfg = _require_verified_run_config(
-                        run_dir, manifest, f"cand:{run_id}"
-                    )
-                    _, ref_norm_cfg = _require_verified_run_config(
-                        ref_dir, ref_mf, f"minus_{removed_mod}:{ref_id}"
-                    )
-                    if not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg):
-                        removed_by_files = False
+                if (
+                    removed_by_files
+                    and (cand_has_cfg or ref_has_cfg)
+                    and not _strict_cfg_eq(cand_norm_cfg, ref_norm_cfg)
+                ):
+                    removed_by_files = False
                 removed_by_cfg = ref_mods == discovered_mods and _config_disables_only_module(
                     ref_dir, ref_mf, run_dir, manifest, removed_mod, discovered_mods
                 )
@@ -851,15 +904,14 @@ def _check_ablation_for_keep(
                         f"module {removed_mod!r} (observed modules={ref_mods})",
                     )
             else:
-                same_code = bool(cand_git_sha) and ref_mf.get("git_sha") == cand_git_sha
-                same_cfg = (
-                    manifest.get("config_sha256") is not None
-                    and ref_mf.get("config_sha256") == manifest.get("config_sha256")
+                removed_by_cfg = _config_disables_only_module(
+                    ref_dir, ref_mf, run_dir, manifest, removed_mod, sorted(minus_runs.keys())
                 )
-                if same_code and same_cfg:
+                if not removed_by_cfg:
                     raise GuardError(
                         "ABLATION_EVIDENCE_MISMATCH",
-                        f"minus_{removed_mod} run {ref_id} has identical code and config to full",
+                        f"minus_{removed_mod} run {ref_id} cannot verify module removal "
+                        f"(no code/modules files discovered and no verified config toggle)",
                     )
         return {**entry, "val_error": auth_err}
 
@@ -1157,7 +1209,13 @@ def record_verdict(
         raise ValueError("SCOUT_CANNOT_KEEP: scout runs cannot be kept")
     contract = None
     if verdict == "keep":
-        config_path = run_dir / "code" / manifest.get("config_path", "")
+        cfg_rel = manifest.get("config_path")
+        config_path = run_dir / "code" / (cfg_rel if isinstance(cfg_rel, str) else "")
+        for rp_key in ("repo_path", "repo_root"):
+            if rp_key in manifest and (
+                not isinstance(manifest[rp_key], str) or not manifest[rp_key].strip()
+            ):
+                raise ValueError(f"CONTRACT_TAMPERED: manifest {rp_key} is null or empty")
         recorded = manifest.get("repo_path") or manifest.get("repo_root")
         trunk_repo = Path(recorded) if recorded else None
         if "EXPKIT_DATA_ROOT" in os.environ:

@@ -296,7 +296,7 @@ def launch(options):
             )
         except (UnicodeDecodeError, ValueError):
             c_obj = None
-        v23_keys = ("target_slices", "data_manifest", "ablation_policy", "frozen_paths")
+        v23_keys = ("target_slices", "data_manifest", "ablation_policy")
         if isinstance(c_obj, dict) and any(k in c_obj for k in v23_keys):
             contract_extra["contract_sha256"] = hashlib.sha256(c_bytes).hexdigest()
     if isinstance(validated_contract, dict) and "data_manifest" in validated_contract:

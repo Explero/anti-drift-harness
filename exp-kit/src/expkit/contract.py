@@ -183,47 +183,66 @@ def validate_contract_gate(
         csha = manifest["contract_sha256"]
         if not isinstance(csha, str) or not _HEX64_RE.fullmatch(csha.strip()):
             raise ValueError("CONTRACT_TAMPERED: manifest contract_sha256 is null or invalid")
-    if trunk_repo is not None and not Path(trunk_repo).is_dir():
-        raise ValueError("CONTRACT_TAMPERED: recorded trunk repository does not exist")
-    if repo_path.is_dir():
+    if trunk_repo is not None:
+        trunk_path = Path(trunk_repo)
+        if not trunk_path.is_dir():
+            raise ValueError("CONTRACT_TAMPERED: recorded trunk repository does not exist")
+        assert_git_no_replace_or_grafts(trunk_path)
+        inside = _git_clean(trunk_path, "rev-parse", "--is-inside-work-tree", text=True)
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            raise ValueError("CONTRACT_TAMPERED: recorded trunk repository is not a git repo")
+    is_archived_snapshot = (
+        trunk_repo is None and isinstance(manifest, dict) and not (repo_path / ".git").exists()
+    )
+    if repo_path.is_dir() and not is_archived_snapshot:
         assert_git_no_replace_or_grafts(repo_path)
-    anchor_repo = Path(trunk_repo) if trunk_repo is not None else repo_path
+    anchor_repo = (
+        Path(trunk_repo)
+        if trunk_repo is not None
+        else (None if is_archived_snapshot else repo_path)
+    )
     commit_contract_bytes = None
-    if anchor_repo.is_dir():
-        assert_git_no_replace_or_grafts(anchor_repo)
-        if isinstance(manifest, dict):
+    if anchor_repo is not None and anchor_repo.is_dir():
+        if trunk_repo is None:
+            assert_git_no_replace_or_grafts(anchor_repo)
+        if isinstance(manifest, dict) and (trunk_repo is not None or "git_sha" in manifest):
             gsha = manifest.get("git_sha")
-            if isinstance(gsha, str) and _HEX40_RE.fullmatch(gsha.strip()):
-                inside = _git_clean(anchor_repo, "rev-parse", "--is-inside-work-tree", text=True)
-                is_git_repo = inside.returncode == 0 and inside.stdout.strip() == "true"
-                if not is_git_repo:
-                    if trunk_repo is not None:
-                        raise ValueError(
-                            "CONTRACT_TAMPERED: recorded trunk repository is not a git repo"
-                        )
-                else:
-                    has_sha = _git_clean(
-                        anchor_repo, "cat-file", "-e", f"{gsha.strip()}^{{commit}}"
+            if not isinstance(gsha, str) or not _HEX40_RE.fullmatch(gsha.strip()):
+                raise ValueError("CONTRACT_TAMPERED: manifest git_sha is missing or invalid")
+            inside = _git_clean(anchor_repo, "rev-parse", "--is-inside-work-tree", text=True)
+            is_git_repo = inside.returncode == 0 and inside.stdout.strip() == "true"
+            if not is_git_repo:
+                if trunk_repo is not None:
+                    raise ValueError(
+                        "CONTRACT_TAMPERED: recorded trunk repository is not a git repo"
                     )
-                    if has_sha.returncode != 0:
-                        raise ValueError(
-                            "CONTRACT_TAMPERED: recorded git_sha not found in trunk repository"
-                        )
-                    has_cc = _git_clean(
-                        anchor_repo, "cat-file", "-e", f"{gsha.strip()}:contract.json"
+            else:
+                has_sha = _git_clean(
+                    anchor_repo, "cat-file", "-e", f"{gsha.strip()}^{{commit}}"
+                )
+                if has_sha.returncode != 0:
+                    raise ValueError(
+                        "CONTRACT_TAMPERED: recorded git_sha not found in trunk repository"
                     )
-                    if has_cc.returncode == 0:
-                        cc_res = _git_clean(anchor_repo, "show", f"{gsha.strip()}:contract.json")
-                        if cc_res.returncode != 0:
-                            raise ValueError(
-                                "CONTRACT_TAMPERED: failed reading contract.json from git_sha"
-                            )
-                        commit_contract_bytes = cc_res.stdout
+                has_cc = _git_clean(
+                    anchor_repo, "cat-file", "-e", f"{gsha.strip()}:contract.json"
+                )
+                if has_cc.returncode == 0:
+                    cc_res = _git_clean(anchor_repo, "show", f"{gsha.strip()}:contract.json")
+                    if cc_res.returncode != 0:
+                        raise ValueError(
+                            "CONTRACT_TAMPERED: failed reading contract.json from git_sha"
+                        )
+                    commit_contract_bytes = cc_res.stdout
 
     source = None
     if repo_path.is_dir():
-        head_contract = _git_clean(repo_path, "show", "HEAD:contract.json")
-        if head_contract.returncode == 0:
+        head_contract = (
+            _git_clean(repo_path, "show", "HEAD:contract.json")
+            if not is_archived_snapshot
+            else None
+        )
+        if head_contract is not None and head_contract.returncode == 0:
             if is_link_or_reparse(path) or not path.is_file():
                 raise ValueError(
                     "CONTRACT_TAMPERED: working-tree contract.json missing or symlink"
@@ -260,7 +279,7 @@ def validate_contract_gate(
             raise ValueError(f"CONTRACT_INVALID: {error}") from error
 
     default_ref = ""
-    if anchor_repo.is_dir():
+    if anchor_repo is not None and anchor_repo.is_dir():
         default_ref = _git_clean(
             anchor_repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", text=True
         ).stdout.strip()
@@ -271,7 +290,7 @@ def validate_contract_gate(
             candidates.append(candidate_ref)
     trunk_contract = None
     trunk_ref = None
-    for ref in candidates if anchor_repo.is_dir() else ():
+    for ref in candidates if (anchor_repo is not None and anchor_repo.is_dir()) else ():
         exists = _git_clean(anchor_repo, "cat-file", "-e", f"{ref}:contract.json")
         if exists.returncode != 0:
             continue
