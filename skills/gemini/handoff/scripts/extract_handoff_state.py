@@ -346,13 +346,40 @@ def _links_to_nested_governance(root: Path, resolved: Path) -> bool:
     return False
 
 
+REQUIRED_VERIFY_RECEIPT_KEYS = frozenset(
+    {
+        "schema",
+        "git_head",
+        "argv",
+        "red_argv",
+        "exit_code",
+        "red_exit_code",
+        "passed",
+        "duration_ms",
+        "stdout_sha256",
+        "stderr_sha256",
+        "tests_collected",
+        "tests_passed",
+        "tests_failed",
+        "tests_errors",
+        "receipt_sha256",
+    }
+)
+
+
 def _validate_verify_receipt_json(candidate: Path, resolved: Path, stat: os.stat_result) -> bool | None:
     """Validate VERIFY_RECEIPT.json or schema=verify_receipt_v1 files; return None if not a receipt."""
-    is_named = candidate.name.casefold() == "verify_receipt.json"
-    if candidate.suffix.lower() != ".json" and not is_named:
-        return None
-    if candidate.is_symlink() or resolved.is_symlink() or stat.st_nlink > 1:
+    is_named = (
+        candidate.name.casefold() == "verify_receipt.json"
+        or resolved.name.casefold() == "verify_receipt.json"
+    )
+    is_json = candidate.suffix.lower() == ".json" or resolved.suffix.lower() == ".json"
+    try:
+        raw_bytes = resolved.read_bytes()
+    except OSError:
         return False if is_named else None
+    if not is_json and not is_named and not raw_bytes.lstrip().startswith(b"{"):
+        return None
 
     def _no_dups(pairs: list[tuple[str, object]]) -> dict:
         out: dict = {}
@@ -363,17 +390,27 @@ def _validate_verify_receipt_json(candidate: Path, resolved: Path, stat: os.stat
         return out
 
     try:
-        data = json.loads(resolved.read_bytes().decode("utf-8"), object_pairs_hook=_no_dups)
-    except (OSError, UnicodeDecodeError, ValueError):
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
         return False if is_named else None
+    try:
+        data = json.loads(raw, object_pairs_hook=_no_dups)
+    except ValueError:
+        return False if (is_named or "verify_receipt_v1" in raw) else None
     if not isinstance(data, dict) or (not is_named and data.get("schema") != "verify_receipt_v1"):
         return False if is_named else None
+    if candidate.is_symlink() or resolved.is_symlink() or stat.st_nlink > 1:
+        return False
+    if not REQUIRED_VERIFY_RECEIPT_KEYS.issubset(data.keys()):
+        return False
     exit_code, red_ec, receipt_sha = data.get("exit_code"), data.get("red_exit_code"), data.get("receipt_sha256")
+    argv = data.get("argv")
     if (
         data.get("schema") != "verify_receipt_v1"
         or data.get("passed") is not True
         or type(exit_code) is not int or exit_code != 0
         or (red_ec is not None and (type(red_ec) is not int or red_ec == 0))
+        or not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv)
         or not isinstance(receipt_sha, str) or SHA256_HEX_RE.fullmatch(receipt_sha) is None
     ):
         return False

@@ -47,12 +47,123 @@ REQUIRED_RECEIPT_KEYS = frozenset(
 
 
 def _exe_stem(exe: str) -> str:
-    name = PureWindowsPath(exe.replace("/", "\\")).name.lower()
+    name = PureWindowsPath(exe.replace("/", "\\")).name.rstrip(". ").lower()
     for ext in (".exe", ".cmd", ".bat", ".com"):
         if name.endswith(ext):
-            name = name[: -len(ext)]
+            name = name[: -len(ext)].rstrip(". ")
             break
     return name
+
+
+LAUNCHER_RUN_SUBCMDS = frozenset(
+    {"uv", "conda", "mamba", "micromamba", "poetry", "pdm", "hatch", "pipenv", "pixi", "pipx"}
+)
+LAUNCHER_VALUE_OPTS = frozenset(
+    {
+        "-p",
+        "--python",
+        "-c",
+        "-C",
+        "--directory",
+        "--project",
+        "--package",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--extra",
+        "--group",
+        "--env-file",
+        "--from",
+        "--index",
+        "--default-index",
+        "--find-links",
+        "--cache-dir",
+        "--config-file",
+        "--script",
+        "-n",
+        "--name",
+        "--prefix",
+        "-e",
+        "--environment",
+        "-u",
+        "--unset",
+        "--chdir",
+    }
+)
+ENV_FORBIDDEN_FLAGS = frozenset({"-s", "--split-string"})
+
+
+def _unwrap_launcher_argv(argv: list[str]) -> list[str]:
+    """Unwrap common CLI launcher wrappers (uv run, env, conda run, poetry run, uvx, npx) to the inner command."""
+    cur = list(argv)
+    for _ in range(6):
+        if not cur:
+            break
+        stem = _exe_stem(cur[0])
+        if stem == "env":
+            idx = 1
+            while idx < len(cur):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                low = tok.lower()
+                if low.split("=", 1)[0] in ENV_FORBIDDEN_FLAGS:
+                    raise ValueError(f"FORBIDDEN_EVAL_FLAG: refusing env split-string flag '{tok}'")
+                if tok.startswith("-"):
+                    idx += 2 if (low in {"-u", "--unset", "-c", "--chdir"} and "=" not in tok) else 1
+                    continue
+                if "=" in tok and not tok.startswith("="):
+                    idx += 1
+                    continue
+                break
+            if idx < len(cur):
+                cur = cur[idx:]
+                continue
+            break
+        if stem in LAUNCHER_RUN_SUBCMDS:
+            idx = 1
+            saw_run = False
+            while idx < len(cur):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if not saw_run and tok == "run":
+                    saw_run = True
+                    idx += 1
+                    continue
+                if saw_run and tok in {"-m", "--module"} and idx + 1 < len(cur):
+                    return ["python", "-m", *cur[idx + 1 :]]
+                if tok.startswith("-"):
+                    flag = tok.split("=", 1)[0]
+                    idx += 2 if ("=" not in tok and flag in LAUNCHER_VALUE_OPTS) else 1
+                    continue
+                if saw_run:
+                    break
+                return cur
+            if saw_run and idx < len(cur):
+                cur = cur[idx:]
+                continue
+            break
+        if stem in {"uvx", "npx"}:
+            idx = 1
+            while idx < len(cur):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok.startswith("-"):
+                    flag = tok.split("=", 1)[0]
+                    idx += 2 if ("=" not in tok and flag in LAUNCHER_VALUE_OPTS) else 1
+                    continue
+                break
+            if idx < len(cur):
+                cur = cur[idx:]
+                continue
+            break
+        break
+    return cur
 
 
 def _is_python_stem(stem: str) -> bool:
@@ -67,9 +178,7 @@ def _is_interpreter_stem(stem: str) -> bool:
     )
 
 
-def _validate_argv(argv: list[str], label: str = "argv") -> None:
-    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
-        raise ValueError(f"INVALID_ARGV: {label} must be a non-empty list of non-empty strings")
+def _validate_single_argv(argv: list[str], label: str) -> None:
     stem = _exe_stem(argv[0])
     if stem in FORBIDDEN_SHELLS:
         raise ValueError(
@@ -85,20 +194,17 @@ def _validate_argv(argv: list[str], label: str = "argv") -> None:
         idx = 1
         while idx < len(argv):
             tok = argv[idx]
-            low = tok.lower()
             if tok == "--":
                 break
-            if low in {"-x", "-w", "--check-hash-based-pycs"}:
+            if tok in {"-X", "-W", "--check-hash-based-pycs"}:
                 idx += 2
                 continue
-            if low == "-m":
+            if tok == "-m" or (tok.startswith("-m") and len(tok) > 2):
                 break
-            if low.startswith("-m") and len(low) > 2:
-                break
-            if low in {"-c", "-e"} or (
+            if tok in {"-c", "-e"} or (
                 tok.startswith("-")
                 and not tok.startswith("--")
-                and (low.startswith(("-c", "-e")) or "c" in tok[1:])
+                and ("c" in tok[1:] or "e" in tok[1:])
             ):
                 raise ValueError(f"FORBIDDEN_INLINE_EVAL: refusing inline eval flag '{tok}' in {label}")
             if tok.startswith("-"):
@@ -107,27 +213,41 @@ def _validate_argv(argv: list[str], label: str = "argv") -> None:
             break
 
 
+def _validate_argv(argv: list[str], label: str = "argv") -> None:
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
+        raise ValueError(f"INVALID_ARGV: {label} must be a non-empty list of non-empty strings")
+    _validate_single_argv(argv, label)
+    unwrapped = _unwrap_launcher_argv(argv)
+    if unwrapped != argv:
+        _validate_single_argv(unwrapped, label)
+
+
 def _is_pytest_argv(argv: list[str]) -> bool:
     if not argv:
         return False
-    stem = _exe_stem(argv[0])
+    try:
+        target = _unwrap_launcher_argv(argv)
+    except ValueError:
+        return False
+    if not target:
+        return False
+    stem = _exe_stem(target[0])
     if stem in {"pytest", "py.test"} or stem.startswith("pytest-"):
         return True
     if not _is_python_stem(stem):
         return False
     idx = 1
-    while idx < len(argv):
-        tok = argv[idx]
-        low = tok.lower()
+    while idx < len(target):
+        tok = target[idx]
         if tok == "--":
             return False
-        if low in {"-x", "-w", "--check-hash-based-pycs"}:
+        if tok in {"-X", "-W", "--check-hash-based-pycs"}:
             idx += 2
             continue
-        if low == "-m" and idx + 1 < len(argv):
-            return argv[idx + 1].lower() == "pytest"
-        if low.startswith("-m") and len(low) > 2:
-            return low[2:] == "pytest"
+        if tok == "-m" and idx + 1 < len(target):
+            return target[idx + 1].lower() == "pytest"
+        if tok.startswith("-m") and len(tok) > 2:
+            return tok[2:].lower() == "pytest"
         if tok.startswith("-"):
             idx += 1
             continue

@@ -25,7 +25,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 if os.name == "nt":
@@ -287,7 +287,7 @@ def _read_json(path: Path, default: dict) -> dict:
 
 def _write_json_atomic(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     for attempt in range(4):
         try:
@@ -384,7 +384,7 @@ def _scan_transcript(transcript_path: str | None, state_file: Path, conv_id: str
     except OSError:
         return {**empty, "bytes": st.st_size}
 
-    state.setdefault("transcript_cache", {})[conv_id] = {
+    cache_entry = {
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
         "delegates": delegates,
@@ -392,8 +392,11 @@ def _scan_transcript(transcript_path: str | None, state_file: Path, conv_id: str
         "completed": completed[-40:],
     }
     try:
-        _write_json_atomic(state_file, state)
-    except OSError:
+        with _file_lock(state_file.with_suffix(".lock")):
+            fresh_state = _read_json(state_file, {})
+            fresh_state.setdefault("transcript_cache", {})[conv_id] = cache_entry
+            _write_json_atomic(state_file, fresh_state)
+    except (TimeoutError, OSError):
         pass
     return {"bytes": st.st_size, "delegates": delegates, "compactions": compactions, "completed": completed[-40:]}
 
@@ -1993,25 +1996,27 @@ def _handle_pre_invocation(payload: dict) -> dict:
     )
     bucket = "red" if is_red else ("yellow" if is_yellow else None)
 
-    state = _read_json(state_file, {})
-    warned = state.setdefault("warned_buckets", {})
-    prev = warned.get(conv_id)
-    if bucket is None:
-        if conv_id in warned:
-            del warned[conv_id]
-            try:
-                _write_json_atomic(state_file, state)
-            except OSError:
-                pass
-        return {}
-    if prev == bucket or (prev == "red" and bucket == "yellow"):
-        return {}
-
-    warned[conv_id] = bucket
+    should_emit = True
     try:
-        _write_json_atomic(state_file, state)
-    except OSError:
-        pass
+        with _file_lock(state_file.with_suffix(".lock")):
+            state = _read_json(state_file, {})
+            warned = state.setdefault("warned_buckets", {})
+            prev = warned.get(conv_id)
+            if bucket is None:
+                should_emit = False
+                if conv_id in warned:
+                    del warned[conv_id]
+                    _write_json_atomic(state_file, state)
+            elif prev == bucket or (prev == "red" and bucket == "yellow"):
+                should_emit = False
+            else:
+                warned[conv_id] = bucket
+                _write_json_atomic(state_file, state)
+    except (TimeoutError, OSError):
+        if bucket is None:
+            return {}
+    if not should_emit:
+        return {}
     kb = metrics["bytes"] // 1024
     if bucket == "red":
         max_red = _env_int("RUNTIME_GUARD_MAX_RED_REVIEWS", MAX_RED_REVIEWS, minimum=0)
@@ -2244,34 +2249,29 @@ def _handle_pre_tool_use_inner(payload: dict, deadline: float) -> dict:
 
         if role == "review":
             effective_tid = tool_id or f"anon-{time.time_ns()}"
-            if is_red:
-                max_red = _env_int("RUNTIME_GUARD_MAX_RED_REVIEWS", MAX_RED_REVIEWS, minimum=0)
-                try:
-                    with _file_lock(state_file.with_suffix(".lock")):
-                        state = _read_json(state_file, {})
-                        recorded = [str(x) for x in state.get("red_reviews", {}).get(conv_id, []) if str(x)]
-                except (TimeoutError, OSError) as exc:
-                    return {
-                        "decision": "deny",
-                        "reason": f"RED_REVIEW_LIMIT_EXCEEDED: Could not read RED review state ({exc}).",
-                    }
-                if effective_tid not in recorded and len(recorded) >= max_red:
-                    return {
-                        "decision": "deny",
-                        "reason": (
-                            f"RED_REVIEW_LIMIT_EXCEEDED: Conversation '{conv_id}' already used "
-                            f"{len(recorded)}/{max_red} allowed RED-zone final review delegate(s). "
-                            "Start a fresh thread (use /handoff if needed) instead of looping reviews in RED watermark."
-                        ),
-                    }
-
+            max_red = _env_int("RUNTIME_GUARD_MAX_RED_REVIEWS", MAX_RED_REVIEWS, minimum=0)
             max_rounds = _env_int("RUNTIME_GUARD_MAX_REVIEWS", MAX_REVIEW_ROUNDS, minimum=0)
             reset_reviews = os.environ.get("RUNTIME_GUARD_RESET_REVIEWS") == "1"
             rounds_file = _state_dir(payload) / ".review_rounds.json"
-            repo = _repo_key(eff_args, base_cwd)
+            repo = _repo_key(eff_args, local_git_root or base_cwd)
             head_sha = _git_head_sha(local_git_root, deadline)
             try:
-                with _file_lock(rounds_file.with_suffix(".lock")):
+                with ExitStack() as stack:
+                    stack.enter_context(_file_lock(rounds_file.with_suffix(".lock")))
+                    if is_red:
+                        stack.enter_context(_file_lock(state_file.with_suffix(".lock")))
+                        state = _read_json(state_file, {})
+                        red_map = state.setdefault("red_reviews", {})
+                        recorded = [str(x) for x in red_map.get(conv_id, []) if str(x)]
+                        if effective_tid not in recorded and len(recorded) >= max_red:
+                            return {
+                                "decision": "deny",
+                                "reason": (
+                                    f"RED_REVIEW_LIMIT_EXCEEDED: Conversation '{conv_id}' already used "
+                                    f"{len(recorded)}/{max_red} allowed RED-zone final review delegate(s). "
+                                    "Start a fresh thread (use /handoff if needed) instead of looping reviews in RED watermark."
+                                ),
+                            }
                     rounds_data = _read_json(rounds_file, {})
                     entry = rounds_data.get(repo)
                     if reset_reviews or not isinstance(entry, dict) or entry.get("head_sha") != head_sha:
@@ -2293,32 +2293,22 @@ def _handle_pre_tool_use_inner(payload: dict, deadline: float) -> dict:
                         rounds.append(effective_tid)
                     rounds_data[repo] = {"head_sha": head_sha, "rounds": rounds}
                     _write_json_atomic(rounds_file, rounds_data)
-            except (TimeoutError, OSError) as exc:
-                return {
-                    "decision": "deny",
-                    "reason": f"REVIEW_LOOP_CIRCUIT_BREAKER: Could not update review rounds for '{repo}' ({exc}).",
-                }
-
-            if is_red:
-                try:
-                    with _file_lock(state_file.with_suffix(".lock")):
-                        state = _read_json(state_file, {})
-                        red_map = state.setdefault("red_reviews", {})
-                        recorded = [str(x) for x in red_map.get(conv_id, []) if str(x)]
+                    if is_red:
                         if effective_tid not in recorded:
                             recorded.append(effective_tid)
                         red_map[conv_id] = recorded
                         _write_json_atomic(state_file, state)
-                except (TimeoutError, OSError) as exc:
-                    return {
-                        "decision": "deny",
-                        "reason": f"RED_REVIEW_LIMIT_EXCEEDED: Could not persist RED review state ({exc}).",
-                    }
+            except (TimeoutError, OSError) as exc:
+                code = "RED_REVIEW_LIMIT_EXCEEDED" if is_red else "REVIEW_LOOP_CIRCUIT_BREAKER"
+                return {
+                    "decision": "deny",
+                    "reason": f"{code}: Could not update review state for '{repo}' ({exc}).",
+                }
             return _finish_allow(deadline)
 
         if role not in READONLY_ROLES:
             lock_file = _global_lock_file()
-            repo = _repo_key(eff_args, base_cwd)
+            repo = _repo_key(eff_args, local_git_root or base_cwd)
             now = time.time()
             try:
                 has_tp = bool(payload.get("transcriptPath") and Path(str(payload["transcriptPath"])).is_file())
