@@ -12,8 +12,8 @@ def tsp_environment():
     return {**os.environ, "TS_SOCKET": os.getenv("TS_SOCKET", DEFAULT_TSP_SOCKET)}
 
 
-def command(*args, cwd=None, check=True, env=None):
-    return subprocess.run(args, cwd=cwd, text=True, capture_output=True, check=check, env=env)
+def command(*args, cwd=None, check=True, env=None, **kw):
+    return subprocess.run(args, cwd=cwd, text=True, capture_output=True, check=check, env=env, **kw)
 
 
 def effective_exec_status(manifest):

@@ -1,0 +1,7 @@
+[Service]
+Type=oneshot
+TimeoutStartSec=2m
+MemoryMax=512M
+KillMode=control-group
+UnsetEnvironment=EXPKIT_NIGHT_ONLY
+ExecStart=/usr/bin/flock -n %t/%N.lock /usr/bin/env python -B -m expkit.cli night tick

@@ -1,0 +1,202 @@
+{
+  "schema_version": "v3.0-rev4",
+  "description": "Shared canonical fixture table for protected_paths.py (must be byte-identical between Track 1 local-guard and Track 2 exp-kit).",
+  "cases": [
+    {
+      "id": "pure_docs_readme",
+      "changed_paths": ["README.md", "docs/notes.md"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["src/model/"],
+        "frozen_paths": ["contract.json", "locked/eval.py"],
+        "smoke_cmd": "python scripts/smoke.py"
+      },
+      "expected": false
+    },
+    {
+      "id": "unrelated_subdir_file",
+      "changed_paths": ["notebooks/eda.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["src/model/"],
+        "frozen_paths": ["contract.json", "locked/eval.py"],
+        "smoke_cmd": "python scripts/smoke.py"
+      },
+      "expected": false
+    },
+    {
+      "id": "core_path_direct_hit",
+      "changed_paths": ["src/model/net.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["src/model/"],
+        "frozen_paths": ["contract.json"],
+        "smoke_cmd": "python -c \"print(1)\""
+      },
+      "expected": true
+    },
+    {
+      "id": "windows_case_variant_core_path",
+      "changed_paths": ["SRC\\Model\\Layers.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["src/model/"],
+        "frozen_paths": ["contract.json"],
+        "smoke_cmd": "python -c \"print(1)\""
+      },
+      "expected": true
+    },
+    {
+      "id": "parent_dir_of_non_root_protected_file",
+      "changed_paths": ["locked/new_helper.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["src/model/"],
+        "frozen_paths": ["contract.json", "locked/eval.py"],
+        "smoke_cmd": "python -c \"print(1)\""
+      },
+      "expected": true
+    },
+    {
+      "id": "root_file_protected_triggers_root_non_md_rule",
+      "changed_paths": ["new_root_script.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["train.py"],
+        "frozen_paths": ["contract.json"],
+        "smoke_cmd": "python train.py --smoke"
+      },
+      "expected": true
+    },
+    {
+      "id": "root_file_protected_allows_root_markdown",
+      "changed_paths": ["README.md", "CHANGELOG.MD"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["train.py"],
+        "frozen_paths": ["contract.json"],
+        "smoke_cmd": "python train.py --smoke"
+      },
+      "expected": false
+    },
+    {
+      "id": "contract_json_alone_at_root_does_not_activate_root_rule",
+      "changed_paths": ["scratch_tool.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["src/model/"],
+        "frozen_paths": ["contract.json", "locked/eval.py"],
+        "smoke_cmd": "python scripts/smoke.py"
+      },
+      "expected": false
+    },
+    {
+      "id": "contract_json_itself_protected",
+      "changed_paths": ["contract.json"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["src/model/"],
+        "frozen_paths": ["locked/eval.py"],
+        "smoke_cmd": "python scripts/smoke.py"
+      },
+      "expected": true
+    },
+    {
+      "id": "smoke_cmd_script_direct_hit",
+      "changed_paths": ["scripts/smoke.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["src/model/"],
+        "frozen_paths": ["contract.json"],
+        "smoke_cmd": "python scripts/smoke.py --fast"
+      },
+      "expected": true
+    },
+    {
+      "id": "smoke_cmd_script_sibling_parent_dir_hit",
+      "changed_paths": ["scripts/smoke_helper.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["src/model/"],
+        "frozen_paths": ["contract.json"],
+        "smoke_cmd": "python scripts/smoke.py --fast"
+      },
+      "expected": true
+    },
+    {
+      "id": "smoke_cmd_module_flag_src_pkg_hit",
+      "changed_paths": ["src/mypkg/evaluator.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["other/"],
+        "frozen_paths": ["contract.json"],
+        "smoke_cmd": "python -B -O -m mypkg.smoke"
+      },
+      "expected": true
+    },
+    {
+      "id": "smoke_cmd_module_flag_root_pkg_hit",
+      "changed_paths": ["mypkg/smoke.py"],
+      "contract": {
+        "locked": true,
+        "core_paths": ["other/"],
+        "frozen_paths": ["contract.json"],
+        "smoke_cmd": "python -m mypkg.smoke"
+      },
+      "expected": true
+    },
+    {
+      "id": "harness_guard_baseline_anchor",
+      "changed_paths": ["local-guard/hooks/baseline_anchor.py"],
+      "contract": null,
+      "expected": true
+    },
+    {
+      "id": "harness_guard_protected_paths",
+      "changed_paths": ["exp-kit/src/expkit/protected_paths.py"],
+      "contract": null,
+      "expected": true
+    },
+    {
+      "id": "harness_guard_runtime_guard",
+      "changed_paths": ["local-guard/hooks/runtime_guard.py"],
+      "contract": null,
+      "expected": true
+    },
+    {
+      "id": "harness_guard_night_py",
+      "changed_paths": ["exp-kit/src/expkit/night.py"],
+      "contract": null,
+      "expected": true
+    },
+    {
+      "id": "harness_guard_budget_py",
+      "changed_paths": ["exp-kit/src/expkit/budget.py"],
+      "contract": null,
+      "expected": true
+    },
+    {
+      "id": "harness_guard_systemd_unit",
+      "changed_paths": ["exp-kit/ops/systemd/night-tick.timer"],
+      "contract": null,
+      "expected": true
+    },
+    {
+      "id": "harness_guard_systemd_root_prefix",
+      "changed_paths": ["ops/systemd/night-worker@.service"],
+      "contract": null,
+      "expected": true
+    },
+    {
+      "id": "empty_diff_unprotected",
+      "changed_paths": [],
+      "contract": {
+        "locked": true,
+        "core_paths": ["train.py"],
+        "frozen_paths": ["contract.json"],
+        "smoke_cmd": "python train.py"
+      },
+      "expected": false
+    }
+  ]
+}

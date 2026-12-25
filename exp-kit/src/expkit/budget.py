@@ -1,5 +1,6 @@
 import datetime
 import json
+import os
 from pathlib import Path
 
 
@@ -30,6 +31,8 @@ def check_night_budget(records_project, branch, base_ref, stage, now, runs_proje
         raise RuntimeError("agent launch requires budget.json")
     budget = json.loads(budget_path.read_text())
     window_start = night_window_start(now, budget["night_window"])
+    if os.getenv("EXPKIT_NIGHT_ONLY") == "1" and window_start is None:
+        raise RuntimeError("EXPKIT_NIGHT_ONLY launch is outside the night window")
     if window_start is None or stage != "exploratory" or branch == base_ref:
         return
     branches = set()

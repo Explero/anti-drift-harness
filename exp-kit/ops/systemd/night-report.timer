@@ -1,0 +1,3 @@
+[Timer]
+OnCalendar=*-*-* 08:05:00
+Persistent=true

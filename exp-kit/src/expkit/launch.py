@@ -115,9 +115,7 @@ def launch(options):
         raise RuntimeError("config is not tracked")
     validate_python(options.python)
 
-    records_project = (
-        Path(os.getenv("EXPKIT_RECORDS_ROOT", DEFAULT_RECORDS_ROOT)) / options.project
-    )
+    records_project = Path(os.getenv("EXPKIT_RECORDS_ROOT", DEFAULT_RECORDS_ROOT)) / options.project
     runs_project = Path(os.getenv("EXPKIT_RUNS_ROOT", DEFAULT_RUNS_ROOT)) / options.project
     launched_by_agent = os.getenv("EXPKIT_AGENT") == "1"
     frozen_path = records_project / "frozen.json"
@@ -128,6 +126,7 @@ def launch(options):
         ensure_records_repo(records_project.parent)
         launch_lock = (records_project / ".launch.lock").open("a")
         fcntl.flock(launch_lock, fcntl.LOCK_EX)
+    if launched_by_agent or os.getenv("EXPKIT_NIGHT_ONLY") == "1":
         check_night_budget(
             records_project,
             git("branch", "--show-current"),
