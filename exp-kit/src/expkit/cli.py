@@ -23,6 +23,7 @@ from .hooks import install_hooks
 from .init_project import init_project
 from .launch import launch
 from .ledger import build_ledger, record_verdict
+from .night import dispatch_night, register_night_parser
 from .v1_guards import GuardError, validate
 from .v2_memory import check_phase2_triggers, compile_recall, inspect_errors, reflect_run
 
@@ -30,6 +31,7 @@ from .v2_memory import check_phase2_triggers, compile_recall, inspect_errors, re
 def _main():
     parser = argparse.ArgumentParser()
     subcommands = parser.add_subparsers(dest="action", required=True)
+    register_night_parser(subcommands)
     launch_parser = subcommands.add_parser("launch")
     for name in ("project", "config", "seed", "python"):
         launch_parser.add_argument(f"--{name}", required=True, type=int if name == "seed" else str)
@@ -111,6 +113,8 @@ def _main():
     recall_parser = subcommands.add_parser("recall")
     recall_parser.add_argument("--project", required=True)
     options = parser.parse_args()
+    if options.action == "night":
+        return dispatch_night(options)
     if options.action == "inspect-errors":
         if options.diff_table:
             if not options.compare_to:

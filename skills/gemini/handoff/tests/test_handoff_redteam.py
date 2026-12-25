@@ -62,16 +62,19 @@ def main() -> int:
         p0 = make_clean_project(base / "c0")
         assert_passes(p0, "--lint")
         assert_passes(p0, "--boot")
-        (p0 / "01_Demo_Master_Plan.md").write_text(
+        p0_legacy = base / "c0_legacy"
+        p0_legacy.mkdir()
+        (p0_legacy / "AGENTS.md").write_text("# Legacy fixture\n", encoding="utf-8")
+        (p0_legacy / "01_Demo_Master_Plan.md").write_text(
             "plan_version: 1.1\n"
             "- [x] S1 @v1.0 deps=data Clean\n"
             "- [ ] S2 @v1.0 deps=model carry:v1.1 Reuse baseline ckpt\n"
             "- [~] S3 @v1.0 deps=model Old step\n",
             encoding="utf-8",
         )
-        must_succeed(p0, "--write-auto", "--gpu01-info", "feat/a@76219ff dirty=no")
-        assert_passes(p0, "--lint")
-        assert_passes(p0, "--boot")
+        must_succeed(p0_legacy, "--write-auto", "--gpu01-info", "feat/a@76219ff dirty=no")
+        assert_passes(p0_legacy, "--lint")
+        assert_passes(p0_legacy, "--boot")
 
         # Case 1 (F2): mode=STUCK with empty Ask PI -> MUST FAIL
         p1 = make_clean_project(base / "c1")
@@ -145,7 +148,10 @@ def main() -> int:
         subprocess.run(["git", "init", "-b", "main"], cwd=p10, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "t@t"], cwd=p10, check=True)
         subprocess.run(["git", "config", "user.name", "t"], cwd=p10, check=True)
-        subprocess.run(["git", "add", "AGENTS.md", "01_Demo_Master_Plan.md"], cwd=p10, check=True)
+        staged = ["AGENTS.md", "01_Demo_Master_Plan.md"]
+        if (p10 / "phases").exists():
+            staged.append("phases")
+        subprocess.run(["git", "add", *staged], cwd=p10, check=True)
         subprocess.run(["git", "commit", "-m", "c1"], cwd=p10, check=True, capture_output=True)
         must_succeed(p10, "--write-auto", "--gpu01-info", "feat/a@76219ff dirty=no")
         # Untracked/modified 00_SESSION_HANDOFF.md must NOT flip dirty=yes on --boot!
@@ -438,7 +444,7 @@ def main() -> int:
         def check_doc_budgets(mapping: dict[Path, int]) -> None:
             for doc_path, ceiling in mapping.items():
                 if not doc_path.is_file():
-                    continue
+                    raise RuntimeError(f"MISSING_DOC_BUDGET_TARGET: {doc_path} does not exist")
                 actual = len(doc_path.read_text(encoding="utf-8"))
                 if actual > ceiling:
                     raise RuntimeError(
@@ -455,9 +461,21 @@ def main() -> int:
             caught_bloat = "DOC_BUDGET_EXCEEDED" in str(exc)
         if not caught_bloat:
             raise RuntimeError("Expected check_doc_budgets to fail with DOC_BUDGET_EXCEEDED on bloated doc")
+        caught_missing = False
+        try:
+            check_doc_budgets({base / "missing_SOP.md": 100})
+        except RuntimeError as exc:
+            caught_missing = "MISSING_DOC_BUDGET_TARGET" in str(exc)
+        if not caught_missing:
+            raise RuntimeError("Expected check_doc_budgets to fail with MISSING_DOC_BUDGET_TARGET")
 
     print("ALL 35 RED-TEAM CASES (5 POSITIVE + 30 NEGATIVE BYPASS PROBES) PASSED!")
     return 0
+
+
+def test_handoff_redteam() -> None:
+    if main() != 0:
+        raise RuntimeError("handoff red-team regressions failed")
 
 
 if __name__ == "__main__":

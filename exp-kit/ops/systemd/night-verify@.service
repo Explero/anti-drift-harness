@@ -1,0 +1,13 @@
+[Unit]
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+RuntimeMaxSec=10m
+MemoryMax=4G
+MemorySwapMax=0
+KillMode=control-group
+UnsetEnvironment=SSH_AUTH_SOCK EXPKIT_NIGHT_ONLY
+Environment=PIP_NO_INDEX=1 PIP_REQUIRE_VIRTUALENV=1 UV_OFFLINE=1
+ExecStart=/usr/bin/env python -B -m expkit.cli night _verify --task %i
+ExecStopPost=/usr/bin/env python -B -m expkit.cli night _receipt --task %i --role verify

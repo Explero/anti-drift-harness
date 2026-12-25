@@ -23,10 +23,10 @@ import runtime_guard as rg
 def _run_hook(
     payload: dict, extra_env: dict[str, str] | None = None, encoding: str = "utf-8"
 ) -> tuple[int, dict]:
-    env = {**os.environ, "PYTHONUTF8": "1"}
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     if extra_env:
         env.update(extra_env)
-    cmd = ["cmd", "/c", f"{sys.executable} -X utf8 {SCRIPT}"] if os.name == "nt" else [sys.executable, "-X", "utf8", str(SCRIPT)]
+    cmd = ["cmd", "/c", f"{sys.executable} -B -X utf8 {SCRIPT}"] if os.name == "nt" else [sys.executable, "-B", "-X", "utf8", str(SCRIPT)]
     proc = subprocess.run(
         cmd,
         input=json.dumps(payload, ensure_ascii=False).encode(encoding),
@@ -184,15 +184,19 @@ def main() -> int:
         _, out2 = _run_hook(p_inv0, state_env)
         _expect(out2 == {}, f"Second inv=0 should be deduped, got {out2}")
 
-        # 2. Red brake on 1 compaction + UTF-8 BOM transcript (P1-03) + bypass + whitelist
+        # 2. One compaction reaches yellow, including in a UTF-8 BOM transcript (P1-03).
         tp_comp = base / "comp1_bom.jsonl"
         _write_transcript(tp_comp, compactions=1, encoding="utf-8-sig")
-        _, out_red = _run_hook(
+        _, out_yellow = _run_hook(
+            {**p_inv0, "transcriptPath": str(tp_comp), "conversationId": "conv-comp1"}, state_env
+        )
+        _, out_comp = _run_hook(
             _delegate_payload(cwd=repo, art=art, tp=tp_comp, conv="conv-r1", tool_id="r1"), state_env
         )
         _expect(
-            out_red.get("decision") == "deny" and "CONTEXT_HANDOFF_REQUIRED" in out_red.get("reason", ""),
-            f"BOM compaction transcript must deny, got {out_red}",
+            "YELLOW" in out_yellow["injectSteps"][0]["systemMessage"]["systemMessage"]
+            and out_comp.get("decision") == "allow",
+            f"BOM compaction must warn and allow, got {out_yellow}, {out_comp}",
         )
         _, out_byp = _run_hook(
             _delegate_payload(cwd=repo, art=art, tp=tp_comp, conv="conv-r1", tool_id="r2", role="research", isolation=None),
@@ -227,7 +231,10 @@ def main() -> int:
             ),
             state_env,
         )
-        _expect(out_ro.get("decision") == "allow", f"Remote review must allow, got {out_ro}")
+        _expect(
+            out_ro.get("decision") == "deny" and "WORKTREE_REQUIRED" in out_ro.get("reason", ""),
+            f"Remote review must require a worktree thread, got {out_ro}",
+        )
 
         # 4. Single-writer lock + P0-03 (failed/unrelated task_cancel), P0-04 (wait timeout & stale history), P0-05 (lock busy -> exit 0 deny)
         _, out_w1 = _run_hook(
@@ -741,7 +748,6 @@ def main() -> int:
             "git fetch origin +refs/heads/*:refs/remotes/origin/*",
             "git fetch origin feat/baseline-anchored-handoff",
             "git push origin feat/baseline-anchored-handoff",
-            "git push origin release/v2.1-final",
             "git config --get remote.origin.fetch",
             "git config get remote.origin.fetch",
             "git show-ref --verify refs/tags/baseline/demo/v1",
@@ -770,6 +776,11 @@ def main() -> int:
         ]:
             r = _cmd(good_tag, feat_repo)
             _expect(r.get("decision") == "allow", f"Allowed cmd `{good_tag}` must allow, got {r}")
+        release_push = _cmd("git push origin release/v2.1-final", feat_repo)
+        _expect(
+            release_push.get("decision") == "deny" and "MAIN_BRANCH_PROTECTED" in release_push.get("reason", ""),
+            f"Protected release push must deny, got {release_push}",
+        )
         if os.name == "nt":
             for win_nl_contract in [
                 "git status -- .\\\ngit restore -s HEAD~1 -- .",
@@ -898,6 +909,261 @@ def main() -> int:
                 _cmd("cat sub/alias.json", c_dir).get("decision") == "allow",
                 "read-only cat on subdir hardlink should remain allowed",
             )
+
+        # 8. Review Round-1 regression probes (single-file -m smoke, 25s deadline fail-closed,
+        # cleanup timeout zero leak, unquoted relative spaced repo path, legacy v2.3 verifier compat)
+        from unittest.mock import patch
+
+        import protected_paths as pp
+
+        for mod_path in ("examplecheck.py", "src/examplecheck.py"):
+            _expect(
+                pp.touches_protected_path([mod_path], {"smoke_cmd": "python -m examplecheck"})[0],
+                f"Single-file python -m module {mod_path} must be protected",
+            )
+            _expect(
+                pp.touches_protected_path([mod_path], {"smoke_cmd": "python -mexamplecheck"})[0],
+                f"Attached python -mmodule {mod_path} must be protected",
+            )
+
+        # Unquoted relative spaced repo path from non-git parent -> WORKTREE_REQUIRED
+        spaced_parent = base / "non_git_parent"
+        spaced_parent.mkdir()
+        spaced_repo = spaced_parent / "research repo"
+        _make_git_repo(spaced_repo, branch="feat/space")
+        _, r_sp = _run_hook(
+            _delegate_payload(
+                cwd=spaced_parent,
+                art=art,
+                tp=tp_small,
+                conv="conv-sp",
+                tool_id="sp1",
+                role="review",
+                isolation=None,
+                project_id=None,
+            ) | {
+                "toolCall": {
+                    "id": "sp1",
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "t3-code",
+                        "ToolName": "delegate_task",
+                        "Arguments": {"role": "review", "mode": "async", "title": "Spaced", "task": "Review ./research repo"},
+                    },
+                }
+            },
+            state_env,
+        )
+        _expect(
+            r_sp.get("decision") == "deny" and "WORKTREE_REQUIRED" in r_sp.get("reason", ""),
+            f"Unquoted relative spaced repo path must deny WORKTREE_REQUIRED, got {r_sp}",
+        )
+
+        # Expired 25s monotonic deadline in PreToolUse -> fail-closed deny (never allow)
+        t_vals = iter([100.0, 126.0, 126.0])
+        with patch.object(rg.time, "monotonic", side_effect=lambda: next(t_vals, 126.0)):
+            r_dl = rg.process_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-dl",
+                    "cwd": str(feat_repo),
+                    "toolCall": {"id": "dl1", "name": "run_command", "args": {"CommandLine": "git status"}},
+                }
+            )
+        _expect(
+            r_dl.get("decision") == "deny" and "RUNTIME_GUARD_DEADLINE_EXCEEDED" in r_dl.get("reason", ""),
+            f"Expired PreToolUse deadline must fail-closed deny, got {r_dl}",
+        )
+
+        # Cleanup worktree-list timeout still deletes both checkout and verifier directories
+        import baseline_anchor as ba
+
+        cleanup_run = base / "runtime-guard-merge-cleanup-test"
+        cleanup_run.mkdir()
+        fake_head = "a" * 40
+        wt_calls = 0
+
+        def _fake_git(cmd, **kw):
+            nonlocal wt_calls
+            args = cmd[6:]
+            if args[:2] == ["worktree", "list"]:
+                wt_calls += 1
+                if wt_calls == 2:
+                    raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            if args[:2] == ["worktree", "add"]:
+                (cleanup_run / "checkout").mkdir()
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            out = {"rev-parse": fake_head.encode(), "diff-tree": b"runtime_guard.py\0"}.get(args[0], b"")
+            return subprocess.CompletedProcess(cmd, 0, out, b"")
+
+        with patch.object(ba, "_run_process_tree", side_effect=_fake_git), patch.object(
+            rg.tempfile, "mkdtemp", return_value=str(cleanup_run)
+        ):
+            rg._verify_protected_merge(feat_repo, fake_head, rg.time.monotonic() + 25.0)
+        _expect(not (cleanup_run / "checkout").exists(), "Cleanup timeout leaked checkout dir")
+        _expect(not (cleanup_run / "verifier").exists(), "Cleanup timeout leaked verifier dir")
+
+        # Legacy v2.3 verifier (no --timeout / --integration-base) still runs cleanly during guarded upgrade merge
+        legacy_repo = base / "legacy_v23_repo"
+        legacy_repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=legacy_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=legacy_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t"], cwd=legacy_repo, check=True)
+        (legacy_repo / "local-guard" / "hooks").mkdir(parents=True)
+        (legacy_repo / "local-guard" / "hooks" / "baseline_anchor.py").write_text(
+            "import argparse, json\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--repo')\n"
+            "ap.add_argument('--data-root')\n"
+            "ap.add_argument('--json', action='store_true')\n"
+            "ap.parse_args()\n"
+            "print(json.dumps({'ok': True, 'status': 'PASS', 'probe': 'pass'}))\n",
+            encoding="utf-8",
+        )
+        (legacy_repo / "contract.json").write_text(
+            json.dumps({"locked": True, "core_paths": ["local-guard/"], "smoke_cmd": "echo ok"}),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=legacy_repo, check=True)
+        subprocess.run(["git", "commit", "-m", "v23 base"], cwd=legacy_repo, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", "feat/upgrade"], cwd=legacy_repo, check=True, capture_output=True)
+        (legacy_repo / "local-guard" / "hooks" / "runtime_guard.py").write_text("# v3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=legacy_repo, check=True)
+        subprocess.run(["git", "commit", "-m", "v3 upgrade"], cwd=legacy_repo, check=True, capture_output=True)
+        upg_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=legacy_repo, text=True, capture_output=True, check=True
+        ).stdout.strip()
+        subprocess.run(["git", "checkout", "main"], cwd=legacy_repo, check=True, capture_output=True)
+        r_leg = _cmd(f"git merge --ff-only {upg_sha}", legacy_repo)
+        _expect(
+            r_leg.get("decision") == "allow",
+            f"Protected upgrade merge against legacy v2.3 verifier must succeed, got {r_leg}",
+        )
+
+        # Round-2/Round-3 review regression probes:
+        # (a) External -m pytest must NOT trigger root-wide or src-wide protection, while repo-local pytest.py IS protected
+        _expect(
+            pp.touches_protected_path(["LICENSE", "src/unrelated.py", "README.md"], {"smoke_cmd": "python -m pytest tests"}) == (False, []),
+            "python -m pytest tests must not protect LICENSE or src/unrelated.py",
+        )
+        _expect(
+            pp.touches_protected_path(["pytest.py"], {"smoke_cmd": "python -m pytest tests"}) == (True, ["pytest.py"]),
+            "Repo-local shadowing pytest.py must be protected for python -m pytest tests",
+        )
+        _expect(
+            pp.touches_protected_path(["src/unrelated.py"], {"smoke_cmd": "python -m examplecheck"}) == (False, []),
+            "python -m examplecheck must not expand src/ wildcard to src/unrelated.py",
+        )
+        # (b) Quoted prose containing sibling repo name does NOT false-positive, while bare wording & entry #201 DO match
+        for wording in ("Review the research repo", "Summarize research repo"):
+            r_word = rg.process_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(spaced_parent),
+                    "toolCall": {
+                        "id": f"w-{wording[:6]}",
+                        "name": "delegate_task",
+                        "args": {"role": "review", "task": wording},
+                    },
+                }
+            )
+            _expect(r_word.get("decision") == "deny", f"{wording!r} must deny WORKTREE_REQUIRED, got {r_word}")
+        r_prose = rg.process_event(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(spaced_parent),
+                "toolCall": {
+                    "id": "prose1",
+                    "name": "delegate_task",
+                    "args": {"role": "review", "task": "Proofread the sentence 'our research repo was archived' for grammar only"},
+                },
+            }
+        )
+        _expect(r_prose.get("decision") == "allow", f"Prose mention must allow, got {r_prose}")
+        real_iterdir = Path.iterdir
+        with patch.object(
+            type(spaced_parent),
+            "iterdir",
+            lambda p: iter([spaced_parent / f"other-{i}" for i in range(200)] + [spaced_repo]) if p == spaced_parent else real_iterdir(p),
+        ):
+            r_201 = rg.process_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(spaced_parent),
+                    "toolCall": {
+                        "id": "r201",
+                        "name": "delegate_task",
+                        "args": {"role": "review", "task": "Review research repo"},
+                    },
+                }
+            )
+        _expect(r_201.get("decision") == "deny", f"Repo at entry 201 must deny WORKTREE_REQUIRED, got {r_201}")
+        # (c) Deadline enforcement on write_file, edit_file, and delegate_task
+        for tname, check_name in (
+            ("write_file", "_is_git_internal_path"),
+            ("edit_file", "_is_git_internal_path"),
+            ("delegate_task", "_scan_transcript"),
+        ):
+            clk = [0.0]
+
+            def _stall(*_a, _tn=tname, _clk=clk):
+                _clk[0] = 26.0
+                return {"bytes": 0, "delegates": 0} if _tn == "delegate_task" else False
+
+            with patch.object(rg.time, "monotonic", side_effect=lambda _clk=clk: _clk[0]), patch.object(
+                rg, check_name, side_effect=_stall
+            ):
+                r_st = rg.process_event(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "cwd": str(spaced_parent),
+                        "toolCall": {
+                            "id": f"st-{tname}",
+                            "name": tname,
+                            "args": {"role": "review", "task": "Proofread an unrelated sentence", "path": "notes.txt"},
+                        },
+                    }
+                )
+            _expect(
+                r_st.get("decision") == "deny" and "RUNTIME_GUARD_DEADLINE_EXCEEDED" in r_st.get("reason", ""),
+                f"Stalled {tname} must fail-closed deny, got {r_st}",
+            )
+        # (d) Legacy v2.3 verifier returning EXPLORATION on protected untagged contract MUST DENY
+        legacy_exp = base / "legacy_v23_exploration"
+        legacy_exp.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=legacy_exp, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=legacy_exp, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t"], cwd=legacy_exp, check=True)
+        (legacy_exp / "local-guard" / "hooks").mkdir(parents=True)
+        (legacy_exp / "local-guard" / "hooks" / "baseline_anchor.py").write_text(
+            "import argparse, json\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--repo')\n"
+            "ap.add_argument('--data-root')\n"
+            "ap.add_argument('--json', action='store_true')\n"
+            "ap.parse_args()\n"
+            "print(json.dumps({'ok': True, 'status': 'EXPLORATION', 'probe': 'none'}))\n",
+            encoding="utf-8",
+        )
+        (legacy_exp / "contract.json").write_text(
+            json.dumps({"locked": True, "core_paths": ["local-guard/"], "smoke_cmd": "echo ok"}),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=legacy_exp, check=True)
+        subprocess.run(["git", "commit", "-m", "v23 exp base"], cwd=legacy_exp, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", "feat/exp_upg"], cwd=legacy_exp, check=True, capture_output=True)
+        (legacy_exp / "local-guard" / "hooks" / "runtime_guard.py").write_text("# v3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=legacy_exp, check=True)
+        subprocess.run(["git", "commit", "-m", "v3 exp edit"], cwd=legacy_exp, check=True, capture_output=True)
+        exp_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=legacy_exp, text=True, capture_output=True, check=True
+        ).stdout.strip()
+        subprocess.run(["git", "checkout", "main"], cwd=legacy_exp, check=True, capture_output=True)
+        r_leg_exp = _cmd(f"git merge --ff-only {exp_sha}", legacy_exp)
+        _expect(
+            r_leg_exp.get("decision") == "deny",
+            f"Legacy verifier returning EXPLORATION on protected contract MUST DENY, got {r_leg_exp}",
+        )
 
     print("ALL RUNTIME_GUARD DoD-1 & DoD-2 TESTS PASSED (including P0-01..P0-05 & P1-03 red-team probes)!")
     return 0

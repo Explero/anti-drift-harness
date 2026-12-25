@@ -3,7 +3,7 @@
 
 Enforces 4 runtime invariants across scientific & software projects:
 1. Two-tier context watermark handoff (PreInvocation yellow warning + PreToolUse red brake).
-2. Mandatory worktree isolation for write delegates & no bare git commit/push on main/master.
+2. Worktree isolation for writers and reviewers and verification of protected branch merges.
 3. Per-repo single-writer lock for concurrent write delegates (PreToolUse + PostToolUse).
 4. Tamper protection for locked contract.json files (write_file/edit_file/run_command).
 
@@ -18,9 +18,14 @@ import fnmatch
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 if os.name == "nt":
@@ -31,13 +36,36 @@ else:
 YELLOW_BYTES = 600 * 1024
 YELLOW_DELEGATES = 15
 YELLOW_STEPS = 120
+YELLOW_COMPACTIONS = 1
 RED_BYTES = int(1.5 * 1024 * 1024)
 RED_DELEGATES = 30
-RED_COMPACTIONS = 1
 LOCK_TTL_SECONDS = int(os.environ.get("RUNTIME_GUARD_LOCK_TTL", "1500"))
+MAX_RED_REVIEWS = 1
+MAX_REVIEW_ROUNDS = 3
+MAX_WORKTREES = 8
+MAX_PRUNABLE_WORKTREES = 3
 
 READONLY_ROLES = frozenset({"research", "review"})
 MAIN_BRANCHES = frozenset({"main", "master"})
+GIT_READONLY = frozenset({
+    "status", "diff", "diff-tree", "show", "show-ref", "log", "rev-parse", "rev-list",
+    "ls-files", "ls-tree", "cat-file", "for-each-ref", "verify-tag", "merge-base",
+    "check-ignore", "describe", "shortlog", "blame",
+})
+GIT_CLEANUP = frozenset({"merge", "rebase", "cherry-pick", "revert", "am"})
+GIT_MERGE_PREFIX = (
+    r'''git(?:\.exe)?(?:[ \t]+-C[ \t]+(?:"[^"$`%!\r\n]+"|'[^'%!\r\n]+'|[^\s"'$`%!;&|<>]+))?'''
+    r"[ \t]+merge[ \t]+"
+)
+GIT_MERGE_RE = re.compile(GIT_MERGE_PREFIX + r"--ff-only[ \t]+([0-9a-fA-F]{40})", re.IGNORECASE)
+GIT_OVERRIDE_MERGE_RE = re.compile(
+    GIT_MERGE_PREFIX + r"(?:(?:--ff-only|--no-ff|--squash)[ \t]+)?([0-9a-fA-F]{40})", re.IGNORECASE,
+)
+GIT_MENTION_RE = re.compile(r"(?<![\w.-])git(?:\.exe)?(?![\w.-])", re.IGNORECASE)
+SCRATCH_ENV = "6742c81f-a9d4-4b4f-a793-2eed3bc75ff3"
+TASK_PATH_RE = re.compile(r'''(?:"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|([^\s"'\x60<>(){}\[\],;]+))''')
+ABS_TASK_PATH_RE = re.compile(r'''(?<!\S)(?:[a-zA-Z]:[\\/]|\\\\|/|\.\.?[\\/])[^"'\x60<>\r\n;]{1,512}''')
+GUARD_TEMP_PREFIX = "runtime-guard-merge-"
 PROTECTED_CONTRACT_KEYS = frozenset(
     {
         "claim_id",
@@ -259,7 +287,7 @@ def _read_json(path: Path, default: dict) -> dict:
 
 def _write_json_atomic(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     for attempt in range(4):
         try:
@@ -356,7 +384,7 @@ def _scan_transcript(transcript_path: str | None, state_file: Path, conv_id: str
     except OSError:
         return {**empty, "bytes": st.st_size}
 
-    state.setdefault("transcript_cache", {})[conv_id] = {
+    cache_entry = {
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
         "delegates": delegates,
@@ -364,8 +392,11 @@ def _scan_transcript(transcript_path: str | None, state_file: Path, conv_id: str
         "completed": completed[-40:],
     }
     try:
-        _write_json_atomic(state_file, state)
-    except OSError:
+        with _file_lock(state_file.with_suffix(".lock")):
+            fresh_state = _read_json(state_file, {})
+            fresh_state.setdefault("transcript_cache", {})[conv_id] = cache_entry
+            _write_json_atomic(state_file, fresh_state)
+    except (TimeoutError, OSError):
         pass
     return {"bytes": st.st_size, "delegates": delegates, "compactions": compactions, "completed": completed[-40:]}
 
@@ -1105,44 +1136,361 @@ def _check_baseline_tag_command(cmd: str, cwd: Path) -> str | None:
     return None
 
 
-def _check_git_main_command(cmd: str, cwd: Path) -> str | None:
-    if os.environ.get("HUMAN_MAIN_OVERRIDE") == "1":
-        return None
-    cur_dir = cwd
-    for raw_seg in _expand_segments(cmd):
-        tokens = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
-        if not tokens:
+def _is_protected_branch(branch: str | None) -> bool:
+    if branch is None:
+        return False
+    name = branch.casefold().removeprefix("refs/heads/")
+    return name in MAIN_BRANCHES or name.startswith("release/")
+
+
+def _git_readonly(sub: str, rest: list[str]) -> bool:
+    if _writes_contract_via_output_flag(rest):
+        return False
+    if sub in GIT_READONLY:
+        return True
+    if sub == "stash":
+        return rest[:1] in (["list"], ["show"])
+    if sub == "worktree":
+        return rest[:1] == ["list"]
+    if sub == "config":
+        return _parse_git_config_action(rest)[0]
+    if sub == "remote":
+        return not rest or rest in (["-v"], ["--verbose"]) or (
+            rest[0] in {"get-url", "show"} and not any(t.startswith("--add") for t in rest)
+        )
+    if sub in {"branch", "tag"}:
+        if not rest:
+            return True
+        if sub == "branch" and rest in (["--show-current"], ["-a"], ["-r"], ["-v"], ["-vv"]):
+            return True
+        # Listing or verifying tags always uses an explicit read-only mode.
+        return rest[0] in {"-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged"} or (
+            sub == "tag" and (rest[0] in {"-v", "--verify"} or re.fullmatch(r"-n[0-9]*", rest[0]))
+        )
+    return False
+
+
+def _targets_protected_branch(sub: str, rest: list[str], branch: str | None) -> bool:
+    if sub == "symbolic-ref":
+        pos = [arg for arg in rest if not arg.startswith("-")]
+        return len(pos) >= 2 or "-d" in rest or "--delete" in rest
+    if sub == "update-ref":
+        # update-ref --stdin can name any ref.
+        return "--stdin" in rest or any(
+            _is_protected_branch(t) or t == "HEAD" and _is_protected_branch(branch) for t in rest
+        )
+    if sub == "branch":
+        return not _git_readonly(sub, rest) and any(
+            _is_protected_branch(t) or (t.startswith("-") and "=" in t and _is_protected_branch(t.split("=", 1)[1]))
+            for t in rest
+        )
+    if sub in {"checkout", "switch", "worktree"}:
+        if sub == "worktree" and rest[:1] != ["add"]:
+            return False
+        for i, arg in enumerate(rest):
+            if arg == "--":
+                break
+            flags = ("-b", "-B") if sub != "switch" else ("-c", "-C", "--create", "--force-create")
+            for flag in flags:
+                if arg == flag and i + 1 < len(rest) and _is_protected_branch(rest[i + 1]):
+                    return True
+                if arg.startswith(flag) and arg != flag and _is_protected_branch(arg[len(flag):].lstrip("=")):
+                    return True
+        return False
+    if sub not in {"push", "fetch", "pull"}:
+        return False
+    if any(_matches_git_long_opt(t, "--mirror", "--mi") or t == "--all" for t in rest):
+        return True
+    for arg in rest:
+        if arg.startswith("-") and not arg.startswith("--repo="):
             continue
+        if ":" in arg:
+            dst = arg.rsplit(":", 1)[1].lstrip("+")
+        elif sub == "push":
+            dst = arg.lstrip("+")
+        else:
+            continue
+        if _is_protected_branch(dst) or dst == "HEAD" and _is_protected_branch(branch):
+            return True
+        if "*" in dst:
+            prefix = dst.removeprefix("refs/heads/").split("*", 1)[0].casefold()
+            if any(name.startswith(prefix) for name in (*MAIN_BRANCHES, "release/")):
+                return True
+    return sub == "push" and any(arg in {":", "+:"} for arg in rest)
+
+
+def _git_merge_hint(repo: Path, sha: str, data_root: Path, worktree: Path) -> str:
+    quote = subprocess.list2cmdline if os.name == "nt" else shlex.join
+    verifier = Path(__file__).resolve().with_name("baseline_anchor.py")
+    verify = quote([sys.executable, "-B", str(verifier), "--repo", str(worktree), "--data-root", str(data_root), "--timeout", "120", "--json"])
+    checkout = quote(["git", "-C", str(repo), "worktree", "add", "--detach", str(worktree), sha])
+    merge = quote(["git", "-C", str(repo), "merge", "--ff-only", sha])
+    return f"Human terminal: {checkout}; run {verify}; if it passes, run {merge}"
+
+
+def _contract_declares_protection(contract: dict | None) -> bool:
+    if not isinstance(contract, dict):
+        return False
+    smoke_cmd = contract.get("smoke_cmd")
+    return bool(
+        contract.get("locked") is True
+        or contract.get("frozen_paths")
+        or contract.get("core_paths")
+        or (isinstance(smoke_cmd, str) and smoke_cmd.strip())
+    )
+
+
+def _verify_protected_merge(repo: Path, sha: str, deadline: float) -> str | None:
+    from baseline_anchor import _parse_json_obj, _run_process_tree, _validate_contract
+    from protected_paths import touches_protected_path
+
+    repo = repo.resolve()
+    env = {k: v for k, v in os.environ.items() if k not in {
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }}
+    git_cmd = [
+        "git", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false",
+        "--no-replace-objects",
+    ]
+    data_root = Path(os.environ.get("BASELINE_DATA_ROOT") or repo).resolve()
+    worktree = Path(tempfile.gettempdir()) / f"{GUARD_TEMP_PREFIX}manual-{sha[:12]}" / "checkout"
+
+    def budget(reserve: float = 5.0) -> float:
+        remaining = min(20.0, deadline - time.monotonic() - reserve)
+        if remaining <= 0:
+            raise TimeoutError("protected merge verification exceeded its hook budget")
+        return remaining
+
+    def git(*args: str, reserve: float = 5.0) -> bytes:
+        result = _run_process_tree([*git_cmd, *args], cwd=repo, env=env, timeout=budget(reserve))
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(f"git {args[0]} failed: {detail}")
+        return result.stdout
+
+    try:
+        records = git("worktree", "list", "--porcelain", "-z").split(b"\0")
+        worktrees = [Path(os.fsdecode(r[9:])) for r in records if r.startswith(b"worktree ")]
+        if not os.environ.get("BASELINE_DATA_ROOT") and worktrees:
+            data_root = worktrees[0].resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        for stale in worktrees:
+            run_dir = stale.parent
+            if (
+                stale.name == "checkout" and run_dir.parent == temp_root
+                and run_dir.name.startswith(GUARD_TEMP_PREFIX)
+                and (not run_dir.exists() or time.time() - run_dir.stat().st_mtime > 60)
+            ):
+                git("worktree", "remove", "--force", "--force", str(stale))
+                shutil.rmtree(run_dir, ignore_errors=True)
+                git("worktree", "prune")
+
+        head = git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+        git("merge-base", "--is-ancestor", head, sha)
+        entry = git("ls-tree", "-z", head, "--", "contract.json")
+        contract = None
+        if entry:
+            if not entry.startswith((b"100644 blob ", b"100755 blob ")):
+                raise ValueError("HEAD:contract.json must be a regular tracked file")
+            contract, error = _parse_json_obj(git("show", f"{head}:contract.json").decode("utf-8-sig"), "HEAD:contract.json")
+            if error or contract is None:
+                raise ValueError(error or "invalid HEAD:contract.json")
+            if error := _validate_contract(contract):
+                raise ValueError(f"HEAD:contract.json: {error}")
+        changed = git("diff-tree", "-r", "-z", "--no-renames", "--name-only", head, sha)
+        protected, _ = touches_protected_path([os.fsdecode(p) for p in changed.split(b"\0") if p], contract)
+        if not protected:
+            return None
+
+        run_dir = Path(tempfile.mkdtemp(prefix=GUARD_TEMP_PREFIX))
+        worktree = run_dir / "checkout"
+        checkout_started = False
+        verify_failure: str | None = None
+        try:
+            verifier = run_dir / "verifier"
+            verifier.mkdir()
+            for name in ("baseline_anchor.py", "protected_paths.py"):
+                paths = (f"local-guard/hooks/{name}", name)
+                tracked = git("ls-tree", "-z", head, "--", *paths)
+                contents = (Path(__file__).resolve().parent / name).read_bytes() if not tracked else None
+                for path in paths:
+                    if any(rec.endswith(b"\t" + path.encode()) for rec in tracked.split(b"\0")):
+                        contents = git("show", f"{head}:{path}")
+                        break
+                if contents is None:
+                    raise ValueError(f"cannot extract {name} from integration HEAD")
+                (verifier / name).write_bytes(contents)
+
+            checkout_started = True
+            git("worktree", "add", "--detach", str(worktree), sha, reserve=9)
+            child_env = {**env, "PYTHONPATH": os.pathsep.join(
+                [str(worktree / "src"), str(worktree), *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])],
+            )}
+            # The verifier imports only stdlib and its trusted siblings. The smoke
+            # process inherits the candidate-first PYTHONPATH separately.
+            bootstrap = (
+                "import runpy, sys; from pathlib import Path; sys.argv.pop(0); "
+                "sys.path.insert(0, str(Path(sys.argv[0]).parent)); runpy.run_path(sys.argv[0], run_name='__main__')"
+            )
+            child_budget = budget(9)
+            smoke_timeout = int(child_budget - 5)
+            if smoke_timeout < 1:
+                raise TimeoutError("insufficient time to start the baseline verifier")
+            anchor_bytes = (verifier / "baseline_anchor.py").read_bytes()
+            args = [
+                sys.executable, "-I", "-S", "-B", "-c", bootstrap, str(verifier / "baseline_anchor.py"),
+                "--repo", str(worktree), "--data-root", str(data_root), "--json",
+            ]
+            if b'"--timeout"' in anchor_bytes or b"'--timeout'" in anchor_bytes:
+                args.extend(["--timeout", str(smoke_timeout)])
+            if contract is not None and (
+                b'"--integration-base"' in anchor_bytes or b"'--integration-base'" in anchor_bytes
+            ):
+                args.extend(["--integration-base", head])
+            result = _run_process_tree(args, cwd=worktree, env=child_env, timeout=child_budget)
+            report = json.loads(result.stdout)
+            protected_contract = _contract_declares_protection(contract)
+            allowed_statuses = {"PASS"} if protected_contract else {"PASS", "EXPLORATION"}
+            smoke_required = bool(
+                protected_contract
+                and isinstance((contract or {}).get("smoke_cmd"), str)
+                and (contract or {})["smoke_cmd"].strip()
+            )
+            if (
+                result.returncode != 0
+                or report.get("ok") is not True
+                or report.get("status") not in allowed_statuses
+                or (smoke_required and report.get("probe") != "pass")
+            ):
+                reason = report.get("error") or (
+                    f"baseline verifier returned status={report.get('status')!r}, probe={report.get('probe')!r} "
+                    f"for protected integration contract (exit={result.returncode})"
+                )
+                if "timed out" in reason:
+                    reason += f". {_git_merge_hint(repo, sha, data_root, worktree)}"
+                verify_failure = reason
+        finally:
+            cleanup_timeout = max(0.2, min(2.0, deadline - time.monotonic()))
+            still_registered = False
+            if checkout_started:
+                removed = False
+                try:
+                    rec_proc = _run_process_tree(
+                        [*git_cmd, "worktree", "list", "--porcelain", "-z"],
+                        cwd=repo, env=env, timeout=cleanup_timeout,
+                    )
+                    records = rec_proc.stdout.split(b"\0") if rec_proc.returncode == 0 else []
+                    if any(r.startswith(b"worktree ") and Path(os.fsdecode(r[9:])) == worktree for r in records):
+                        rm_proc = _run_process_tree(
+                            [*git_cmd, "worktree", "remove", "--force", "--force", str(worktree)],
+                            cwd=repo, env=env, timeout=max(0.2, min(2.0, deadline - time.monotonic())),
+                        )
+                        removed = rm_proc.returncode == 0
+                except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
+                    pass
+                if not removed:
+                    try:
+                        rm2 = _run_process_tree(
+                            [*git_cmd, "worktree", "remove", "--force", "--force", str(worktree)],
+                            cwd=repo, env=env, timeout=max(0.2, min(2.0, deadline - time.monotonic())),
+                        )
+                        removed = rm2.returncode == 0
+                    except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
+                        pass
+            shutil.rmtree(run_dir, ignore_errors=True)
+            if run_dir.exists():
+                time.sleep(0.05)
+                shutil.rmtree(run_dir, ignore_errors=True)
+            if checkout_started:
+                try:
+                    _run_process_tree(
+                        [*git_cmd, "worktree", "prune"],
+                        cwd=repo, env=env, timeout=max(0.2, min(1.0, deadline - time.monotonic())),
+                    )
+                except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
+                    pass
+                if not removed:
+                    try:
+                        chk = _run_process_tree(
+                            [*git_cmd, "worktree", "list", "--porcelain", "-z"],
+                            cwd=repo, env=env, timeout=max(0.2, min(1.0, deadline - time.monotonic())),
+                        )
+                        if chk.returncode == 0:
+                            still_registered = any(
+                                r.startswith(b"worktree ") and Path(os.fsdecode(r[9:])) == worktree
+                                for r in chk.stdout.split(b"\0")
+                            )
+                        else:
+                            still_registered = True
+                    except (OSError, ValueError, subprocess.TimeoutExpired, TimeoutError):
+                        still_registered = True
+        if verify_failure:
+            return verify_failure
+        if run_dir.exists() or still_registered:
+            return f"CLEANUP_INCOMPLETE: temporary verification worktree could not be fully removed ({run_dir})."
+        return None
+    except (subprocess.TimeoutExpired, TimeoutError) as exc:
+        return f"Verification timed out: {exc}. {_git_merge_hint(repo, sha, data_root, worktree)}"
+
+
+def _check_git_main_command(cmd: str, cwd: Path, deadline: float) -> str | None:
+    override = os.environ.get("HUMAN_MAIN_OVERRIDE", "")
+    if override == "1":
+        return None
+    standalone = GIT_MERGE_RE.fullmatch(cmd.strip())
+    explicit_override = GIT_OVERRIDE_MERGE_RE.fullmatch(cmd.strip()) if override else None
+    cur_dir = cwd
+    simulated = {}
+    segments = _expand_segments(cmd)
+    for raw_seg in segments:
+        tokens = _unwrap_shell_tokens(_tokenize_segment(raw_seg))
         dest = _parse_chdir_segment(tokens)
         if dest:
-            p = Path(dest)
-            cur_dir = p if p.is_absolute() else (cur_dir / p)
+            candidate = cur_dir / dest
+            if candidate.is_dir():
+                cur_dir = candidate
             continue
         parsed = _parse_git_subcommand(tokens, cur_dir)
         if not parsed:
+            root = _find_git_root(cur_dir)
+            branch = simulated.get(root) or _git_branch(cur_dir)
+            if _is_protected_branch(branch) and GIT_MENTION_RE.search(raw_seg):
+                return f"MAIN_BRANCH_PROTECTED: Cannot safely parse Git command on '{branch}'."
             continue
         git_dir, sub, rest = parsed
-        branch = _git_branch(git_dir)
-        if sub == "commit" and branch in MAIN_BRANCHES:
-            return (
-                f"MAIN_BRANCH_PROTECTED: Refusing `git commit` on protected branch '{branch}' in {git_dir}. "
-                "Fix: use a git worktree/feature branch, or set HUMAN_MAIN_OVERRIDE=1."
-            )
-        if sub == "push":
-            pos = [a for a in rest if not a.startswith("-")]
-            for ref in pos[1:] if len(pos) >= 2 else pos:
-                dst = ref.split(":", 1)[1] if ":" in ref else ref
-                norm = dst.lstrip("+").removeprefix("refs/heads/").lower()
-                if norm in MAIN_BRANCHES or (norm == "head" and branch in MAIN_BRANCHES):
-                    return (
-                        f"MAIN_BRANCH_PROTECTED: Refusing `git push` targeting '{branch if norm == 'head' else norm}'. "
-                        "Fix: push a feature branch/worktree, or set HUMAN_MAIN_OVERRIDE=1."
-                    )
-            if branch in MAIN_BRANCHES and len(pos) < 2:
-                return (
-                    f"MAIN_BRANCH_PROTECTED: Refusing bare `git push` on protected branch '{branch}' in {git_dir}. "
-                    "Fix: push a feature branch/worktree, or set HUMAN_MAIN_OVERRIDE=1."
-                )
+        root = _find_git_root(git_dir)
+        branch = simulated.get(root) or _git_branch(git_dir)
+        if _git_readonly(sub, rest) or (sub in GIT_CLEANUP and rest in (["--abort"], ["--quit"])):
+            continue
+        reason = (
+            f"MAIN_BRANCH_PROTECTED: Refusing git {sub} on or targeting a protected branch in {git_dir}. "
+            "Use a feature worktree or a standalone git merge --ff-only <40-hex-sha>."
+        )
+        if _has_dangerous_git_inline_config(tokens) or _targets_protected_branch(sub, rest, branch):
+            return reason
+        if _is_protected_branch(branch):
+            if explicit_override and override.casefold() == explicit_override[1].casefold():
+                continue
+            if not standalone or root is None:
+                return reason
+            try:
+                failure = _verify_protected_merge(root, standalone[1], deadline)
+            except (OSError, ValueError) as exc:
+                failure = str(exc)
+            if failure:
+                return f"MAIN_BRANCH_PROTECTED: {failure}"
+        elif sub in {"switch", "checkout"} and root is not None and "--" not in rest:
+            if len(rest) == 1 or (rest and rest[0] in {"-b", "-B", "-c", "-C", "--create", "--force-create"}):
+                target = rest[0] if len(rest) == 1 else rest[1]
+                if _is_protected_branch(target):
+                    simulated[root] = target
+                elif target in {"-", "@{-1}"} and len(segments) > 1:
+                    return reason
+            elif len(segments) > 1:
+                # A checkout with options can change branch implicitly (e.g. tracking a remote).
+                # Only simulate branch transitions whose destination is clear.
+                return reason
     return None
 
 
@@ -1568,6 +1916,69 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
     return None
 
 
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return max(minimum, val)
+
+
+def _clean_git_env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        }
+    }
+
+
+def _run_bounded_git(git_root: Path, git_args: list[str], deadline: float) -> subprocess.CompletedProcess[bytes] | None:
+    from baseline_anchor import _run_process_tree
+
+    timeout = min(3.0, max(0.5, deadline - time.monotonic() - 0.5))
+    cmd = ["git", "-c", "core.hooksPath=/dev/null", *git_args]
+    try:
+        return _run_process_tree(cmd, cwd=git_root, env=_clean_git_env(), timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired, TimeoutError):
+        return None
+
+
+def _git_worktree_counts(git_root: Path, deadline: float) -> tuple[int, int] | None:
+    proc = _run_bounded_git(git_root, ["worktree", "list", "--porcelain"], deadline)
+    if proc is None or proc.returncode != 0:
+        return None
+    lines = proc.stdout.decode("utf-8", errors="replace").splitlines()
+    total = sum(1 for ln in lines if ln.startswith("worktree "))
+    prunable = sum(1 for ln in lines if ln == "prunable" or ln.startswith("prunable "))
+    return total, prunable
+
+
+def _git_head_sha(git_root: Path | None, deadline: float) -> str:
+    if git_root is None:
+        return "no-git"
+    proc = _run_bounded_git(git_root, ["rev-parse", "HEAD"], deadline)
+    if proc is None or proc.returncode != 0:
+        return "no-git"
+    sha = proc.stdout.decode("utf-8", errors="replace").strip()
+    return sha or "no-git"
+
+
+def _at_red_watermark(metrics: dict) -> bool:
+    return metrics["bytes"] >= RED_BYTES or metrics["delegates"] >= RED_DELEGATES
+
+
 def _handle_pre_invocation(payload: dict) -> dict:
     if int(payload.get("invocationNum") or 0) != 0:
         return {}
@@ -1576,50 +1987,54 @@ def _handle_pre_invocation(payload: dict) -> dict:
     metrics = _scan_transcript(payload.get("transcriptPath"), state_file, conv_id)
     steps = int(payload.get("initialNumSteps") or 0)
 
-    is_red = (
-        metrics["bytes"] >= RED_BYTES
-        or metrics["delegates"] >= RED_DELEGATES
-        or metrics["compactions"] >= RED_COMPACTIONS
-    )
+    is_red = _at_red_watermark(metrics)
     is_yellow = (
         metrics["bytes"] >= YELLOW_BYTES
         or metrics["delegates"] >= YELLOW_DELEGATES
         or steps >= YELLOW_STEPS
+        or metrics["compactions"] >= YELLOW_COMPACTIONS
     )
     bucket = "red" if is_red else ("yellow" if is_yellow else None)
 
-    state = _read_json(state_file, {})
-    warned = state.setdefault("warned_buckets", {})
-    prev = warned.get(conv_id)
-    if bucket is None:
-        if conv_id in warned:
-            del warned[conv_id]
-            try:
-                _write_json_atomic(state_file, state)
-            except OSError:
-                pass
-        return {}
-    if prev == bucket or (prev == "red" and bucket == "yellow"):
-        return {}
-
-    warned[conv_id] = bucket
+    should_emit = True
     try:
-        _write_json_atomic(state_file, state)
-    except OSError:
-        pass
+        with _file_lock(state_file.with_suffix(".lock")):
+            state = _read_json(state_file, {})
+            warned = state.setdefault("warned_buckets", {})
+            prev = warned.get(conv_id)
+            if bucket is None:
+                should_emit = False
+                if conv_id in warned:
+                    del warned[conv_id]
+                    _write_json_atomic(state_file, state)
+            elif prev == bucket or (prev == "red" and bucket == "yellow"):
+                should_emit = False
+            else:
+                warned[conv_id] = bucket
+                _write_json_atomic(state_file, state)
+    except (TimeoutError, OSError):
+        if bucket is None:
+            return {}
+    if not should_emit:
+        return {}
     kb = metrics["bytes"] // 1024
     if bucket == "red":
+        max_red = _env_int("RUNTIME_GUARD_MAX_RED_REVIEWS", MAX_RED_REVIEWS, minimum=0)
         msg = (
             f"[RUNTIME_GUARD RED] Context watermark reached (transcript={kb}KB, delegates={metrics['delegates']}, "
-            f"compactions={metrics['compactions']}). New delegate_task calls are blocked until /handoff."
+            f"compactions={metrics['compactions']}). At most {max_red} final review delegate is allowed in RED zone; "
+            "start a fresh thread for further work."
         )
-        umd = f"**上下文红灯刹车**：`{kb} KB` / 派单 `{metrics['delegates']}` 次 / 压缩 `{metrics['compactions']}` 次。请先执行 `/handoff` 冷启动新会话。"
+        umd = (
+            f"**上下文红灯刹车**：`{kb} KB` / 派单 `{metrics['delegates']}` 次 / 压缩 `{metrics['compactions']}` 次。"
+            f"最多允许 `{max_red}` 次最终审查派单。需要继续工作时，请另开会话。"
+        )
     else:
         msg = (
             f"[RUNTIME_GUARD YELLOW] Context watermark warning (transcript={kb}KB, delegates={metrics['delegates']}, "
-            f"steps={steps}). Finish the current milestone and run /handoff."
+            f"steps={steps}). Finish the current task, then start a fresh thread. Use /handoff for unfinished work that must carry over."
         )
-        umd = f"**上下文黄灯预警**：`{kb} KB` / 派单 `{metrics['delegates']}` 次 / 步数 `{steps}`。建议本小里程碑收尾后执行 `/handoff`。"
+        umd = f"**上下文黄灯预警**：`{kb} KB` / 派单 `{metrics['delegates']}` 次 / 步数 `{steps}`。请完成当前任务后另开会话。仅跨会话续接未完成工作时使用 `/handoff`。"
     return {"injectSteps": [{"systemMessage": {"systemMessage": msg, "metadata": {"user_markdown": umd}}}]}
 
 
@@ -1670,7 +2085,55 @@ def _prune_locks(
     return kept
 
 
-def _handle_pre_tool_use(payload: dict) -> dict:
+QUOTED_SPAN_RE = re.compile(r'''"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`''')
+
+
+def _find_task_git_root(task: str, cwd: Path) -> Path | None:
+    for match in TASK_PATH_RE.finditer(task):
+        named = next(part for part in match.groups() if part is not None)
+        candidate = cwd / named.rstrip(".!?:")
+        if candidate.exists():
+            root = _find_git_root(candidate)
+            if root is not None:
+                return root
+    for match in ABS_TASK_PATH_RE.finditer(task):
+        words = match[0].split()
+        for end in range(len(words), 0, -1):
+            raw_cand = " ".join(words[:end]).rstrip(".!?:,)]")
+            p = Path(raw_cand)
+            candidate = p if p.is_absolute() else (cwd / p)
+            if candidate.exists():
+                root = _find_git_root(candidate)
+                if root is not None:
+                    return root
+    try:
+        # Strip quoted multi-word prose sentences (valid quoted paths were already matched above)
+        unquoted_cf = QUOTED_SPAN_RE.sub(" ", task).casefold()
+        for child in cwd.iterdir():
+            if not (child.is_dir() and (child / ".git").exists()):
+                continue
+            escaped = re.escape(child.name.casefold())
+            if re.search(rf"(?<![\w.-]){escaped}(?![\w.-])", unquoted_cf):
+                return child.resolve()
+    except OSError:
+        pass
+    return None
+
+
+def _task_names_git_repo(task: str, cwd: Path) -> bool:
+    return _find_task_git_root(task, cwd) is not None
+
+
+def _finish_allow(deadline: float) -> dict:
+    if time.monotonic() >= deadline:
+        return {
+            "decision": "deny",
+            "reason": "RUNTIME_GUARD_DEADLINE_EXCEEDED: PreToolUse exceeded the 25s hook budget; failing closed.",
+        }
+    return {"decision": "allow"}
+
+
+def _handle_pre_tool_use_inner(payload: dict, deadline: float) -> dict:
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "")
     tool_id = str(tool_call.get("id") or "")
@@ -1712,65 +2175,140 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                         "Fix: use the sanctioned status updater or ask the user to set HUMAN_CONTRACT_UNLOCK=1."
                     ),
                 }
-        return {"decision": "allow"}
+        return _finish_allow(deadline)
 
     if tool_name == "run_command":
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-        reason = (
-            _check_git_internals_command(cmd, base_cwd)
-            or _check_contract_command(cmd, base_cwd)
-            or _check_baseline_tag_command(cmd, base_cwd)
-            or _check_git_main_command(cmd, base_cwd)
-        )
-        return {"decision": "deny", "reason": reason} if reason else {"decision": "allow"}
+        for check_fn in (
+            lambda: _check_git_internals_command(cmd, base_cwd),
+            lambda: _check_contract_command(cmd, base_cwd),
+            lambda: _check_baseline_tag_command(cmd, base_cwd),
+            lambda: _check_git_main_command(cmd, base_cwd, deadline),
+        ):
+            if time.monotonic() >= deadline:
+                return _finish_allow(deadline)
+            reason = check_fn()
+            if reason:
+                return {"decision": "deny", "reason": reason}
+        return _finish_allow(deadline)
 
     if eff_name == "delegate_task":
         state_file = _state_dir(payload) / ".hook_state.json"
         metrics = _scan_transcript(payload.get("transcriptPath"), state_file, conv_id)
-        art = payload.get("artifactDirectoryPath")
-        bypass = os.environ.get("RUNTIME_GUARD_HANDOFF_BYPASS") == "1" or bool(
-            art and (Path(art) / "scratch" / ".handoff_override").is_file()
-        )
-        if not bypass and (
-            metrics["bytes"] >= RED_BYTES
-            or metrics["delegates"] >= RED_DELEGATES
-            or metrics["compactions"] >= RED_COMPACTIONS
-        ):
+        if time.monotonic() >= deadline:
+            return _finish_allow(deadline)
+        role = str(eff_args.get("role") or "").strip().lower()
+        is_red = _at_red_watermark(metrics)
+        if role != "review" and is_red:
             kb = metrics["bytes"] // 1024
             return {
                 "decision": "deny",
                 "reason": (
-                    f"CONTEXT_HANDOFF_REQUIRED: transcript={kb}KB, delegates={metrics['delegates']}, "
-                    f"compactions={metrics['compactions']}. Fix: run /handoff (extract_handoff_state.py + "
-                    "t3_thread_launch) or set RUNTIME_GUARD_HANDOFF_BYPASS=1 / scratch/.handoff_override."
+                    f"CONTEXT_HANDOFF_REQUIRED: transcript={kb}KB, delegates={metrics['delegates']}. "
+                    "Start a fresh thread. Use /handoff if unfinished work needs to carry over."
                 ),
             }
 
-        role = str(eff_args.get("role") or "").strip().lower()
-        if role not in READONLY_ROLES:
-            target = eff_args.get("target") or {}
-            env_id = str(target.get("environmentId") or "").strip()
-            if env_id:
-                return {
-                    "decision": "deny",
-                    "reason": (
-                        f"WORKTREE_REQUIRED: Linked remote environment '{env_id}' does not support "
-                        "isolation='worktree' in delegate_task. Fix: use `t3_thread_launch` with "
-                        "`environmentId`, `projectId`, `workspaceStrategy: {\"type\": \"worktree\", ...}`, "
-                        "and `notifyOnCompletion: true` (or use role='research'/'review' for read-only work)."
-                    ),
-                }
-            if (target.get("projectId") or _find_git_root(base_cwd)) and eff_args.get("isolation") != "worktree":
-                return {
-                    "decision": "deny",
-                    "reason": (
-                        f"WORKTREE_REQUIRED: Write delegate_task (role='{role or 'unspecified'}') must set "
-                        '`"isolation": "worktree"` (or use role="research"/"review" for read-only work).'
-                    ),
-                }
+        target = eff_args.get("target") or {}
+        env_id = str(target.get("environmentId") or "").strip()
+        scratch_envs = {SCRATCH_ENV, *(item.strip() for item in os.environ.get("RUNTIME_GUARD_SCRATCH_ENVS", "").split(","))}
+        if env_id:
+            if env_id in scratch_envs:
+                return _finish_allow(deadline)
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"WORKTREE_REQUIRED: Use t3_thread_launch for linked environment '{env_id}' "
+                    'with workspaceStrategy: {"type": "worktree"} and notifyOnCompletion: true.'
+                ),
+            }
+        local_git_root = _find_git_root(base_cwd) or _find_task_git_root(str(eff_args.get("task") or ""), base_cwd)
+        if role != "research" and eff_args.get("isolation") != "worktree" and (
+            target.get("projectId") or local_git_root is not None
+        ):
+            return {
+                "decision": "deny",
+                "reason": f"WORKTREE_REQUIRED: Set isolation='worktree' for role='{role or 'unspecified'}' in a Git repo.",
+            }
 
+        if eff_args.get("isolation") == "worktree" and local_git_root is not None:
+            counts = _git_worktree_counts(local_git_root, deadline)
+            if counts is not None:
+                total_wt, prunable_wt = counts
+                max_wt = _env_int("RUNTIME_GUARD_MAX_WORKTREES", MAX_WORKTREES, minimum=1)
+                max_prunable = _env_int("RUNTIME_GUARD_MAX_PRUNABLE_WORKTREES", MAX_PRUNABLE_WORKTREES, minimum=0)
+                if prunable_wt > max_prunable or total_wt >= max_wt:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"WORKTREE_SPRAWL_LIMIT: Repo '{local_git_root}' has {total_wt} worktrees "
+                            f"({prunable_wt} prunable); limits are total < {max_wt} and prunable <= {max_prunable}. "
+                            "Fix: run `git worktree prune` and `git worktree remove <path>` for stale worktrees."
+                        ),
+                    }
+
+        if role == "review":
+            effective_tid = tool_id or f"anon-{time.time_ns()}"
+            max_red = _env_int("RUNTIME_GUARD_MAX_RED_REVIEWS", MAX_RED_REVIEWS, minimum=0)
+            max_rounds = _env_int("RUNTIME_GUARD_MAX_REVIEWS", MAX_REVIEW_ROUNDS, minimum=0)
+            reset_reviews = os.environ.get("RUNTIME_GUARD_RESET_REVIEWS") == "1"
+            rounds_file = _state_dir(payload) / ".review_rounds.json"
+            repo = _repo_key(eff_args, local_git_root or base_cwd)
+            head_sha = _git_head_sha(local_git_root, deadline)
+            try:
+                with ExitStack() as stack:
+                    stack.enter_context(_file_lock(rounds_file.with_suffix(".lock")))
+                    if is_red:
+                        stack.enter_context(_file_lock(state_file.with_suffix(".lock")))
+                        state = _read_json(state_file, {})
+                        red_map = state.setdefault("red_reviews", {})
+                        recorded = [str(x) for x in red_map.get(conv_id, []) if str(x)]
+                        if effective_tid not in recorded and len(recorded) >= max_red:
+                            return {
+                                "decision": "deny",
+                                "reason": (
+                                    f"RED_REVIEW_LIMIT_EXCEEDED: Conversation '{conv_id}' already used "
+                                    f"{len(recorded)}/{max_red} allowed RED-zone final review delegate(s). "
+                                    "Start a fresh thread (use /handoff if needed) instead of looping reviews in RED watermark."
+                                ),
+                            }
+                    rounds_data = _read_json(rounds_file, {})
+                    entry = rounds_data.get(repo)
+                    if reset_reviews or not isinstance(entry, dict) or entry.get("head_sha") != head_sha:
+                        rounds: list[str] = []
+                    else:
+                        rounds = [str(x) for x in entry.get("rounds", []) if str(x)]
+                    if effective_tid not in rounds and len(rounds) >= max_rounds:
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"REVIEW_LOOP_CIRCUIT_BREAKER: Repo '{repo}' reached {len(rounds)}/{max_rounds} "
+                                f"review rounds on HEAD '{head_sha}'. Stop looping, escalate to a human via "
+                                "handoff --mode STUCK, advance HEAD with a new commit, or set RUNTIME_GUARD_RESET_REVIEWS=1."
+                            ),
+                        }
+                    if time.monotonic() >= deadline:
+                        return _finish_allow(deadline)
+                    if effective_tid not in rounds:
+                        rounds.append(effective_tid)
+                    rounds_data[repo] = {"head_sha": head_sha, "rounds": rounds}
+                    _write_json_atomic(rounds_file, rounds_data)
+                    if is_red:
+                        if effective_tid not in recorded:
+                            recorded.append(effective_tid)
+                        red_map[conv_id] = recorded
+                        _write_json_atomic(state_file, state)
+            except (TimeoutError, OSError) as exc:
+                code = "RED_REVIEW_LIMIT_EXCEEDED" if is_red else "REVIEW_LOOP_CIRCUIT_BREAKER"
+                return {
+                    "decision": "deny",
+                    "reason": f"{code}: Could not update review state for '{repo}' ({exc}).",
+                }
+            return _finish_allow(deadline)
+
+        if role not in READONLY_ROLES:
             lock_file = _global_lock_file()
-            repo = _repo_key(eff_args, base_cwd)
+            repo = _repo_key(eff_args, local_git_root or base_cwd)
             now = time.time()
             try:
                 has_tp = bool(payload.get("transcriptPath") and Path(str(payload["transcriptPath"])).is_file())
@@ -1816,7 +2354,32 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                         "Retry shortly or set RUNTIME_GUARD_CLEAR_LOCK=1."
                     ),
                 }
-    return {"decision": "allow"}
+    return _finish_allow(deadline)
+
+
+def _handle_pre_tool_use(payload: dict) -> dict:
+    deadline = time.monotonic() + 24.8
+    result_box: list[dict] = []
+    exc_box: list[Exception] = []
+
+    def _worker() -> None:
+        try:
+            result_box.append(_handle_pre_tool_use_inner(payload, deadline))
+        except Exception as exc:  # noqa: BLE001 - fail-closed on any unexpected exception.
+            exc_box.append(exc)
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        return {
+            "decision": "deny",
+            "reason": "RUNTIME_GUARD_DEADLINE_EXCEEDED: PreToolUse exceeded the 25s hook budget; failing closed.",
+        }
+    if exc_box:
+        exc = exc_box[0]
+        return {"decision": "deny", "reason": f"RUNTIME_GUARD_INTERNAL_ERROR: {type(exc).__name__}: {exc}"}
+    return result_box[0] if result_box else _finish_allow(deadline)
 
 
 def _handle_post_tool_use(payload: dict) -> dict:
@@ -1839,7 +2402,8 @@ def _handle_post_tool_use(payload: dict) -> dict:
         and not bool(res.get("waitTimedOut"))
         and str(res.get("status") or "").lower() in TERMINAL_WAIT_STATUSES
     )
-    release_delegate = eff_name == "delegate_task" and (
+    role = str(eff_args.get("role") or "").strip().lower()
+    release_delegate = eff_name == "delegate_task" and role not in READONLY_ROLES and (
         has_err or (str(eff_args.get("mode") or "async") == "wait" and wait_finished)
     )
     cancel_task_id = str(eff_args.get("taskId") or "").strip()
@@ -1903,7 +2467,7 @@ def main() -> int:
         return 0
     try:
         out = process_event(payload)
-    except (OSError, ValueError, TypeError, KeyError, TimeoutError) as exc:
+    except Exception as exc:  # noqa: BLE001 - the hook must return a deny decision on any failure.
         out = (
             {"decision": "deny", "reason": f"RUNTIME_GUARD_INTERNAL_ERROR: {type(exc).__name__}: {exc}"}
             if payload.get("hookEventName") == "PreToolUse"

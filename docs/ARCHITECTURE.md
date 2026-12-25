@@ -19,6 +19,10 @@
   - `PreInvocation`: Emits a deduplicated yellow advisory at `>= 600 KB` transcript, `>= 15` delegations, or `>= 120` steps.
   - `PreToolUse`: Returns `exit 0` with JSON `{"decision": "deny", "reason": "..."}` (note: non-zero exit codes fail open in Antigravity, so `exit 0` + JSON deny is mandatory).
   - `PostToolUse`: Releases per-repo single-writer locks when write delegations terminate.
+- **Review Convergence & Worktree Sprawl Circuit Breakers (v3.2)**:
+  - `MAX_RED_REVIEWS = 1` (`RED_REVIEW_LIMIT_EXCEEDED`): limits RED-zone review delegates per conversation after `WORKTREE_REQUIRED` and `WORKTREE_SPRAWL_LIMIT` checks.
+  - `MAX_REVIEW_ROUNDS = 3` (`REVIEW_LOOP_CIRCUIT_BREAKER`): tracks per-(repo, `HEAD`) review rounds in `.review_rounds.json` with automatic reset on `HEAD` advance or `RUNTIME_GUARD_RESET_REVIEWS=1`.
+  - `MAX_WORKTREES = 8` / `MAX_PRUNABLE_WORKTREES = 3` (`WORKTREE_SPRAWL_LIMIT`): rejects new local worktree delegations before acquiring locks or consuming review rounds when stale worktrees accumulate.
 - **Codex Companion**: `skills/codex/project-handoff/scripts/compaction_reminder.py` aligns Codex sessions to the same `1`-compaction / `600 KB` yellow / `1.5 MB` red watermark policy.
 - **Bypass Defenses Verified by Red-Team Tests**:
   - Shell wrapper bypasses (`cmd /c`, `powershell -c`, chained `&&`/`;`, `git push +main`).
@@ -27,7 +31,9 @@
   - Concurrent write delegations colliding on the same repository (read-only `research`/`review` remain unblocked).
 
 ### Layer 2: Slim Maps & Core Governance Skills (`rules/` + `skills/`)
-- **Navigation Maps (`rules/`)**: Compact templates (`<= 100` lines) defining multi-model roles, source-of-truth pointers, and plain-language reporting defaults (`ELI5` for humans, exact `file:line` + verbatim exit codes for machines).
+- **Navigation Maps (`rules/`)**: Compact templates (`<= 3,500` chars) defining multi-model roles, source-of-truth pointers, and plain-language reporting defaults (`ELI5` for humans, exact `file:line` + verbatim exit codes for machines).
+- **Two-Layer Plan & Execution-Based Verification Receipts (v3.2)**: With `plan_schema: 2`, an 80-line Master Plan binds versioned steps to at most one live `phases/` card (`<= 200` lines). Static `## VERIFY` linting in `extract_handoff_state.py` is frozen at `<= 40` LOC (`_validate_verify_section_static`); real runtime non-vacuity is enforced by stdlib-only `verify_runner.py` (`shell=False`, forbidden shell/eval rejection, `PYTEST_ADDOPTS` stripping, `pytest` exit-code-5 + JUnit counts, optional Red-to-Green check) emitting tamper-evident `VERIFY_RECEIPT.json` (`verify_receipt_v1`) validated first-class on archived phase cards. Scoped Code-Over-Stale-Doc Precedence lets locked tests settle paths/APIs/commands while escalating redline/anchor/gate/boundary conflicts.
+- **3-Round Convergent Review (`skills/gemini/redteam/`)**: Locks Threat Model / Non-Goals, splits `P0/P1` blockers from non-blocking `P2 -> PASS WITH NOTES`, limits Rounds 2–3 to scoped delta re-checks on the Round-1 ledger + `git diff`, enforces per-round worktree cleanup, and escalates via `--mode STUCK` if unresolved after Round 3.
 - **Quarantined Cold-Start Handoff (`skills/gemini/handoff/`)**:
   - `extract_handoff_state.py` separates machine-generated `<!-- AUTO -->` state from human/agent `## Claims` and `## Hypotheses`.
   - Rejects opinion words in claims, unverified local paths, placeholder remote tokens, version-drifted checklist items, and oversized batons (`> 50` lines).

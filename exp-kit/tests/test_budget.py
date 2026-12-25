@@ -154,3 +154,77 @@ def test_naive_created_at_counts_in_local_timezone(tmp_path):
     now = datetime.datetime(2026, 12, 11, 22).astimezone()
     with pytest.raises(RuntimeError, match="达到上限"):
         check_night_budget(tmp_path, "branch-b", "main", "exploratory", now, runs)
+
+
+def test_daytime_agent_outside_night_window_allowed(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXPKIT_AGENT", "1")
+    monkeypatch.delenv("EXPKIT_NIGHT_ONLY", raising=False)
+    write_budget(tmp_path, maximum=0)
+    noon = datetime.datetime(2026, 12, 11, 12)
+    for stage in ("exploratory", "confirmatory", "scout"):
+        check_night_budget(tmp_path, "feature", "main", stage, noon, tmp_path)
+
+
+def test_night_only_outside_window_blocked_all_stages_and_base_branch(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXPKIT_AGENT", "1")
+    monkeypatch.setenv("EXPKIT_NIGHT_ONLY", "1")
+    write_budget(tmp_path)
+    noon = datetime.datetime(2026, 12, 11, 12)
+    admitted = []
+    for agent in (True, False):
+        if not agent:
+            monkeypatch.delenv("EXPKIT_AGENT")
+        for stage in ("exploratory", "confirmatory", "scout"):
+            for branch in ("feature", "main"):
+                try:
+                    check_night_budget(tmp_path, branch, "main", stage, noon, tmp_path)
+                except RuntimeError:
+                    continue
+                admitted.append((stage, branch, agent))
+    if admitted:
+        raise AssertionError(f"Outside the window, night-only admitted {admitted!r}")
+
+
+def test_night_only_inside_window_allowed_and_enforces_pivot_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXPKIT_AGENT", "1")
+    monkeypatch.setenv("EXPKIT_NIGHT_ONLY", "1")
+    write_budget(tmp_path, maximum=1)
+    start = datetime.datetime(2026, 12, 11, 20)
+    inside = datetime.datetime(2026, 12, 12, 7, 59)
+    check_night_budget(tmp_path, "first", "main", "exploratory", inside, tmp_path)
+    write_run(tmp_path, "first", "first", start)
+    check_night_budget(tmp_path, "first", "main", "exploratory", inside, tmp_path)
+    with pytest.raises(RuntimeError, match="达到上限"):
+        check_night_budget(tmp_path, "second", "main", "exploratory", inside, tmp_path)
+    check_night_budget(tmp_path, "second", "main", "confirmatory", inside, tmp_path)
+    outside = datetime.datetime(2026, 12, 12, 8, 1)
+    with pytest.raises(RuntimeError):
+        check_night_budget(tmp_path, "first", "main", "exploratory", outside, tmp_path)
+
+
+def test_launch_with_only_night_only_outside_window_blocked(tmp_path, monkeypatch):
+    from test_launch import make_repo, options
+
+    repo = make_repo(tmp_path)
+    records = tmp_path / "records"
+    write_budget(records / "p", window=("20:00", "08:00"))
+    (records / "p/frozen.json").write_text('{"protected_tree_sha": null}')
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("EXPKIT_RECORDS_ROOT", str(records))
+    monkeypatch.setenv("EXPKIT_RUNS_ROOT", str(tmp_path / "runs"))
+    monkeypatch.delenv("EXPKIT_AGENT", raising=False)
+    monkeypatch.setenv("EXPKIT_NIGHT_ONLY", "1")
+
+    import expkit.launch as launch_module
+
+    real_datetime = datetime.datetime
+
+    class FixedDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = real_datetime(2026, 12, 11, 12)
+            return value.replace(tzinfo=tz) if tz else value
+
+    monkeypatch.setattr(launch_module.datetime, "datetime", FixedDateTime)
+    with pytest.raises(RuntimeError):
+        launch(options(repo, tmp_path / "runs"))
