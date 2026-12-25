@@ -894,7 +894,10 @@ def test_ac5_mechanical_handoff_truth_and_anti_forgery() -> None:
         r_exp = base / "ho_exp"
         _init_repo(r_exp, "feat/exp")
         _expect(_run_handoff(r_exp, "--init", "Demo", "--gpu01-info", "N/A-local-only").returncode == 0, "init exp failed")
-        _git(r_exp, "add", "AGENTS.md", "01_Demo_Master_Plan.md")
+        staged = ["AGENTS.md", "01_Demo_Master_Plan.md"]
+        if (r_exp / "phases").exists():
+            staged.append("phases")
+        _git(r_exp, "add", *staged)
         _git(r_exp, "commit", "-m", "exp commit")
         exp_sha = _git(r_exp, "rev-parse", "--short", "HEAD")
         _expect(_run_handoff(r_exp, "--write-auto", "--gpu01-info", "N/A-local-only").returncode == 0, "write-auto exp failed")
