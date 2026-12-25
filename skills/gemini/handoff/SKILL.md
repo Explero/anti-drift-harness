@@ -8,15 +8,24 @@ disable-model-invocation: true
 
 Use this skill for unfinished work that must cross local Windows Gemini / Antigravity coordinator threads. A clean milestone commit is the baton for completed work. Start the next milestone in a fresh thread from that commit. For unfinished work, use `t3_thread_launch` on the local coordinator project (`projectId` of `<AbsLocalProjectDir>`) with zero history.
 
-`runtime_guard.py` warns at 600 KB, 15 delegates, 120 steps, or one compaction. At 1.5 MB or 30 delegates it permits only isolated review delegates. When the dispatch tool cannot enforce read-only permissions, keep the review in its own worktree and instruct the reviewer to leave files untouched. Start a fresh thread to act on any findings.
+`runtime_guard.py` warns at 600 KB, 15 delegates, 120 steps, or one compaction. At 1.5 MB or 30 delegates (RED zone) it permits **at most 1 final isolated review delegate** (`RED_REVIEW_LIMIT_EXCEEDED`), then requires starting a fresh thread. Per-HEAD review loops cap at **3 rounds** (`REVIEW_LOOP_CIRCUIT_BREAKER` -> run `--mode STUCK` for human escalation), and local worktree sprawl caps at `< 8` total / `<= 3` prunable (`WORKTREE_SPRAWL_LIMIT`). Keep each review in its own worktree, prune review worktrees immediately after recording the verdict, and start a fresh thread to act on findings.
 
 ## 1. Sync Durable Files First (Zero Plan-Checklist Drift!)
 - Durable host/tool rules $\rightarrow$ edit `AGENTS.md` in place (delete wrong text).
 - Architecture / Plan change (`v1.0 -> v1.1 / v2.0`) in `01_<Name>_Master_Plan.md`:
   - Update `plan_version: 1.1` (strict `X.Y` format).
   - Every non-`[~]` checklist step must carry `@vX.Y`. When bumping version, ALL older `@v<old>` steps whose `deps=` includes `model` (including old `[x]` steps) MUST be marked `- [~]` (superseded) or explicitly carried via `carry:v<new>`, and at least one open `- [ ] ... @v<new>` step must exist.
-- Normal step completion $\rightarrow$ flip `- [ ]` to `- [x]`. If stuck (`>=3` failed runs or `~15` turns), use `--mode STUCK` and write the blocking decision in `## Ask PI`.
-- Commit your own durable edits in `<AbsLocalProjectDir>` before refreshing the baton. A WIP commit can preserve unfinished work. Changes outside `00_SESSION_HANDOFF.md` cause `--write-auto`, `--lint`, and `--boot` to return `DIRTY_WORKTREE`. On boot, stop and report to the user. Never stash, reset, or commit changes you did not make.
+- Normal step completion $\rightarrow$ flip `- [ ]` to `- [x]` under an active phase contract. If stuck (`>=3` failed runs, `>=3` failed review rounds, or `~15` turns), use `--mode STUCK` and write the blocking decision in `## Ask PI`.
+- Commit your own durable edits in `<AbsLocalProjectDir>` before refreshing the baton. A WIP commit can preserve unfinished work. Changes outside `00_SESSION_HANDOFF.md` cause `DIRTY_WORKTREE`. Lint and boot report a sole untracked live card as `UNTRACKED_PHASE_CARD_WARNING` and stale/excess worktrees as non-fatal `WORKTREE_SPRAWL_WARNING`. Commit the card alongside the Master Plan. On boot, stop and report any blocking change to the user. Never stash, reset, or commit changes you did not make.
+
+### v3.2 Two-Layer Plan & Execution-Based Verification Receipts
+
+- Use `plan_schema: 2` in the Master Plan. Keep global hard anchors, Go/No-Go gates, and the versioned checklist within 80 lines and 16 KiB. Bind each open or completed step with `card=<basename>.md`. Several steps may share a card. Existing plans can stay in `legacy` mode or use automatically detected cards (`auto2`).
+- Keep at most one live card in `phases/`. Promote the initial `DRAFT` to `ACTIVE` after filling `GOAL`, `CONTEXT`, `OUTPUT`, `BOUNDARY`, and an executable `VERIFY` fence. Complete work only after promotion.
+- Run phase checks via `skills/gemini/handoff/scripts/verify_runner.py` (`shell=False`, forbidden shell/eval rejection, `PYTEST_ADDOPTS` stripping, native `pytest` exit-code-5 + JUnit count guard, optional `--red-argv-json` Red-to-Green check) to emit a tamper-evident `VERIFY_RECEIPT.json` (`verify_receipt_v1`).
+- After the card's last open step closes, set `status: COMPLETED`, add `verify_exit_code: 0` and `verify_evidence:` pointing to `VERIFY_RECEIPT.json` (first-class SHA-256 & pass-verdict validated by `--lint`/`--boot`), a non-empty local log, `commit:<7–40 hex digits>`, or a `remote:`/`gpu01:`/`cluster:` target, then move the card to `phases/completed/`. The basename binding still resolves.
+- `NEXT_PHASE_CARD_REQUIRED` marks the Go/No-Go gap. Inspect previous receipts and error slices before authoring the next card.
+- **Scoped Code-Over-Stale-Doc Precedence.** Trust locked tests over docs for facts (paths, APIs, commands); flag the doc. Redlines, anchors, gates, BOUNDARY are never stale: on conflict, stop and ask.
 
 ## 2. Refresh `<!-- AUTO -->` & Validate Quarantined Baton (`<= 50` lines)
 1. Probe the active remote **feature `worktree`** (if using a remote GPU worker) via `git worktree list` + `git status --porcelain` + active job IDs, formatting strictly as `<branch>@<short_sha> dirty=yes|no [jobs=...]`; for pure local projects pass `N/A-local-only`.

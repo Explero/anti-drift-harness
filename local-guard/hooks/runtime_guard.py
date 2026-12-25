@@ -40,6 +40,10 @@ YELLOW_COMPACTIONS = 1
 RED_BYTES = int(1.5 * 1024 * 1024)
 RED_DELEGATES = 30
 LOCK_TTL_SECONDS = int(os.environ.get("RUNTIME_GUARD_LOCK_TTL", "1500"))
+MAX_RED_REVIEWS = 1
+MAX_REVIEW_ROUNDS = 3
+MAX_WORKTREES = 8
+MAX_PRUNABLE_WORKTREES = 3
 
 READONLY_ROLES = frozenset({"research", "review"})
 MAIN_BRANCHES = frozenset({"main", "master"})
@@ -1909,6 +1913,65 @@ def _check_contract_command(cmd: str, cwd: Path) -> str | None:
     return None
 
 
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return max(minimum, val)
+
+
+def _clean_git_env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        }
+    }
+
+
+def _run_bounded_git(git_root: Path, git_args: list[str], deadline: float) -> subprocess.CompletedProcess[bytes] | None:
+    from baseline_anchor import _run_process_tree
+
+    timeout = min(3.0, max(0.5, deadline - time.monotonic() - 0.5))
+    cmd = ["git", "-c", "core.hooksPath=/dev/null", *git_args]
+    try:
+        return _run_process_tree(cmd, cwd=git_root, env=_clean_git_env(), timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired, TimeoutError):
+        return None
+
+
+def _git_worktree_counts(git_root: Path, deadline: float) -> tuple[int, int] | None:
+    proc = _run_bounded_git(git_root, ["worktree", "list", "--porcelain"], deadline)
+    if proc is None or proc.returncode != 0:
+        return None
+    lines = proc.stdout.decode("utf-8", errors="replace").splitlines()
+    total = sum(1 for ln in lines if ln.startswith("worktree "))
+    prunable = sum(1 for ln in lines if ln == "prunable" or ln.startswith("prunable "))
+    return total, prunable
+
+
+def _git_head_sha(git_root: Path | None, deadline: float) -> str:
+    if git_root is None:
+        return "no-git"
+    proc = _run_bounded_git(git_root, ["rev-parse", "HEAD"], deadline)
+    if proc is None or proc.returncode != 0:
+        return "no-git"
+    sha = proc.stdout.decode("utf-8", errors="replace").strip()
+    return sha or "no-git"
+
+
 def _at_red_watermark(metrics: dict) -> bool:
     return metrics["bytes"] >= RED_BYTES or metrics["delegates"] >= RED_DELEGATES
 
@@ -1951,11 +2014,16 @@ def _handle_pre_invocation(payload: dict) -> dict:
         pass
     kb = metrics["bytes"] // 1024
     if bucket == "red":
+        max_red = _env_int("RUNTIME_GUARD_MAX_RED_REVIEWS", MAX_RED_REVIEWS, minimum=0)
         msg = (
             f"[RUNTIME_GUARD RED] Context watermark reached (transcript={kb}KB, delegates={metrics['delegates']}, "
-            f"compactions={metrics['compactions']}). Only review delegates are allowed. Start a fresh thread for further work."
+            f"compactions={metrics['compactions']}). At most {max_red} final review delegate is allowed in RED zone; "
+            "start a fresh thread for further work."
         )
-        umd = f"**上下文红灯刹车**：`{kb} KB` / 派单 `{metrics['delegates']}` 次 / 压缩 `{metrics['compactions']}` 次。仅允许审查派单。需要继续工作时，请另开会话。"
+        umd = (
+            f"**上下文红灯刹车**：`{kb} KB` / 派单 `{metrics['delegates']}` 次 / 压缩 `{metrics['compactions']}` 次。"
+            f"最多允许 `{max_red}` 次最终审查派单。需要继续工作时，请另开会话。"
+        )
     else:
         msg = (
             f"[RUNTIME_GUARD YELLOW] Context watermark warning (transcript={kb}KB, delegates={metrics['delegates']}, "
@@ -2015,20 +2083,24 @@ def _prune_locks(
 QUOTED_SPAN_RE = re.compile(r'''"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`''')
 
 
-def _task_names_git_repo(task: str, cwd: Path) -> bool:
+def _find_task_git_root(task: str, cwd: Path) -> Path | None:
     for match in TASK_PATH_RE.finditer(task):
         named = next(part for part in match.groups() if part is not None)
         candidate = cwd / named.rstrip(".!?:")
-        if candidate.exists() and _find_git_root(candidate):
-            return True
+        if candidate.exists():
+            root = _find_git_root(candidate)
+            if root is not None:
+                return root
     for match in ABS_TASK_PATH_RE.finditer(task):
         words = match[0].split()
         for end in range(len(words), 0, -1):
             raw_cand = " ".join(words[:end]).rstrip(".!?:,)]")
             p = Path(raw_cand)
             candidate = p if p.is_absolute() else (cwd / p)
-            if candidate.exists() and _find_git_root(candidate):
-                return True
+            if candidate.exists():
+                root = _find_git_root(candidate)
+                if root is not None:
+                    return root
     try:
         # Strip quoted multi-word prose sentences (valid quoted paths were already matched above)
         unquoted_cf = QUOTED_SPAN_RE.sub(" ", task).casefold()
@@ -2037,10 +2109,14 @@ def _task_names_git_repo(task: str, cwd: Path) -> bool:
                 continue
             escaped = re.escape(child.name.casefold())
             if re.search(rf"(?<![\w.-]){escaped}(?![\w.-])", unquoted_cf):
-                return True
+                return child.resolve()
     except OSError:
         pass
-    return False
+    return None
+
+
+def _task_names_git_repo(task: str, cwd: Path) -> bool:
+    return _find_task_git_root(task, cwd) is not None
 
 
 def _finish_allow(deadline: float) -> dict:
@@ -2117,7 +2193,8 @@ def _handle_pre_tool_use_inner(payload: dict, deadline: float) -> dict:
         if time.monotonic() >= deadline:
             return _finish_allow(deadline)
         role = str(eff_args.get("role") or "").strip().lower()
-        if role != "review" and _at_red_watermark(metrics):
+        is_red = _at_red_watermark(metrics)
+        if role != "review" and is_red:
             kb = metrics["bytes"] // 1024
             return {
                 "decision": "deny",
@@ -2140,14 +2217,104 @@ def _handle_pre_tool_use_inner(payload: dict, deadline: float) -> dict:
                     'with workspaceStrategy: {"type": "worktree"} and notifyOnCompletion: true.'
                 ),
             }
+        local_git_root = _find_git_root(base_cwd) or _find_task_git_root(str(eff_args.get("task") or ""), base_cwd)
         if role != "research" and eff_args.get("isolation") != "worktree" and (
-            target.get("projectId") or _find_git_root(base_cwd)
-            or _task_names_git_repo(str(eff_args.get("task") or ""), base_cwd)
+            target.get("projectId") or local_git_root is not None
         ):
             return {
                 "decision": "deny",
                 "reason": f"WORKTREE_REQUIRED: Set isolation='worktree' for role='{role or 'unspecified'}' in a Git repo.",
             }
+
+        if eff_args.get("isolation") == "worktree" and local_git_root is not None:
+            counts = _git_worktree_counts(local_git_root, deadline)
+            if counts is not None:
+                total_wt, prunable_wt = counts
+                max_wt = _env_int("RUNTIME_GUARD_MAX_WORKTREES", MAX_WORKTREES, minimum=1)
+                max_prunable = _env_int("RUNTIME_GUARD_MAX_PRUNABLE_WORKTREES", MAX_PRUNABLE_WORKTREES, minimum=0)
+                if prunable_wt > max_prunable or total_wt >= max_wt:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"WORKTREE_SPRAWL_LIMIT: Repo '{local_git_root}' has {total_wt} worktrees "
+                            f"({prunable_wt} prunable); limits are total < {max_wt} and prunable <= {max_prunable}. "
+                            "Fix: run `git worktree prune` and `git worktree remove <path>` for stale worktrees."
+                        ),
+                    }
+
+        if role == "review":
+            effective_tid = tool_id or f"anon-{time.time_ns()}"
+            if is_red:
+                max_red = _env_int("RUNTIME_GUARD_MAX_RED_REVIEWS", MAX_RED_REVIEWS, minimum=0)
+                try:
+                    with _file_lock(state_file.with_suffix(".lock")):
+                        state = _read_json(state_file, {})
+                        recorded = [str(x) for x in state.get("red_reviews", {}).get(conv_id, []) if str(x)]
+                except (TimeoutError, OSError) as exc:
+                    return {
+                        "decision": "deny",
+                        "reason": f"RED_REVIEW_LIMIT_EXCEEDED: Could not read RED review state ({exc}).",
+                    }
+                if effective_tid not in recorded and len(recorded) >= max_red:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"RED_REVIEW_LIMIT_EXCEEDED: Conversation '{conv_id}' already used "
+                            f"{len(recorded)}/{max_red} allowed RED-zone final review delegate(s). "
+                            "Start a fresh thread (use /handoff if needed) instead of looping reviews in RED watermark."
+                        ),
+                    }
+
+            max_rounds = _env_int("RUNTIME_GUARD_MAX_REVIEWS", MAX_REVIEW_ROUNDS, minimum=0)
+            reset_reviews = os.environ.get("RUNTIME_GUARD_RESET_REVIEWS") == "1"
+            rounds_file = _state_dir(payload) / ".review_rounds.json"
+            repo = _repo_key(eff_args, base_cwd)
+            head_sha = _git_head_sha(local_git_root, deadline)
+            try:
+                with _file_lock(rounds_file.with_suffix(".lock")):
+                    rounds_data = _read_json(rounds_file, {})
+                    entry = rounds_data.get(repo)
+                    if reset_reviews or not isinstance(entry, dict) or entry.get("head_sha") != head_sha:
+                        rounds: list[str] = []
+                    else:
+                        rounds = [str(x) for x in entry.get("rounds", []) if str(x)]
+                    if effective_tid not in rounds and len(rounds) >= max_rounds:
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"REVIEW_LOOP_CIRCUIT_BREAKER: Repo '{repo}' reached {len(rounds)}/{max_rounds} "
+                                f"review rounds on HEAD '{head_sha}'. Stop looping, escalate to a human via "
+                                "handoff --mode STUCK, advance HEAD with a new commit, or set RUNTIME_GUARD_RESET_REVIEWS=1."
+                            ),
+                        }
+                    if time.monotonic() >= deadline:
+                        return _finish_allow(deadline)
+                    if effective_tid not in rounds:
+                        rounds.append(effective_tid)
+                    rounds_data[repo] = {"head_sha": head_sha, "rounds": rounds}
+                    _write_json_atomic(rounds_file, rounds_data)
+            except (TimeoutError, OSError) as exc:
+                return {
+                    "decision": "deny",
+                    "reason": f"REVIEW_LOOP_CIRCUIT_BREAKER: Could not update review rounds for '{repo}' ({exc}).",
+                }
+
+            if is_red:
+                try:
+                    with _file_lock(state_file.with_suffix(".lock")):
+                        state = _read_json(state_file, {})
+                        red_map = state.setdefault("red_reviews", {})
+                        recorded = [str(x) for x in red_map.get(conv_id, []) if str(x)]
+                        if effective_tid not in recorded:
+                            recorded.append(effective_tid)
+                        red_map[conv_id] = recorded
+                        _write_json_atomic(state_file, state)
+                except (TimeoutError, OSError) as exc:
+                    return {
+                        "decision": "deny",
+                        "reason": f"RED_REVIEW_LIMIT_EXCEEDED: Could not persist RED review state ({exc}).",
+                    }
+            return _finish_allow(deadline)
 
         if role not in READONLY_ROLES:
             lock_file = _global_lock_file()

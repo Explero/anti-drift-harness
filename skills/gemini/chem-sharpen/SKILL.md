@@ -28,5 +28,6 @@ disable-model-invocation: true
 
 ## 拍板收口
 1. **初始化骨架**：S0 在本机运行 `extract_handoff_state.py --init <ProjectName>`，并在实验工作区运行 `expkit init-project` 生成含 `contract.json` 模板（`claim_id`、`core_e2e_goal`、`domain_redlines`、`min_clusters`、`alpha`、`passes: false`）、`locked/` 与 Git 钩子的实验仓；S3 换路线同步升 `plan_version` 并过 `--lint`。
-2. **分歧实测裁决**：实现分歧不文字争论 >1 轮，直接拿 32 样本真实切片跑 5 分钟对比定胜负。
-3. 请 PI 补一句**跑前预测**记入预注册后，再交由执行通道开工（探索期用 `expkit launch --stage scout`）。
+2. **锁定两层方案**：把预注册、硬锚点与 If-Then 止损门槛写进 `<= 80` 行的 Master Plan（`plan_schema: 2`）。S0 只写 Phase 0 合同卡；Phase 1 及之后的合同卡逐张展开，先查实上一阶段的完成凭据（如 `VERIFY_RECEIPT.json`）和真实错例切片。
+3. **分歧实测裁决**：实现分歧不文字争论 >1 轮，直接拿 32 样本真实切片跑 5 分钟对比定胜负。
+4. 请 PI 补一句**跑前预测**记入预注册后，再交由执行通道开工（探索期用 `expkit launch --stage scout`）。

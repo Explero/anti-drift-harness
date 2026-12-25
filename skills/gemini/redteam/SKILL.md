@@ -18,7 +18,14 @@ description: "Automatic and manual (/redteam) independent adversarial verificati
    - **模型分配与异构铁律**：`R1`（课题方案）与 `R4`（实验结果晋升）强制拉独立异构模型（如 Claude）跨模型对抗复核 + 实验机磁盘原始字节实测；`R2`（数据代码）与 `R3`（训练代码）派实验工作区独立只读会话逐行查源码跑实证，涉及核心数学/物理方程同步拉异构模型复核。凡原审查者与构建/起草者经归一化后属于同一模型家族，必须追加异构模型家族独立复核，绝不允许仅靠机械门禁（Type-A）或同家族自审放行正式晋升；本硬门禁仅阻断正式冻结/确认/晋升，**绝不阻断既有预算内夜间探索（`budget.json` / `MAX_NIGHT_PIVOTS=2`）**。（*注：跨模型评审提示词一律使用学术同行评审术语 `Independent Verification / Falsification Check / Error-Slice Audit`*）。
 2. **反空洞挑刺契约（`Counterexample or Silence`）**：
    - 每条 `FAIL` 阻塞项必须同时给出 **`file:line` + 实跑失败命令 + 观测到的原始数值 vs 阈值**；无实跑反例的风格挑刺一律丢弃。缺原始真值数据直接判 `BLOCKED`。
-3. **免审白名单（防无效损耗）**：
+3. **3-Round Convergence Protocol（三轮收敛审查协议，防无限拉扯与 Worktree 泛滥）**：
+   - **Threat Model / Non-Goals 约束**：审查必须严格遵守规范中的 Threat Model 与 Non-Goals；**严禁**将明确列为 Non-Goals 的范围外 Fuzzing 或风格偏好作为 `P0/P1` 阻塞项。
+   - **严重度分级**：仅 **`P0`（安全/数据损坏/核心契约失效）与 `P1`（功能缺陷/回归/测试未过）** 可阻塞放行；**`P2`（建议/打磨/非阻断改进）一律输出 `PASS WITH NOTES` 放行**，绝不因 P2 打回重审。
+   - **Round 1（全量首审并锁定台账）**：执行完整 Stage 1（目标与 `contract.json` 对齐）+ Stage 2（逐行源码、实跑命令与原始数值证据）审计，输出**编号锁定的 P0/P1 问题台账**（如 `P0-1`, `P1-1`）。
+   - **Round 2 & Round 3（严格增量复核 Scoped Delta Re-Check ONLY）**：只允许核验 Round-1 已锁定 P0/P1 台账的闭环情况，以及 `git diff <prev_sha>..<curr_sha>` 引入的新回归；**严禁**在增量复核中发散新造 diff 之外或 Threat Model 之外的阻塞项。
+   - **硬上限 = 3 轮（自动熔断转人工）**：与 Layer 1 `runtime_guard.py`（同 `HEAD` 最多 3 轮审查 `REVIEW_LOOP_CIRCUIT_BREAKER`、红灯区最多 1 次最终审查 `RED_REVIEW_LIMIT_EXCEEDED`）对齐；若 Round 3 结束仍有未解 P0/P1，立即停手，运行 handoff `--mode STUCK` 将阻塞分歧升级交由人类拍板。
+   - **每轮审查结束强制清理 Worktree**：记录完该轮审查结论后，立即 `git worktree remove` / `git worktree prune` 清理临时审查 worktree 与临时分支，避免触发 `WORKTREE_SPRAWL_LIMIT`。
+4. **免审白名单（防无效损耗）**：
    - 仅改文档注释、纯格式化/类型注解、或全量输出逐字节不变的重构，且 `git diff -U0` **未命中任何敏感符号**（`split|scaler|fit\(|mask|reduction|\.mean\(|\.sum\(|denom|fillna|default=|\.get\(|errors=.coerce|dropna|drop_duplicates|unit|convert|seed|metric|eval\(|no_grad`）、累计免审改动 `< 150` 行时免跑完整红队；一旦命中敏感符号，无论改几行均强制触发。
 
 ---
@@ -27,6 +34,7 @@ description: "Automatic and manual (/redteam) independent adversarial verificati
 
 ### R1 — 课题方案定稿与大版本升代（`01_*_Master_Plan.md` 新建或 `vX.0` 升代）
 - **必打开文件**：`01_*_Master_Plan.md`、实验机原始数据清单/磁盘文件、集群算力队列状态。
+- **核验两层方案**：确认 Master Plan `<= 80` 行且 `<= 16 KiB`（`plan_schema: 2`），只在 `phases/` 展开至多 1 张当前阶段合同卡，提前写好的后续阶段卡为零；运行 handoff `--lint`，确认当前卡通过五节结构（`GOAL/CONTEXT/OUTPUT/BOUNDARY/VERIFY`）与静态 `VERIFY` 检查。
 - **必交 ≤200 字最坏情形必拒备忘录**：取代不痛不痒的均衡优缺点表——审查者先假设该方案将在顶会/顶刊被直接拒稿，用 ≤200 字直击最致命的 1–2 个物理、数据、泄漏或基线死穴及对应实测证伪路径。
 - **必跑 5 项实证核查（含 T1–T4 四关证伪）**：
   1. **T4 磁盘真值与统计功效底数**：实查磁盘上真实存在且非空（严禁假设“应该有 DFT/溶剂标签”）的过筛总样本数 $N_{\text{total}}$ 与目标难切片测试样本数 $N_{\text{slice,test}}$；校验 $N_{\text{slice,test}} \ge (1.96\sigma/\delta)^2$，不达标或关键物理条件缺失直接判 `FAIL / BLOCKED`。
