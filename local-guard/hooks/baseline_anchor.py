@@ -21,9 +21,10 @@ from pathlib import Path
 
 PROTECTED_KEYS = (
     "claim_id", "core_e2e_goal", "domain_redlines", "min_clusters", "alpha",
-    "target_slices", "data_manifest", "ablation_policy",
+    "target_slices", "data_manifest", "ablation_policy", "anchor_type",
     "locked", "frozen_paths", "core_paths", "smoke_cmd", "smoke_import_pkg", "require_signed_tag",
 )
+VALID_ANCHOR_TYPES = frozenset({"reproduced", "local_baseline", "reported_unverified"})
 GIT_COMMAND = ["git", "-c", "core.hooksPath=/dev/null", "--no-replace-objects"]
 BASELINE_TAG_RE = re.compile(r"^baseline/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -50,7 +51,7 @@ def _fail(code: str, msg: str, tag: str | None = None, commit: str | None = None
         "ok": False, "status": code, "tag": tag, "commit": commit,
         "anchor_line": f"Anchor: {tag or 'NONE'} ({code})", "core_e2e_goal": None,
         "domain_redlines": None, "frozen_paths": [], "core_paths": [], "effort_warning": None,
-        "data_manifest_checked": 0,
+        "data_manifest_checked": 0, "anchor_type": None, "anchor_comparable": None,
         "probe": "fail" if code == "BASELINE_PROBE_FAILED" else "none", "error": f"{code}: {msg}",
     }
     res.update(extra)
@@ -99,6 +100,10 @@ def _validate_contract(contract: dict) -> str | None:
         or not all(part.isidentifier() for part in contract["smoke_import_pkg"].split("."))
     ):
         return "smoke_import_pkg must be a Python module name"
+    if "anchor_type" in contract and (
+        not isinstance(contract["anchor_type"], str) or contract["anchor_type"] not in VALID_ANCHOR_TYPES
+    ):
+        return f"anchor_type must be one of {sorted(VALID_ANCHOR_TYPES)}"
     return None
 
 
@@ -107,7 +112,8 @@ def _exploration() -> dict:
         "ok": True, "status": "EXPLORATION", "tag": None, "commit": None,
         "anchor_line": "Anchor: NONE (exploration)", "core_e2e_goal": None, "domain_redlines": None,
         "frozen_paths": [], "core_paths": [], "effort_warning": None,
-        "data_manifest_checked": 0, "probe": "none", "error": None,
+        "data_manifest_checked": 0, "anchor_type": None, "anchor_comparable": None,
+        "probe": "none", "error": None,
     }
 
 
@@ -822,7 +828,7 @@ def verify_baseline_anchor(
         return _fail("BASELINE_TAG_MISSING", "contract requires a signed baseline/* tag")
     if not active_tag and not any(
         wt_c.get(key) or tag_c.get(key)
-        for key in ("locked", "frozen_paths", "core_paths", "smoke_cmd", "data_manifest", "require_signed_tag")
+        for key in ("locked", "frozen_paths", "core_paths", "smoke_cmd", "data_manifest", "require_signed_tag", "anchor_type")
     ):
         return _exploration()
     drifted = [
@@ -848,11 +854,14 @@ def verify_baseline_anchor(
         if dm_code:
             return _fail(dm_code, dm_err or "data_manifest verification failed", active_tag, sha)
 
+    anchor_type = tag_c.get("anchor_type")
+    anchor_comparable = None if anchor_type is None else (anchor_type != "reported_unverified")
     meta = {
         "core_e2e_goal": tag_c.get("core_e2e_goal"), "domain_redlines": tag_c.get("domain_redlines"),
         "frozen_paths": frozen, "core_paths": core_paths,
         "effort_warning": _core_effort_warning(repo, sha, active_tag, core_paths) if active_tag else None,
         "data_manifest_checked": dm_count,
+        "anchor_type": anchor_type, "anchor_comparable": anchor_comparable,
     }
     smoke_cmd = tag_c.get("smoke_cmd", "").strip()
     if active_tag and not smoke_cmd:
@@ -869,9 +878,10 @@ def verify_baseline_anchor(
             return _fail("BASELINE_PROBE_FAILED", f"smoke_cmd failed (rc={src}): {smsg}", active_tag, sha, **meta)
         probe = "pass"
     data_sfx = f" | data=ok({dm_count})" if dm_count > 0 else ""
+    type_sfx = f" | anchor_type={anchor_type}" if anchor_type is not None else ""
     return {
         "ok": True, "status": "PASS", "tag": active_tag, "commit": sha,
-        "anchor_line": f"Anchor: {active_tag or full_ref}@{sha[:7]} | frozen=ok | probe={probe}{data_sfx}",
+        "anchor_line": f"Anchor: {active_tag or full_ref}@{sha[:7]} | frozen=ok | probe={probe}{data_sfx}{type_sfx}",
         "probe": probe, "error": None, **meta,
     }
 

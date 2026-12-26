@@ -76,6 +76,7 @@ PROTECTED_CONTRACT_KEYS = frozenset(
         "target_slices",
         "data_manifest",
         "ablation_policy",
+        "anchor_type",
     }
 )
 GIT_VALUE_OPTS = frozenset(

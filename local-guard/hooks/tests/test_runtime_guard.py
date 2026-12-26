@@ -1165,6 +1165,35 @@ def main() -> int:
             f"Legacy verifier returning EXPLORATION on protected contract MUST DENY, got {r_leg_exp}",
         )
 
+        # 9. v3.3-Slim (Trade-Off A): contract containing ONLY {"anchor_type": "local_baseline"} must be locked
+        at_dir = base / "v33_anchor_type_only"
+        at_dir.mkdir(parents=True, exist_ok=True)
+        at_contract = at_dir / "contract.json"
+        at_contract.write_text(json.dumps({"anchor_type": "local_baseline"}, indent=2) + "\n", encoding="utf-8")
+        _expect(
+            rg._is_locked_contract(at_contract),
+            "contract containing ONLY anchor_type must be locked by runtime_guard._is_locked_contract",
+        )
+        _, deny_at_edit = _run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "c-v33-at",
+                "cwd": str(at_dir),
+                "toolCall": {"id": "t-v33-at", "name": "edit_file", "args": {"Path": str(at_contract)}},
+            },
+            state_env,
+        )
+        _expect(
+            deny_at_edit.get("decision") == "deny" and "CONTRACT_LOCKED" in deny_at_edit.get("reason", ""),
+            f"edit_file on anchor_type-only contract.json must deny CONTRACT_LOCKED: {deny_at_edit}",
+        )
+        for bad_at_cmd in ("Set-Content contract.json '{}'", "echo {} > contract.json"):
+            r_at_cmd = _cmd(bad_at_cmd, at_dir)
+            _expect(
+                r_at_cmd.get("decision") == "deny" and "CONTRACT_LOCKED" in r_at_cmd.get("reason", ""),
+                f"Shell edit `{bad_at_cmd}` on anchor_type-only contract.json must deny CONTRACT_LOCKED: {r_at_cmd}",
+            )
+
     print("ALL RUNTIME_GUARD DoD-1 & DoD-2 TESTS PASSED (including P0-01..P0-05 & P1-03 red-team probes)!")
     return 0
 

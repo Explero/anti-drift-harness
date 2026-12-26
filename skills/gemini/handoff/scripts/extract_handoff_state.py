@@ -367,7 +367,65 @@ REQUIRED_VERIFY_RECEIPT_KEYS = frozenset(
 )
 
 
-def _validate_verify_receipt_json(candidate: Path, resolved: Path, stat: os.stat_result) -> bool | None:
+def _is_link_or_reparse(path: Path) -> bool:
+    isj = getattr(os.path, "isjunction", None)
+    if path.is_symlink() or (isj is not None and isj(path)):
+        return True
+    try:
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return False
+
+
+def _sha256_variants(raw: bytes) -> set[str]:
+    out = {hashlib.sha256(raw).hexdigest()}
+    if b"\x00" not in raw:
+        lf = raw.replace(b"\r\n", b"\n")
+        out.update((hashlib.sha256(lf).hexdigest(), hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest()))
+    return out
+
+
+def _is_safe_posix_relpath(val: object) -> bool:
+    return (
+        isinstance(val, str) and bool(val) and val == val.strip() and "\\" not in val and "\x00" not in val
+        and not val.startswith(("/", "~")) and ":" not in val
+        and all(seg not in ("", ".", "..") and not seg.endswith((".", " ")) and not WINDOWS_DEVICE_RE.match(seg) for seg in val.split("/"))
+    )
+
+
+def _verify_receipt_contract_sha(csha: str, git_head: object, root: Path | None) -> bool:
+    if root is None:
+        return False
+    cf = root / "contract.json"
+    if not _is_link_or_reparse(cf) and cf.is_file():
+        try:
+            if csha in _sha256_variants(cf.read_bytes()):
+                return True
+        except OSError:
+            pass
+    if not isinstance(git_head, str) or re.fullmatch(r"[0-9a-f]{40}", git_head) is None:
+        return False
+    rc_top, top = _git(root, "rev-parse", "--show-toplevel")
+    if rc_top != 0 or not top:
+        return False
+    git_root = Path(top).resolve()
+    if _git(git_root, "merge-base", "--is-ancestor", git_head, "HEAD")[0] != 0:
+        return False
+    try:
+        rel_c = (root.resolve() / "contract.json").relative_to(git_root).as_posix()
+    except (OSError, ValueError):
+        return False
+    rc_ls, ls_raw = _git_bytes(git_root, "ls-tree", "-z", git_head, "--", rel_c)
+    ls_entry = ls_raw.decode("utf-8", errors="surrogateescape").split("\x00", 1)[0] if rc_ls == 0 else ""
+    if not ls_entry.startswith(("100644 blob ", "100755 blob ")) or not ls_entry.endswith(f"\t{rel_c}"):
+        return False
+    rc_show, blob = _git_bytes(git_root, "show", f"{git_head}:{rel_c}")
+    return rc_show == 0 and csha in _sha256_variants(blob)
+
+
+def _validate_verify_receipt_json(
+    candidate: Path, resolved: Path, stat: os.stat_result, *, root: Path | None = None
+) -> bool | None:
     """Validate VERIFY_RECEIPT.json or schema=verify_receipt_v1 files; return None if not a receipt."""
     is_named = (
         candidate.name.casefold() == "verify_receipt.json"
@@ -399,8 +457,17 @@ def _validate_verify_receipt_json(candidate: Path, resolved: Path, stat: os.stat
         return False if (is_named or "verify_receipt_v1" in raw) else None
     if not isinstance(data, dict) or (not is_named and data.get("schema") != "verify_receipt_v1"):
         return False if is_named else None
-    if candidate.is_symlink() or resolved.is_symlink() or stat.st_nlink > 1:
+    if _is_link_or_reparse(candidate) or _is_link_or_reparse(resolved) or stat.st_nlink > 1:
         return False
+    if root is not None:
+        try:
+            cur = root
+            for part in candidate.relative_to(root).parts:
+                cur = cur / part
+                if _is_link_or_reparse(cur):
+                    return False
+        except ValueError:
+            return False
     if not REQUIRED_VERIFY_RECEIPT_KEYS.issubset(data.keys()):
         return False
     exit_code, red_ec, receipt_sha = data.get("exit_code"), data.get("red_exit_code"), data.get("receipt_sha256")
@@ -414,6 +481,22 @@ def _validate_verify_receipt_json(candidate: Path, resolved: Path, stat: os.stat
         or not isinstance(receipt_sha, str) or SHA256_HEX_RE.fullmatch(receipt_sha) is None
     ):
         return False
+    if "git_clean" in data and data["git_clean"] is not True:
+        return False
+    for map_key in ("inputs", "artifacts"):
+        if map_key in data:
+            val = data[map_key]
+            if not isinstance(val, dict) or not all(
+                _is_safe_posix_relpath(k) and isinstance(v, str) and SHA256_HEX_RE.fullmatch(v)
+                for k, v in val.items()
+            ):
+                return False
+    if "contract_sha256" in data:
+        csha = data["contract_sha256"]
+        if not isinstance(csha, str) or SHA256_HEX_RE.fullmatch(csha) is None:
+            return False
+        if not _verify_receipt_contract_sha(csha, data.get("git_head"), root):
+            return False
     body = {k: v for k, v in data.items() if k != "receipt_sha256"}
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest() == receipt_sha
@@ -444,7 +527,7 @@ def _valid_receipt_evidence(root: Path, card_path: Path, evidence: str) -> bool:
             if GOVERNANCE_NAME_RE.fullmatch(path.name) and path.is_file()
         ):
             return False
-        receipt_verdict = _validate_verify_receipt_json(candidate, resolved, stat)
+        receipt_verdict = _validate_verify_receipt_json(candidate, resolved, stat, root=root)
         if receipt_verdict is not None:
             return receipt_verdict
         return stat.st_nlink == 1 or not _links_to_nested_governance(root, resolved)
@@ -1287,6 +1370,12 @@ def main() -> int:
                 print(str(exc), file=sys.stderr)
                 return 1
         elif plan["drift_errors"]:
+            if _load_baseline_anchor() is None:
+                missing_anchor = _check_baseline_anchor(
+                    root.resolve(), baseline_tag=args.baseline_tag, run_smoke=False, require_signed=args.require_signed,
+                )
+                if missing_anchor and not missing_anchor.get("ok") and missing_anchor.get("error"):
+                    print(missing_anchor["error"], file=sys.stderr)
             for error in plan["drift_errors"]:
                 print(error, file=sys.stderr)
             return 1

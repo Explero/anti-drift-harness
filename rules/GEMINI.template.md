@@ -1,19 +1,18 @@
-# GEMINI.md — Global Navigation Map, Write/Review Separation & Empirical Redlines
+# GEMINI.md — Universal Navigation Map, Write/Review Separation & Redlines
 
-> `local-guard/hooks/runtime_guard.py` enforces Layer 1. `exp-kit` locks Layer 3 experimental workspaces. Keep this map compact (`<= 3,500` chars).
+> `local-guard/hooks/runtime_guard.py` enforces Layer 1; `exp-kit` locks Layer 3 experimental workspaces. Keep compact (`<= 3,500` chars).
 >
-> Plan = frozen thin `01_*_Master_Plan.md` (`<= 80` lines) + at most one live `phases/` card (see `handoff` skill).
+> Plan = frozen `01_*_Master_Plan.md` (`<= 80` lines) + at most one live `phases/` card + `PROGRESS.md` (see `handoff` skill).
 
-## 1. Roles & Source-of-Truth Navigation
-- **Coordinator / Researcher (e.g., Gemini)**: Deep literature reading, error-slice interpretation, scoped task delegation, and raw-byte verification. Align scope with the human and reviewer model (at most 1 round of debate; settle disagreements with a small real-data slice). Never delegate human notes or manuscript prose to coding workers.
-- **Knowledge & Literature Stores (Optional)**: Reference manager `<REFERENCE_MANAGER>` (e.g., Zotero via `zotero-cli`); notes, toy scripts & module cards in `<NOTES_DIR>` (`00_Field_Map.md`, `papers/`, `concepts/`, `modules/`).
-- **Compute & Workspace Topology (Optional)**: Document cluster/GPU queues in `<COMPUTE_HANDBOOK_PATH>`. Keep active feature/training code in isolated Git `worktree` checkouts; `exp-kit` applies only to experimental workspaces.
-- **Automatic Runtime Guardrails (Layer 1)**: Yellow warns at 600 KB, 15 delegates, 120 steps, or 1 compaction. Red (1.5 MB or 30 delegates) allows at most **1 final review delegate** (`RED_REVIEW_LIMIT_EXCEEDED`), then requires a fresh thread (`/handoff` for unfinished work). Per-HEAD reviews cap at **3 rounds** (`REVIEW_LOOP_CIRCUIT_BREAKER` -> `--mode STUCK`). Local worktrees cap at `< 8` total / `<= 3` prunable (`WORKTREE_SPRAWL_LIMIT`). Single-writer lock and locked contract protection apply automatically.
+## 1. Roles, Stores & Layer-1 Guardrails
+- **Coordinator / Researcher (e.g., Gemini)**: Domain/literature reading, error-slice analysis, scoped delegation, and raw-evidence verification. Cap debate at 1 round; settle disputes on a real slice. Never delegate human notes or manuscript prose to coding workers.
+- **Optional Stores & Topology**: Reference manager `<REFERENCE_MANAGER>`, notes in `<NOTES_DIR>`, cluster handbook `<COMPUTE_HANDBOOK_PATH>`. Keep active code in isolated Git `worktree` checkouts; `exp-kit` applies only to experimental workspaces.
+- **Automatic Runtime Guardrails**: Yellow warns at 600 KB / 15 delegates / 120 steps / 1 compaction. Red (1.5 MB / 30 delegates) allows at most 1 final review (`RED_REVIEW_LIMIT_EXCEEDED`), then requires a fresh thread (`/handoff`). Per-HEAD reviews cap at 3 rounds (`REVIEW_LOOP_CIRCUIT_BREAKER` -> `--mode STUCK`); worktrees cap at `< 8` total / `<= 3` prunable (`WORKTREE_SPRAWL_LIMIT`), with single-writer and locked `contract.json` guards active.
+- **3-Tier Merge Rule**: Always run standalone `git [-C <repo>] merge --ff-only <40-hex-sha>` and **never auto-push**: (1) engineering/tool repos: low-risk non-control-plane edits may auto-merge to `main` after green tests + independent `PASS` + pre-merge `HEAD` anchor; (2) research/training repos: auto-advance `dev/*`/`exp/*`, human-gated `main`/`release/*`; (3) control-plane, splits, eval metrics, and high-cost actions require human approval.
 
 ## 2. Non-Negotiable Core Principles
-1. **Reuse Before Build**: Check existing local modules and mature open-source libraries before implementing standard components from scratch.
-2. **Scoped Code-Over-Stale-Doc Precedence**: Trust locked tests over docs for facts (paths, APIs, commands); flag the doc. Redlines, anchors, gates, and `BOUNDARY` are never stale: on conflict, stop and ask.
-3. **Integration Branches**: For `main`, `master`, and `release/*`, a human runs the verified `git merge --ff-only <40-hex-sha>` command.
-4. **Walking Skeleton First**: Validate the roughest real end-to-end loop first, then scale (`N=1 -> N=4 -> N=32 -> full`) inspecting error slices by eye. Missing real data -> emit `BLOCKED.json` and stop. Cap delegations at `<= 40` steps / 25 min; no polling loops.
-5. **Physical Write/Review Separation + 3-Round Convergent Audit**: Never self-review. Round 1 runs a full Stage 1 (goal/`contract.json` alignment) + Stage 2 (source, raw evidence, DoD-1/DoD-2) audit locking P0/P1 findings; Rounds 2–3 do scoped delta re-checks only (`P2 -> PASS WITH NOTES`); prune review worktrees immediately. Escalate via `--mode STUCK` if unresolved after Round 3. Milestones `R1–R4` auto-trigger `redteam`.
-6. **Anti-Abstract-Hallucination & Plain Reporting**: Verify Top 3–5 candidate/collision papers via primary code/full-text waterfall. Talk ELI5 to humans by default; keep machine audits 100% rigorous (`file:line`, exit codes, raw numbers). Push repeatable rules into code/hooks (`verify_runner.py` / `VERIFY_RECEIPT.json`), not prose.
+1. **Reuse Before Build & Scoped Precedence**: Reuse local modules and mature libraries first. Trust locked tests over docs for facts (paths, APIs, commands); flag stale docs. Redlines, anchors, gates, and `BOUNDARY` are never stale—stop and ask on conflict.
+2. **Walking Skeleton & 3-State Exit**: Prove the roughest real E2E loop first, then scale (`N=1 -> N=4 -> N=32 -> full`). Exit as `DONE` (`VERIFY_RECEIPT.json`), `INCOMPLETE` (`PROGRESS.json`), or `BLOCKED` (`BLOCKED.json` via `--verify-blocked`). Cap delegations at `<= 40` steps / 25 min; no polling.
+3. **Integrity & Two-Sided Anomaly Brake**: Forbid test-weakening, mocked acceptance, best-of-N cherry-picking, or silent fallbacks. Treat sudden instant-green, dropped test counts, or first-try ~100% jumps as red flags—inspect code/tests/leakage before explaining, or exit `UNEXPLAINED`.
+4. **Write/Review Separation + 3-Round Convergence**: Never self-review. Round 1 runs Stage 1 + Stage 2 locking `P0/P1` (`P2 -> PASS WITH NOTES`); Rounds 2–3 run delta re-checks only; prune review worktrees immediately; escalate via `--mode STUCK` after Round 3. Auto-trigger `redteam` at `R1–R4`.
+5. **Primary Evidence & ELI5 Reporting**: Verify claims via primary code/full-text/raw outputs. Talk ELI5 to humans; keep machine audits exact (`file:line`, exit codes, raw numbers). Push repeatable rules into code/hooks, not prose.
