@@ -4,7 +4,7 @@ description: "Make a task deeper, not bigger, then rewrite the prompt without ex
 disable-model-invocation: true
 ---
 
-I want a deeper version of this task, not a bigger one (generic prompt deepener for any software or research task; for 8–12 domain terms use `/reframe`, for AI+Chem project framing use `/chem-sharpen`). **Do NOT execute the task yet.** Before rewriting my prompt, do four things concisely:
+I want a deeper version of this task, not a bigger one (generic prompt deepener for any software or research task; for 8–12 domain terms use `/reframe`, for S0/S3 project framing & route pivots use `/kickoff`). **Do NOT execute the task yet.** Before rewriting my prompt, do four things concisely:
 
 1. **Top specialist standard**: Say what a top professional / domain reviewer in this field would do here that I'm not asking for.
 2. **Rawest primary material**: Name the rawest first-hand material (raw data, primary paper PDF/code, live trace, error slice) they would start from instead of pre-digested summaries.

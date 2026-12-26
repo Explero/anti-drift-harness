@@ -1187,17 +1187,20 @@ def write_auto_in_place(
 def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info: str) -> None:
     root = project_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
+    is_local = gpu01_info == "N/A-local-only"
     agents_file = root / "AGENTS.md"
     if not agents_file.exists():
         wt_rule = (
             "- **写审物理分离与隔离开发**：严禁同会话自审；写代码仅在非 `main` 的 `git worktree` 进行，严禁改 `locked/**` 或已锁定 `contract.json`。\n"
-            if gpu01_info == "N/A-local-only"
+            if is_local
             else "- **写审物理分离与三看硬查物**：严禁同会话自审；Codex 仅在 `gpu01` 非 `main` `git worktree` 开发，严禁改 `locked/**`。\n"
         )
         agents_file.write_text(
-            f"# AGENTS.md — {project_name} 三模型协同、写审分离与防伪红线\n\n"
+            f"# AGENTS.md — {project_name} 协同、写审分离与防伪红线\n\n"
             + wt_rule
-            + "- **零静默兜底与合法 `BLOCKED.json`**：关键条件与真值严禁默认填充或跨方法拷贝；缺数交 `BLOCKED.json` 停手。\n"
+            + "- **3-State Exit**：每次运行必落盘 `DONE`（含 `VERIFY_RECEIPT.json`）、`INCOMPLETE`（`PROGRESS.json`）或 `BLOCKED`（`BLOCKED.json` + `--verify-blocked`）；动态日志记 `PROGRESS.md`。\n"
+            + "- **Two-Sided Anomaly Brake**：反常失败与反常暴涨同等视作红灯，先查泄漏与测试完整性；限时未证实必输出 `UNEXPLAINED`。\n"
+            + "- **3-Tier Merge Rule**：一律独立 `git merge --ff-only <40-hex-sha>` 且禁自动 push；控制面与高成本动作必经人类审批。\n"
             + "- **金丝雀与熔断**：严格走 `N=1 -> N=4 -> N=32 -> 批量`，单次 ≤40 步/25 分钟，禁 `sleep` 轮询。\n"
             "- Trust locked tests over docs for facts (paths, APIs, commands); flag the doc. "
             "Redlines, anchors, gates, BOUNDARY are never stale: on conflict, stop and ask.\n"
@@ -1206,22 +1209,26 @@ def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info:
         )
     plan_file = root / f"01_{project_name}_Master_Plan.md"
     if not any(MASTER_PLAN_NAME_RE.fullmatch(p.name) for p in root.iterdir() if p.is_file()):
-        if gpu01_info == "N/A-local-only":
+        if is_local:
+            plan_title = f"{project_name} Master Plan"
+            plan_h1 = f"# {project_name} Master Plan (v1.0)"
             steps_block = (
                 "- [ ] S1 @v1.0 deps=data card=Phase_0_Contract.md 跑通端到端 Walking Skeleton 并固化 contract.json 目标\n"
                 "- [ ] S2 @v1.0 deps=model card=Phase_1_Contract.md 实现核心模块与 DoD-1/DoD-2 正反回归测试\n"
                 "- [ ] S3 @v1.0 deps=model card=Phase_2_Contract.md 通过独立只读双段审稿并收口发布\n"
             )
         else:
+            plan_title = f"{project_name} 研究立项与执行总纲"
+            plan_h1 = f"# {project_name} 主方案 (v1.0)"
             steps_block = (
                 "- [ ] S1 @v1.0 deps=data card=Phase_0_Contract.md 清洗数据、生成 DATASET_CARD 并完成 expkit freeze\n"
                 "- [ ] S2 @v1.0 deps=model card=Phase_1_Contract.md 跑通 20 行便宜基线 Floor 与 32 样本过拟合快检\n"
                 "- [ ] S3 @v1.0 deps=model card=Phase_2_Contract.md 跑 Tuned Baseline (≥3 Seeds) 与验证集化学错例切片表\n"
             )
         plan_file.write_text(
-            f"---\ntitle: {project_name} 研究立项与执行总纲\nproject_code: {project_name.lower()}\n"
+            f"---\ntitle: {plan_title}\nproject_code: {project_name.lower()}\n"
             "plan_schema: 2\nplan_version: 1.0\nstatus: ACTIVE\n---\n\n"
-            f"# {project_name} 主方案 (v1.0)\n\n"
+            f"{plan_h1}\n\n"
             "## 1. Global Constitution & Hard Anchors\n"
             "- Prove the end-to-end path against real inputs before expanding scope.\n"
             "- Preserve locked contracts and keep held-out inputs outside development.\n"
@@ -1238,12 +1245,25 @@ def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info:
         phase.parent.mkdir(exist_ok=True)
         if not phase.exists():
             phase.write_text(
-                f"---\ntitle: Phase 0\nplan_version: 1.0\nstatus: DRAFT\nparent_plan: ../{plan_file.name}\n---\n\n"
-                "## GOAL\nTODO: specify the first end-to-end result.\n\n"
-                "## CONTEXT\nTODO: record the input sources and locked assumptions.\n\n"
-                "## OUTPUT\nTODO: list the deliverables and receipt path.\n\n"
-                "## BOUNDARY\nTODO: list the phase-specific scope and redlines.\n\n"
-                "## VERIFY\nTODO: supply the executable check before setting status to ACTIVE.\n",
+                f"---\ntitle: Phase 0\nproject_code: {project_name.lower()}\n"
+                f"plan_version: 1.0\nphase: 0\nstatus: DRAFT\nparent_plan: ../{plan_file.name}\n---\n\n"
+                "## GOAL\nTODO: specify the concrete end-to-end result this phase must prove.\n\n"
+                "## CONTEXT\nTODO: link frozen inputs, `contract.json`, and locked assumptions.\n"
+                "Record dynamic observations and attempt logs in `PROGRESS.md` (keep this contract frozen).\n\n"
+                "## OUTPUT\nTODO: list exact deliverable paths and acceptance criteria.\n\n"
+                "## BOUNDARY\nTODO: specify allowed edit paths, frozen paths, and stop conditions.\n"
+                "Every run exits in one of 3 states:\n"
+                "- `DONE`: all `VERIFY` checks pass with `VERIFY_RECEIPT.json`.\n"
+                "- `INCOMPLETE`: budget/step cap reached; checkpoint in `PROGRESS.json`.\n"
+                "- `BLOCKED`: missing truth/access; emit `BLOCKED.json` and prove via `--verify-blocked`.\n\n"
+                "### Threat Model & Non-Goals\n"
+                "TODO: list top 2-3 in-scope failure modes and explicit non-goals.\n\n"
+                "## VERIFY\nTODO: uncomment or replace with the executable check before setting `status: ACTIVE`.\n\n"
+                "```bash\n"
+                "# python -B -O skills/gemini/handoff/scripts/verify_runner.py --cwd . --output logs/VERIFY_RECEIPT.json -- python -B -O -m pytest -p no:cacheprovider -q tests\n"
+                "```\n\n"
+                "After closing the last step, set `status: COMPLETED`, `verify_exit_code: 0`, "
+                "`verify_evidence: logs/VERIFY_RECEIPT.json`, and move this card to `phases/completed/`.\n",
                 encoding="utf-8",
             )
     write_auto_in_place(root, gpu01_info=gpu01_info, mode="NORMAL")

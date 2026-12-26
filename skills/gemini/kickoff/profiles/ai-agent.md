@@ -1,0 +1,21 @@
+# Kickoff Domain Profile — AI Agent, Harness & Eval Systems
+
+## Initialization Mode
+- Always initialize with `--gpu01-info N/A-local-only`:
+  ```bash
+  python -B -O "<SKILLS_DIR>/handoff/scripts/extract_handoff_state.py" --project-dir "<ProjectDir>" --init <ProjectName> --gpu01-info N/A-local-only
+  ```
+
+## Framing Checks
+1. **Replayable Fixed-Denominator Slice**: Define a frozen eval/task slice with locked denominator (`n_eval == n_expected`) before tuning prompts or tools. Timeouts, rate limits, malformed tool calls, and empty outputs MUST count as failures — never dropped.
+2. **Failure-Mode Taxonomy**: Inspect raw traces (`history.jsonl` / logs) to categorize concrete failure modes before proposing new agent steps, retries, or prompts.
+3. **Tool, Hook & Permission Contract**:
+   - Enforce strict `Prompt <-> Tool Schema` parity (every tool name, flag, enum, and exit state in prompts must match runtime schemas).
+   - Log exact effective config per run (`model`, `temperature`, `prompt_sha`, `tool_schema_sha`, commit SHA, retry budget).
+   - Report `pass@1` under a fixed attempt budget; run deterministic invariants (exit codes, JSON schemas, unit tests) before any LLM-as-Judge.
+4. **Walking Skeleton & Receipt Path**: Wire one replayable end-to-end eval slice through `verify_runner.py` -> `VERIFY_RECEIPT.json` before scaling task count or adding multi-agent orchestration.
+
+## 3-State Exit Contract (Embed in `Phase_0_Contract.md`)
+- `DONE`: Fixed-denominator eval & deterministic `VERIFY` checks pass with `VERIFY_RECEIPT.json`.
+- `INCOMPLETE`: Step/budget cap reached cleanly; checkpoint progress in `PROGRESS.json`.
+- `BLOCKED`: Missing API access, ground-truth labels, or contradictory spec; emit `BLOCKED.json` and prove with `verify_runner.py --verify-blocked BLOCKED.json`.
