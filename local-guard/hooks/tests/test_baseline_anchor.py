@@ -977,6 +977,130 @@ def test_untagged_contract_enforces_protections() -> None:
         _expect(frozen["status"] == "BASELINE_DRIFT", repr(frozen))
 
 
+def test_anchor_type_v33_slim() -> None:
+    pass_cmd = f'"{sys.executable}" -c "print(\'smoke_ok\')"'
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+
+        # 1. Valid anchor_type values -> anchor_comparable & anchor_line suffix
+        for atype, expected_comp in (
+            ("reproduced", True),
+            ("local_baseline", True),
+            ("reported_unverified", False),
+        ):
+            repo = base / f"at_{atype}"
+            _init_git_repo(repo)
+            (repo / "locked").mkdir()
+            (repo / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+            c = _base_contract(pass_cmd)
+            c["anchor_type"] = atype
+            (repo / "contract.json").write_text(json.dumps(c, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", f"anchor {atype}")
+            _git(repo, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+            res = ba.verify_baseline_anchor(repo, run_smoke=True)
+            _expect(
+                res["ok"]
+                and res["status"] == "PASS"
+                and res.get("anchor_type") == atype
+                and res.get("anchor_comparable") is expected_comp
+                and res["anchor_line"].endswith(f" | anchor_type={atype}"),
+                f"anchor_type={atype} mismatch: {res!r}",
+            )
+
+        # 2. Omitted anchor_type -> None, None, byte-identical anchor_line
+        r_omit = base / "at_omit"
+        sha_omit = _seed_anchored_repo(r_omit, pass_cmd)
+        res_omit = ba.verify_baseline_anchor(r_omit, run_smoke=True)
+        expected_line = f"Anchor: baseline/demo/v1@{sha_omit[:7]} | frozen=ok | probe=pass"
+        _expect(
+            res_omit["ok"]
+            and res_omit["status"] == "PASS"
+            and "anchor_type" in res_omit
+            and "anchor_comparable" in res_omit
+            and res_omit["anchor_type"] is None
+            and res_omit["anchor_comparable"] is None
+            and res_omit["anchor_line"] == expected_line,
+            f"Omitted anchor_type mismatch: expected {expected_line!r}, got {res_omit!r}",
+        )
+
+        # Exploration default fields also carry anchor_type=None, anchor_comparable=None
+        r_exp = base / "at_exp"
+        _init_git_repo(r_exp)
+        (r_exp / "README.md").write_text("hi\n", encoding="utf-8")
+        _git(r_exp, "add", ".")
+        _git(r_exp, "commit", "-m", "init")
+        res_exp = ba.verify_baseline_anchor(r_exp)
+        _expect(
+            res_exp["status"] == "EXPLORATION"
+            and "anchor_type" in res_exp
+            and "anchor_comparable" in res_exp
+            and res_exp["anchor_type"] is None
+            and res_exp["anchor_comparable"] is None,
+            f"Exploration missing anchor_type/anchor_comparable defaults: {res_exp!r}",
+        )
+
+        # 3. Invalid anchor_type values -> BASELINE_CONTRACT_DRIFT
+        for idx, bad_val in enumerate(("guessed", 123, True)):
+            r_bad = base / f"at_bad_{idx}"
+            _init_git_repo(r_bad)
+            (r_bad / "locked").mkdir()
+            (r_bad / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+            c_bad = _base_contract(pass_cmd)
+            c_bad["anchor_type"] = bad_val
+            (r_bad / "contract.json").write_text(json.dumps(c_bad, indent=2) + "\n", encoding="utf-8")
+            _git(r_bad, "add", ".")
+            _git(r_bad, "commit", "-m", f"bad anchor_type {idx}")
+            _git(r_bad, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+            res_bad = ba.verify_baseline_anchor(r_bad, run_smoke=False)
+            _expect(
+                not res_bad["ok"]
+                and res_bad["status"] == "BASELINE_CONTRACT_DRIFT"
+                and "anchor_type" in res_bad
+                and res_bad["anchor_type"] is None
+                and res_bad["anchor_comparable"] is None,
+                f"Invalid anchor_type={bad_val!r} must fail BASELINE_CONTRACT_DRIFT: {res_bad!r}",
+            )
+
+        # 4. Tampered anchor_type in tagged repo -> BASELINE_CONTRACT_DRIFT
+        r_tamper = base / "at_tamper"
+        _init_git_repo(r_tamper)
+        (r_tamper / "locked").mkdir()
+        (r_tamper / "locked" / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+        c_t = _base_contract(pass_cmd)
+        c_t["anchor_type"] = "reported_unverified"
+        (r_tamper / "contract.json").write_text(json.dumps(c_t, indent=2) + "\n", encoding="utf-8")
+        _git(r_tamper, "add", ".")
+        _git(r_tamper, "commit", "-m", "tag reported_unverified")
+        _git(r_tamper, "tag", "-a", "baseline/demo/v1", "-m", "v1")
+        c_t["anchor_type"] = "reproduced"
+        (r_tamper / "contract.json").write_text(json.dumps(c_t, indent=2) + "\n", encoding="utf-8")
+        res_tamper = ba.verify_baseline_anchor(r_tamper, run_smoke=False)
+        _expect(
+            not res_tamper["ok"] and res_tamper["status"] == "BASELINE_CONTRACT_DRIFT",
+            f"Tampered anchor_type in tagged repo must fail BASELINE_CONTRACT_DRIFT: {res_tamper!r}",
+        )
+
+        # 5. Untagged repo committing {"anchor_type": "reported_unverified"} then mutating to "reproduced" -> DRIFT (NOT EXPLORATION)
+        r_untag = base / "at_untagged"
+        _init_git_repo(r_untag)
+        (r_untag / "contract.json").write_text(
+            json.dumps({"anchor_type": "reported_unverified"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        _git(r_untag, "add", ".")
+        _git(r_untag, "commit", "-m", "untagged anchor_type")
+        (r_untag / "contract.json").write_text(
+            json.dumps({"anchor_type": "reproduced"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        res_untag = ba.verify_baseline_anchor(r_untag, run_smoke=False)
+        _expect(
+            not res_untag["ok"] and res_untag["status"] == "BASELINE_CONTRACT_DRIFT",
+            f"Untagged anchor_type mutation must fail BASELINE_CONTRACT_DRIFT (not EXPLORATION): {res_untag!r}",
+        )
+
+
 if __name__ == "__main__":
     result = main()
     if result != 0:
@@ -984,4 +1108,5 @@ if __name__ == "__main__":
     test_timeout_kills_smoke_process_tree()
     test_smoke_import_must_resolve_inside_candidate()
     test_untagged_contract_enforces_protections()
+    test_anchor_type_v33_slim()
     print("ALL BASELINE_ANCHOR V3 REGRESSIONS PASSED!")

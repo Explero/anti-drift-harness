@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -616,6 +617,719 @@ class TestVerifyRunner(unittest.TestCase):
             "WORKTREE_SPRAWL_WARNING" in combined,
             f"Expected WORKTREE_SPRAWL_WARNING in --lint output:\n{_fmt_proc(lint_res)}",
         )
+
+    def _make_dir_link(self, link_path: Path, target_dir: Path) -> None:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
+                capture_output=True,
+                check=False,
+            )
+            _expect(proc.returncode == 0, f"mklink /J failed: {proc.stderr!r}")
+
+            def _cleanup() -> None:
+                if link_path.exists() or os.path.lexists(link_path):
+                    os.rmdir(link_path)
+
+            self.addCleanup(_cleanup)
+        else:
+            os.symlink(target_dir, link_path)
+
+            def _cleanup() -> None:
+                if link_path.is_symlink():
+                    link_path.unlink()
+
+            self.addCleanup(_cleanup)
+
+    def test_12_p0_1_spawn_error_and_red_timeout(self) -> None:
+        work = self.sandbox / "p0_1_spawn"
+        work.mkdir()
+        ok_script = _write_text(work / "ok_script.py", "print('ok')\n")
+        slow_script = _write_text(work / "slow_script.py", "import time\ntime.sleep(10)\n")
+        missing_bin = "nonexistent_v33_probe_binary_xyz987"
+
+        # 1. Nonexistent binary in --red-argv-json -> fails red (rc=1), passed=False, red_exit_code=127, no traceback
+        r_red_miss = work / "receipt_red_miss.json"
+        res_red_miss = _run_runner(
+            "--cwd",
+            str(work),
+            "--output",
+            str(r_red_miss),
+            "--red-argv-json",
+            json.dumps([missing_bin, "--version"]),
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=work,
+        )
+        _expect(res_red_miss.returncode == 1, f"Missing red binary must exit 1:\n{_fmt_proc(res_red_miss)}")
+        _expect("Traceback" not in res_red_miss.stderr, f"Unexpected traceback:\n{_fmt_proc(res_red_miss)}")
+        _expect(r_red_miss.is_file(), f"Missing receipt: {r_red_miss}")
+        d_rm = json.loads(r_red_miss.read_text(encoding="utf-8"))
+        _expect(
+            d_rm.get("passed") is False and d_rm.get("red_exit_code") == 127,
+            f"Expected passed=False & red_exit_code=127, got {d_rm!r}",
+        )
+
+        # 2. Timed-out (124) non-pytest red probe -> fails red (rc=1), passed=False, red_exit_code=124
+        r_red_to = work / "receipt_red_timeout.json"
+        res_red_to = _run_runner(
+            "--cwd",
+            str(work),
+            "--output",
+            str(r_red_to),
+            "--timeout",
+            "1",
+            "--red-argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(slow_script)]),
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=work,
+        )
+        _expect(res_red_to.returncode == 1, f"Timed-out non-pytest red probe must exit 1:\n{_fmt_proc(res_red_to)}")
+        _expect(r_red_to.is_file(), f"Missing receipt: {r_red_to}")
+        d_rt = json.loads(r_red_to.read_text(encoding="utf-8"))
+        _expect(
+            d_rt.get("passed") is False and d_rt.get("red_exit_code") == 124,
+            f"Expected passed=False & red_exit_code=124, got {d_rt!r}",
+        )
+
+        # 3. Nonexistent binary in main run -> rc=127 in receipt, passed=False, no traceback
+        r_main_miss = work / "receipt_main_miss.json"
+        res_main_miss = _run_runner(
+            "--cwd",
+            str(work),
+            "--output",
+            str(r_main_miss),
+            "--argv-json",
+            json.dumps([missing_bin]),
+            cwd=work,
+        )
+        _expect(res_main_miss.returncode == 1, f"Missing main binary must exit 1:\n{_fmt_proc(res_main_miss)}")
+        _expect("Traceback" not in res_main_miss.stderr, f"Unexpected traceback:\n{_fmt_proc(res_main_miss)}")
+        _expect(r_main_miss.is_file(), f"Missing receipt: {r_main_miss}")
+        d_mm = json.loads(r_main_miss.read_text(encoding="utf-8"))
+        _expect(
+            d_mm.get("passed") is False and d_mm.get("exit_code") == 127,
+            f"Expected passed=False & exit_code=127, got {d_mm!r}",
+        )
+
+    def test_13_p1_4_contract_binding_and_reparse_guards(self) -> None:
+        work = self.sandbox / "p1_4_contract"
+        work.mkdir()
+        ok_script = _write_text(work / "ok.py", "print('ok')\n")
+        contract_bytes = b'{\n  "claim_id": "CLM-P14",\n  "locked": true\n}\n'
+        contract_path = work / "contract.json"
+        contract_path.write_bytes(contract_bytes)
+        expected_sha = hashlib.sha256(contract_bytes).hexdigest()
+
+        # 1. Auto-bind contract_sha256 on passing receipt
+        pass_receipt = work / "pass_receipt.json"
+        res_pass = _run_runner(
+            "--cwd",
+            str(work),
+            "--output",
+            str(pass_receipt),
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=work,
+        )
+        _expect(res_pass.returncode == 0 and pass_receipt.is_file(), f"Pass run failed:\n{_fmt_proc(res_pass)}")
+        pass_data = json.loads(pass_receipt.read_text(encoding="utf-8"))
+        _expect(
+            pass_data.get("contract_sha256") == expected_sha,
+            f"Expected auto-bound contract_sha256={expected_sha}, got {pass_data!r}",
+        )
+
+        # 2. Auto-bind contract_sha256 on red-fail receipt too
+        red_receipt = work / "red_fail_receipt.json"
+        res_red = _run_runner(
+            "--cwd",
+            str(work),
+            "--output",
+            str(red_receipt),
+            "--red-argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=work,
+        )
+        _expect(res_red.returncode == 1 and red_receipt.is_file(), f"Red-fail run failed:\n{_fmt_proc(res_red)}")
+        red_data = json.loads(red_receipt.read_text(encoding="utf-8"))
+        _expect(
+            red_data.get("passed") is False and red_data.get("contract_sha256") == expected_sha,
+            f"Red-fail receipt must also auto-bind contract_sha256: {red_data!r}",
+        )
+
+        # 3. --verify-receipt --bind-contract & case-insensitive --expected-contract-sha match/mismatch
+        v_bind = _run_runner("--cwd", str(work), "--verify-receipt", str(pass_receipt), "--bind-contract", cwd=work)
+        _expect(v_bind.returncode == 0, f"--verify-receipt --bind-contract must pass:\n{_fmt_proc(v_bind)}")
+
+        v_upper = _run_runner(
+            "--verify-receipt",
+            str(pass_receipt),
+            "--expected-contract-sha",
+            expected_sha.upper(),
+            cwd=work,
+        )
+        _expect(v_upper.returncode == 0, f"Case-insensitive --expected-contract-sha must pass:\n{_fmt_proc(v_upper)}")
+
+        v_wrong = _run_runner(
+            "--verify-receipt",
+            str(pass_receipt),
+            "--expected-contract-sha",
+            "0" * 64,
+            cwd=work,
+        )
+        _expect(v_wrong.returncode != 0, f"Mismatched --expected-contract-sha must fail:\n{_fmt_proc(v_wrong)}")
+
+        # Mutating contract.json makes --verify-receipt --bind-contract fail
+        contract_path.write_bytes(b'{"claim_id": "MUTATED"}\n')
+        v_drift = _run_runner("--cwd", str(work), "--verify-receipt", str(pass_receipt), "--bind-contract", cwd=work)
+        _expect(v_drift.returncode != 0, f"Drifted contract.json must fail --bind-contract:\n{_fmt_proc(v_drift)}")
+        contract_path.write_bytes(contract_bytes)
+
+        # 4. --bind-contract fails closed (exit 2) when contract.json is missing
+        no_contract = self.sandbox / "no_contract_dir"
+        no_contract.mkdir()
+        r_miss_c = no_contract / "r.json"
+        res_mc = _run_runner(
+            "--cwd",
+            str(no_contract),
+            "--output",
+            str(r_miss_c),
+            "--bind-contract",
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=no_contract,
+        )
+        _expect(res_mc.returncode == 2, f"--bind-contract without contract.json must exit 2:\n{_fmt_proc(res_mc)}")
+        _assert_no_passing_receipt(r_miss_c, "missing contract --bind-contract")
+
+        v_mc = _run_runner(
+            "--cwd",
+            str(no_contract),
+            "--verify-receipt",
+            str(pass_receipt),
+            "--bind-contract",
+            cwd=no_contract,
+        )
+        _expect(v_mc.returncode == 2, f"--verify-receipt --bind-contract missing contract must exit 2:\n{_fmt_proc(v_mc)}")
+
+        # 5. Directory or junction/symlink on contract.json or --output fails closed
+        ext_target = self.sandbox / "ext_reparse_target"
+        ext_target.mkdir()
+        _write_text(ext_target / "contract.json", '{"claim_id": "EXT"}\n')
+
+        # 5a. contract.json is a directory
+        dir_c_work = self.sandbox / "contract_is_dir"
+        (dir_c_work / "contract.json").mkdir(parents=True)
+        res_cdir = _run_runner(
+            "--cwd",
+            str(dir_c_work),
+            "--output",
+            str(dir_c_work / "out.json"),
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=dir_c_work,
+        )
+        _expect(res_cdir.returncode == 2, f"Directory contract.json must fail closed (exit 2):\n{_fmt_proc(res_cdir)}")
+        _assert_no_passing_receipt(dir_c_work / "out.json", "dir contract.json")
+
+        # 5b. contract.json is a junction/symlink (and parent segment junction via --contract)
+        junc_c_work = self.sandbox / "contract_is_junc"
+        junc_c_work.mkdir()
+        self._make_dir_link(junc_c_work / "contract.json", ext_target)
+        res_cj = _run_runner(
+            "--cwd",
+            str(junc_c_work),
+            "--output",
+            str(junc_c_work / "out.json"),
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=junc_c_work,
+        )
+        _expect(res_cj.returncode == 2, f"Junction contract.json must fail closed (exit 2):\n{_fmt_proc(res_cj)}")
+        _assert_no_passing_receipt(junc_c_work / "out.json", "junction contract.json")
+
+        junc_parent_work = self.sandbox / "junc_parent_work"
+        junc_parent_work.mkdir()
+        self._make_dir_link(junc_parent_work / "junc", ext_target)
+        res_cpj = _run_runner(
+            "--cwd",
+            str(junc_parent_work),
+            "--contract",
+            str(junc_parent_work / "junc" / "contract.json"),
+            "--output",
+            str(junc_parent_work / "out.json"),
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=junc_parent_work,
+        )
+        _expect(res_cpj.returncode == 2, f"Parent-junction --contract must fail closed (exit 2):\n{_fmt_proc(res_cpj)}")
+
+        # 5c. --output is a directory or passes through a junction/symlink
+        out_dir = junc_parent_work / "existing_out_dir"
+        out_dir.mkdir()
+        res_odir = _run_runner(
+            "--cwd",
+            str(junc_parent_work),
+            "--output",
+            str(out_dir),
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=junc_parent_work,
+        )
+        _expect(res_odir.returncode == 2, f"Directory --output must fail closed (exit 2):\n{_fmt_proc(res_odir)}")
+
+        res_oj = _run_runner(
+            "--cwd",
+            str(junc_parent_work),
+            "--output",
+            str(junc_parent_work / "junc" / "escaped_receipt.json"),
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", str(ok_script)]),
+            cwd=junc_parent_work,
+        )
+        _expect(res_oj.returncode == 2, f"Junction --output must fail closed (exit 2):\n{_fmt_proc(res_oj)}")
+        _expect(not (ext_target / "escaped_receipt.json").exists(), "Junction --output MUST NOT write outside target")
+
+    def test_14_p1_3_p2_3_verify_blocked_runtime(self) -> None:
+        work = self.sandbox / "p1_3_blocked"
+        work.mkdir()
+        _write_text(
+            work / "repro_fail.py",
+            "import sys\nsys.stderr.write('MISSING_API_TOKEN_DETAIL_42\\n')\nraise SystemExit(3)\n",
+        )
+        _write_text(work / "repro_ok.py", "print('unexpectedly passed')\n")
+        _write_text(work / "repro_slow.py", "import time\ntime.sleep(10)\n")
+        _write_text(
+            work / "test_unit_blocked.py",
+            (
+                "import unittest\n\n"
+                "class TestDep(unittest.TestCase):\n"
+                "    def test_missing_truth(self) -> None:\n"
+                "        raise AssertionError('missing fixture')\n"
+            ),
+        )
+        _write_text(
+            work / "test_pytest_fail.py",
+            "def test_blocked_case() -> None:\n    raise AssertionError('blocked pytest fail')\n",
+        )
+        _write_text(work / "test_pytest_empty.py", "# zero tests here\n")
+
+        def _write_blocked(name: str, payload: dict[str, object]) -> Path:
+            p = work / name
+            _write_text(p, json.dumps(payload, indent=2) + "\n")
+            return p
+
+        def _base_blocked(repro_argv: list[str], **extra: object) -> dict[str, object]:
+            doc: dict[str, object] = {
+                "schema": "blocked_v1",
+                "reason_code": "MISSING_TRUTH",
+                "missing_object": "dataset/labels.parquet",
+                "owner": "data-team",
+                "unblock_condition": "Provide signed labels.parquet manifest",
+                "repro_argv": repro_argv,
+            }
+            doc.update(extra)
+            return doc
+
+        # Positive 1: valid .py repro script -> exit 0, prints reason_code, exit_code, and stderr excerpt
+        b_py = _write_blocked(
+            "blocked_py.json",
+            _base_blocked([sys.executable, "-B", "-O", "repro_fail.py"], expected_exit_codes=[3]),
+        )
+        res_py = _run_runner("--cwd", str(work), "--verify-blocked", str(b_py), cwd=work)
+        _expect(res_py.returncode == 0, f"Valid .py --verify-blocked must exit 0:\n{_fmt_proc(res_py)}")
+        out_py = res_py.stdout + "\n" + res_py.stderr
+        _expect(
+            "MISSING_TRUTH" in out_py and "3" in out_py and "MISSING_API_TOKEN_DETAIL_42" in out_py,
+            f"--verify-blocked must print reason_code, exit_code, and stderr excerpt:\n{_fmt_proc(res_py)}",
+        )
+
+        # Positive 2: valid python -m unittest repro (confirms stdlib -m is NOT blocked!)
+        b_unit = _write_blocked(
+            "blocked_unittest.json",
+            _base_blocked([sys.executable, "-B", "-O", "-m", "unittest", "test_unit_blocked"]),
+        )
+        res_unit = _run_runner("--cwd", str(work), "--verify-blocked", str(b_unit), cwd=work)
+        _expect(res_unit.returncode == 0, f"Valid python -m unittest --verify-blocked must exit 0:\n{_fmt_proc(res_unit)}")
+
+        # Positive 3: valid pytest failing test (collected >= 1, rc == 1) -> exit 0
+        b_pt = _write_blocked(
+            "blocked_pytest.json",
+            _base_blocked(_pytest_argv("test_pytest_fail.py")),
+        )
+        res_pt = _run_runner("--cwd", str(work), "--verify-blocked", str(b_pt), cwd=work)
+        _expect(res_pt.returncode == 0, f"Valid failing pytest --verify-blocked must exit 0:\n{_fmt_proc(res_pt)}")
+
+        # Negative cases
+        neg_specs: list[tuple[str, dict[str, object], str, float]] = [
+            (
+                "exit_0_not_reproduced",
+                _base_blocked([sys.executable, "-B", "-O", "repro_ok.py"]),
+                "BLOCKED_NOT_REPRODUCED",
+                30.0,
+            ),
+            (
+                "invalid_reason_code",
+                _base_blocked([sys.executable, "-B", "-O", "repro_fail.py"], reason_code="BOGUS_REASON"),
+                "",
+                30.0,
+            ),
+            (
+                "unknown_json_key",
+                _base_blocked([sys.executable, "-B", "-O", "repro_fail.py"], unknown_extra_key="nope"),
+                "",
+                30.0,
+            ),
+            (
+                "nonexistent_executable",
+                _base_blocked(["nonexistent_blocked_exe_xyz123"]),
+                "BLOCKED_REPRO_UNEXECUTABLE",
+                30.0,
+            ),
+            (
+                "missing_py_script_expected_2",
+                _base_blocked([sys.executable, "-B", "does_not_exist.py"], expected_exit_codes=[2]),
+                "BLOCKED_REPRO_UNEXECUTABLE",
+                30.0,
+            ),
+            (
+                "stdin_dash_script",
+                _base_blocked(["python", "-B", "-"]),
+                "BLOCKED_REPRO_UNEXECUTABLE",
+                30.0,
+            ),
+            (
+                "pytest_nonexistent_file",
+                _base_blocked(_pytest_argv("no_such_test_file.py")),
+                "BLOCKED_REPRO_UNEXECUTABLE",
+                30.0,
+            ),
+            (
+                "pytest_zero_collected",
+                _base_blocked(_pytest_argv("test_pytest_empty.py")),
+                "BLOCKED_REPRO_UNEXECUTABLE",
+                30.0,
+            ),
+            (
+                "timeout_124",
+                _base_blocked([sys.executable, "-B", "-O", "repro_slow.py"]),
+                "BLOCKED_REPRO_TIMEOUT",
+                1.0,
+            ),
+            (
+                "expected_exit_codes_contains_124",
+                _base_blocked([sys.executable, "-B", "-O", "repro_fail.py"], expected_exit_codes=[3, 124]),
+                "",
+                30.0,
+            ),
+            (
+                "expected_exit_codes_mismatch",
+                _base_blocked([sys.executable, "-B", "-O", "repro_fail.py"], expected_exit_codes=[2]),
+                "BLOCKED_EXIT_MISMATCH",
+                30.0,
+            ),
+            (
+                "repro_cwd_traversal",
+                _base_blocked([sys.executable, "-B", "-O", "repro_fail.py"], repro_cwd="../outside"),
+                "",
+                30.0,
+            ),
+        ]
+        for label, payload, expected_code, timeout_s in neg_specs:
+            with self.subTest(blocked_neg=label):
+                bp = _write_blocked(f"neg_{label}.json", payload)
+                cli_args = ["--cwd", str(work), "--verify-blocked", str(bp)]
+                if timeout_s != 30.0:
+                    cli_args.extend(["--timeout", str(timeout_s)])
+                res = _run_runner(*cli_args, cwd=work)
+                _expect(res.returncode != 0, f"{label} MUST fail non-zero:\n{_fmt_proc(res)}")
+                if expected_code:
+                    _expect(
+                        expected_code in (res.stdout + "\n" + res.stderr),
+                        f"{label} MUST report {expected_code}:\n{_fmt_proc(res)}",
+                    )
+
+        # Junction/symlink negative tests on BLOCKED.json, repro_cwd, and script path
+        ext_dir = self.sandbox / "ext_blocked_target"
+        ext_dir.mkdir()
+        _write_text(ext_dir / "ext_repro.py", "raise SystemExit(3)\n")
+        _write_text(
+            ext_dir / "ext_blocked.json",
+            json.dumps(_base_blocked([sys.executable, "-B", "-O", "ext_repro.py"])) + "\n",
+        )
+        self._make_dir_link(work / "junc_blocked", ext_dir)
+
+        res_j_file = _run_runner(
+            "--cwd", str(work), "--verify-blocked", str(work / "junc_blocked" / "ext_blocked.json"), cwd=work
+        )
+        _expect(res_j_file.returncode != 0, f"Junction BLOCKED.json must fail:\n{_fmt_proc(res_j_file)}")
+
+        b_j_cwd = _write_blocked(
+            "neg_junc_cwd.json",
+            _base_blocked([sys.executable, "-B", "-O", "ext_repro.py"], repro_cwd="junc_blocked"),
+        )
+        res_j_cwd = _run_runner("--cwd", str(work), "--verify-blocked", str(b_j_cwd), cwd=work)
+        _expect(res_j_cwd.returncode != 0, f"Junction repro_cwd must fail:\n{_fmt_proc(res_j_cwd)}")
+
+        b_j_script = _write_blocked(
+            "neg_junc_script.json",
+            _base_blocked([sys.executable, "-B", "-O", "junc_blocked/ext_repro.py"]),
+        )
+        res_j_script = _run_runner("--cwd", str(work), "--verify-blocked", str(b_j_script), cwd=work)
+        _expect(res_j_script.returncode != 0, f"Junction script path must fail:\n{_fmt_proc(res_j_script)}")
+
+        # Invalid CLI combos -> exit 2
+        invalid_combos: list[tuple[str, list[str]]] = [
+            ("blocked_plus_argv", ["--verify-blocked", str(b_py), "--argv-json", json.dumps([sys.executable, "repro_ok.py"])]),
+            ("blocked_plus_receipt", ["--verify-blocked", str(b_py), "--verify-receipt", str(b_py)]),
+            ("blocked_plus_bind", ["--verify-blocked", str(b_py), "--bind-contract"]),
+            ("blocked_plus_clean", ["--verify-blocked", str(b_py), "--require-clean"]),
+            ("receipt_plus_argv", ["--verify-receipt", str(b_py), "--argv-json", json.dumps([sys.executable, "repro_ok.py"])]),
+            (
+                "receipt_bind_and_expected_sha",
+                ["--verify-receipt", str(b_py), "--bind-contract", "--expected-contract-sha", "a" * 64],
+            ),
+            ("main_plus_check_files", ["--check-files", "--argv-json", json.dumps([sys.executable, "repro_ok.py"])]),
+            (
+                "main_plus_expected_sha",
+                ["--expected-contract-sha", "a" * 64, "--argv-json", json.dumps([sys.executable, "repro_ok.py"])],
+            ),
+            ("timeout_nan", ["--timeout", "nan", "--argv-json", json.dumps([sys.executable, "repro_ok.py"])]),
+        ]
+        for label, cli_args in invalid_combos:
+            with self.subTest(invalid_cli=label):
+                res = _run_runner(*cli_args, cwd=work)
+                _expect(res.returncode == 2, f"Invalid CLI combo {label} must exit 2:\n{_fmt_proc(res)}")
+
+    def test_15_p1_1_opt_in_two_phase_provenance(self) -> None:
+        repo = self.sandbox / "p1_1_prov_repo"
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        in_path = _write_text(repo / "data" / "input.txt", "sample-input-payload\n")
+        _write_text(
+            repo / "job_clean.py",
+            (
+                "from pathlib import Path\n"
+                "src = Path('data/input.txt').read_bytes()\n"
+                "out = Path('out/result.txt')\n"
+                "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                "out.write_bytes(b'RES:' + src)\n"
+            ),
+        )
+        _write_text(
+            repo / "job_mutate_input.py",
+            (
+                "from pathlib import Path\n"
+                "Path('data/input.txt').write_text('TAMPERED\\n', encoding='utf-8')\n"
+                "out = Path('out/result.txt')\n"
+                "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                "out.write_text('done\\n', encoding='utf-8')\n"
+            ),
+        )
+        _write_text(
+            repo / "job_extra_file.py",
+            (
+                "from pathlib import Path\n"
+                "out = Path('out/result.txt')\n"
+                "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                "out.write_text('done\\n', encoding='utf-8')\n"
+                "Path('out/undeclared_side_effect.txt').write_text('sneaky\\n', encoding='utf-8')\n"
+            ),
+        )
+        _write_text(repo / "job_noop.py", "print('noop')\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "clean provenance fixture")
+
+        # 1. Clean happy path with --require-clean --input --artifact + --verify-receipt --check-files
+        receipt = repo / "logs" / "VERIFY_RECEIPT.json"
+        res_ok = _run_runner(
+            "--cwd",
+            str(repo),
+            "--output",
+            str(receipt),
+            "--require-clean",
+            "--input",
+            "data/input.txt",
+            "--artifact",
+            "out/result.txt",
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", "job_clean.py"]),
+            cwd=repo,
+        )
+        _expect(res_ok.returncode == 0 and receipt.is_file(), f"Clean provenance run failed:\n{_fmt_proc(res_ok)}")
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        out_path = repo / "out" / "result.txt"
+        _expect(data.get("passed") is True and data.get("git_clean") is True, f"Expected git_clean=True: {data!r}")
+        _expect(
+            data.get("inputs") == {"data/input.txt": hashlib.sha256(in_path.read_bytes()).hexdigest()},
+            f"Unexpected inputs digest map: {data.get('inputs')!r}",
+        )
+        _expect(
+            data.get("artifacts") == {"out/result.txt": hashlib.sha256(out_path.read_bytes()).hexdigest()},
+            f"Unexpected artifacts digest map: {data.get('artifacts')!r}",
+        )
+
+        v_ok = _run_runner("--cwd", str(repo), "--verify-receipt", str(receipt), "--check-files", cwd=repo)
+        _expect(v_ok.returncode == 0, f"--verify-receipt --check-files must pass:\n{_fmt_proc(v_ok)}")
+
+        # 2. 1-byte modification of recorded artifact or input fails --verify-receipt --check-files
+        orig_out = out_path.read_bytes()
+        out_path.write_bytes(orig_out[:-1] + b"X")
+        v_bad_art = _run_runner("--cwd", str(repo), "--verify-receipt", str(receipt), "--check-files", cwd=repo)
+        _expect(v_bad_art.returncode != 0, f"1-byte artifact edit must fail --check-files:\n{_fmt_proc(v_bad_art)}")
+        out_path.write_bytes(orig_out)
+
+        orig_in = in_path.read_bytes()
+        in_path.write_bytes(orig_in[:-1] + b"Y")
+        v_bad_in = _run_runner("--cwd", str(repo), "--verify-receipt", str(receipt), "--check-files", cwd=repo)
+        _expect(v_bad_in.returncode != 0, f"1-byte input edit must fail --check-files:\n{_fmt_proc(v_bad_in)}")
+        in_path.write_bytes(orig_in)
+
+        # Clean up generated files so repo is clean again
+        shutil.rmtree(repo / "out")
+        shutil.rmtree(repo / "logs")
+
+        # 3. Dirty pre-run tree fails closed
+        stray = _write_text(repo / "stray_dirty.txt", "dirty\n")
+        r_dirty = repo / "logs" / "r_dirty.json"
+        res_dirty = _run_runner(
+            "--cwd",
+            str(repo),
+            "--output",
+            str(r_dirty),
+            "--require-clean",
+            "--input",
+            "data/input.txt",
+            "--artifact",
+            "out/result.txt",
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", "job_clean.py"]),
+            cwd=repo,
+        )
+        _expect(res_dirty.returncode == 1, f"Dirty pre-run tree must fail (exit 1):\n{_fmt_proc(res_dirty)}")
+        _assert_no_passing_receipt(r_dirty, "dirty pre-run tree")
+        stray.unlink()
+        if (repo / "out").exists():
+            shutil.rmtree(repo / "out")
+
+        # 4. Mutated --input during run fails
+        r_mut = repo / "logs" / "r_mut.json"
+        res_mut = _run_runner(
+            "--cwd",
+            str(repo),
+            "--output",
+            str(r_mut),
+            "--require-clean",
+            "--input",
+            "data/input.txt",
+            "--artifact",
+            "out/result.txt",
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", "job_mutate_input.py"]),
+            cwd=repo,
+        )
+        _expect(res_mut.returncode == 1, f"Mutated --input during run must fail:\n{_fmt_proc(res_mut)}")
+        _assert_no_passing_receipt(r_mut, "mutated input")
+        in_path.write_bytes(orig_in)
+        if (repo / "out").exists():
+            shutil.rmtree(repo / "out")
+        if (repo / "logs").exists():
+            shutil.rmtree(repo / "logs")
+
+        # 5. Undeclared extra untracked file created during run fails
+        r_extra = repo / "logs" / "r_extra.json"
+        res_extra = _run_runner(
+            "--cwd",
+            str(repo),
+            "--output",
+            str(r_extra),
+            "--require-clean",
+            "--input",
+            "data/input.txt",
+            "--artifact",
+            "out/result.txt",
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", "job_extra_file.py"]),
+            cwd=repo,
+        )
+        _expect(res_extra.returncode == 1, f"Undeclared untracked file must fail --require-clean:\n{_fmt_proc(res_extra)}")
+        _assert_no_passing_receipt(r_extra, "undeclared extra file")
+        if r_extra.is_file():
+            d_ex = json.loads(r_extra.read_text(encoding="utf-8"))
+            _expect(d_ex.get("git_clean") is False, f"Expected git_clean=False on extra file, got {d_ex!r}")
+        if (repo / "out").exists():
+            shutil.rmtree(repo / "out")
+        if (repo / "logs").exists():
+            shutil.rmtree(repo / "logs")
+
+        # 6. Missing --artifact fails
+        r_noart = repo / "logs" / "r_noart.json"
+        res_noart = _run_runner(
+            "--cwd",
+            str(repo),
+            "--output",
+            str(r_noart),
+            "--require-clean",
+            "--input",
+            "data/input.txt",
+            "--artifact",
+            "out/missing_artifact.txt",
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", "job_noop.py"]),
+            cwd=repo,
+        )
+        _expect(res_noart.returncode == 1, f"Missing --artifact must fail:\n{_fmt_proc(res_noart)}")
+        _assert_no_passing_receipt(r_noart, "missing artifact")
+        if (repo / "logs").exists():
+            shutil.rmtree(repo / "logs")
+
+        # 7. --require-clean in non-git dir exits 2
+        nongit = self.sandbox / "nongit_prov"
+        nongit.mkdir()
+        _write_text(nongit / "noop.py", "print('ok')\n")
+        res_ng = _run_runner(
+            "--cwd",
+            str(nongit),
+            "--output",
+            str(nongit / "r.json"),
+            "--require-clean",
+            "--argv-json",
+            json.dumps([sys.executable, "-B", "-O", "noop.py"]),
+            cwd=nongit,
+        )
+        _expect(res_ng.returncode == 2, f"--require-clean in non-git dir must exit 2:\n{_fmt_proc(res_ng)}")
+
+        # 8. --input / --artifact path escape or junction/symlink fails closed (exit 2)
+        ext_prov = self.sandbox / "ext_prov_dir"
+        ext_prov.mkdir()
+        _write_text(ext_prov / "ext_in.txt", "ext\n")
+        self._make_dir_link(repo / "junc_prov", ext_prov)
+
+        for label, bad_flag, bad_val in (
+            ("input_escape", "--input", "../outside.txt"),
+            ("artifact_escape", "--artifact", "../outside_art.txt"),
+            ("input_junction", "--input", "junc_prov/ext_in.txt"),
+            ("artifact_junction", "--artifact", "junc_prov/ext_out.txt"),
+        ):
+            with self.subTest(prov_path_guard=label):
+                r_badp = repo / "logs" / f"r_{label}.json"
+                res_bp = _run_runner(
+                    "--cwd",
+                    str(repo),
+                    "--output",
+                    str(r_badp),
+                    bad_flag,
+                    bad_val,
+                    "--argv-json",
+                    json.dumps([sys.executable, "-B", "-O", "job_noop.py"]),
+                    cwd=repo,
+                )
+                _expect(res_bp.returncode == 2, f"{label} must fail closed (exit 2):\n{_fmt_proc(res_bp)}")
+                _assert_no_passing_receipt(r_badp, label)
 
 
 if __name__ == "__main__":
