@@ -295,22 +295,29 @@ def _is_link_or_reparse(path: Path) -> bool:
 
 
 def _has_link_or_reparse(path: Path, base: Path | None = None) -> bool:
-    raw = path if path.is_absolute() else ((base or Path.cwd()) / path)
+    raw = path if path.is_absolute() else (Path.cwd() / path)
     raw_parts = raw.parts
     norm = (lambda ps: tuple(p.casefold() for p in ps)) if os.name == "nt" else (lambda ps: ps)
     cur: Path = Path(raw.anchor) if raw.anchor else Path(".")
     start = 1 if raw.anchor else 0
-    for root_cand in (([Path(os.path.abspath(base))] if base is not None else []) + [Path(tempfile.gettempdir())]):
+    temp_roots = (Path(tempfile.gettempdir()), Path(tempfile.gettempdir()).resolve())
+    base_abs = Path(os.path.abspath(base)) if base is not None else None
+    cwd_abs = Path(os.path.abspath(Path.cwd()))
+    checked_roots = {r for r in (base_abs, cwd_abs) if r is not None}
+    for root_cand in (*temp_roots, *(r for r in (base_abs, cwd_abs) if r is not None)):
         rp = root_cand.parts
         if len(raw_parts) >= len(rp) and norm(raw_parts[: len(rp)]) == norm(rp):
             cur, start = Path(*raw_parts[: len(rp)]), len(rp)
-            if base is not None and root_cand == Path(os.path.abspath(base)) and _is_link_or_reparse(cur):
+            if root_cand in checked_roots and _is_link_or_reparse(cur):
                 return True
             break
+    posix_os_links = {"/var", "/tmp", "/etc", "/bin", "/sbin", "/lib", "/lib64"}
     for part in raw_parts[start:]:
         if part == ".":
             continue
         cur = cur.parent if part == ".." else (cur / part)
+        if os.name != "nt" and str(cur) in posix_os_links:
+            continue
         if _is_link_or_reparse(cur):
             return True
     return False
