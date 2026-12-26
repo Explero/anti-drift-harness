@@ -22,6 +22,8 @@
      python -B -O "<SKILLS_DIR>/handoff/scripts/extract_handoff_state.py" --projects-root "<PROJECTS_ROOT>" --init <project_slug> --gpu01-info "<branch>@<sha> dirty=no"
      ```
    - In the remote experiment workspace, run `expkit init-project` to scaffold the `contract.json` template (`claim_id`, `core_e2e_goal`, `domain_redlines`, `min_clusters`, `alpha`, `passes: false`), `locked/`, and Git hooks.
+   - `--init` commits the local scaffold on `main`, installs a safe `.gitignore` if absent, and switches to `dev/workspace`. Version experiments in the remote experiment Git repo.
+   - Keep raw data, checkpoints and sealed hold-outs outside Git on both sites. On POSIX, seal frozen data directories with `chmod 0555 <dir>` and files with `chmod 0444 <file>`. Commit `DATASET_CARD.md`, `data.sha256` and `split_manifest.json`. Generate `data.sha256` with `sha256sum <file>` and verify using `sha256sum -c data.sha256` from the recorded data root.
    - On an S3 route pivot, bump `plan_version` and pass `--lint`.
 2. **Lock the Two-Layer Plan**: Write pre-registration, hard anchors, and If-Then stop gates into the `<= 80`-line Master Plan (`plan_schema: 2`) in English. At S0 author ONLY `Phase_0_Contract.md`; author Phase 1+ one card at a time only after inspecting prior completion receipts (`VERIFY_RECEIPT.json`) and real error slices.
 3. **Empirical Dispute Resolution**: Never argue implementation disagreements in prose for `> 1` round — run a 5-minute comparison on a real 32-sample slice to decide.

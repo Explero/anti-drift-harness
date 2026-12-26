@@ -193,7 +193,7 @@ class TestTwoLayerPlan(unittest.TestCase):
         anchor_text = master.split(constitution, 1)[1].split(gates, 1)[0]
         bullets = re.findall(r"(?m)^[-*+][ \t]+(\S[^\n]*)$", anchor_text)
         placeholders = re.compile(
-            r"^(?:todo\b|tbd\b|none\b|n/a\b|待定|待填|待拍板|无|人工确认|<[^>]+>|\?|\.\.\.)", re.IGNORECASE,
+            r"^(?:todo\b|tbd\b|none\b|n/a\b|\u5f85\u5b9a|\u5f85\u586b|\u5f85\u62cd\u677f|\u65e0|\u4eba\u5de5\u786e\u8ba4|<[^>]+>|\?|\.\.\.)", re.IGNORECASE,
         )
         substantive = [bullet for bullet in bullets if not placeholders.match(bullet.strip())]
         require(len(substantive) >= 3, f"--init requires three substantive anchor bullets, got {bullets!r}")
@@ -229,6 +229,8 @@ class TestTwoLayerPlan(unittest.TestCase):
                 "Promotion must start from the generated DRAFT card")
         put(root, "verify_phase.py", VERIFY_SCRIPT)
         put(root, f"phases/{P0}", phase_card())
+        git(root, "add", "--", "verify_phase.py", f"phases/{P0}")
+        git(root, "commit", "-m", "Promote Phase 0")
         refresh(root)
         for flag in ("--lint", "--boot"):
             stdout = cli_ok(root, flag).replace("\\", "/")
@@ -355,7 +357,7 @@ class TestTwoLayerPlan(unittest.TestCase):
         malformed = {
             "quoted": 'plan_schema: "2"\n',
             "spaced colon": "plan_schema : 2\n",
-            "fullwidth colon": "plan_schema：2\n",
+            "fullwidth colon": "plan_schema\uff1a2\n",
             "duplicate": "plan_schema: 2\nplan_schema: 2\n",
             "wrong value": "plan_schema: 1\n",
             "after H2": "",
@@ -526,7 +528,7 @@ class TestTwoLayerPlan(unittest.TestCase):
                 cli_rejects(root, "--lint", SECTIONS_ERROR)
 
     def test_20_reject_placeholder_section_bodies(self) -> None:
-        for body in ("", "- TODO: fill", "TBD.", "<!-- fill me -->", "人工确认", "<insert here>"):
+        for body in ("", "- TODO: fill", "TBD.", "<!-- fill me -->", "\u4eba\u5de5\u786e\u8ba4", "<insert here>"):
             with self.subTest(body=body):
                 root = self.live_project()
                 card = phase_card().replace("Record each checked input ID in the phase log.", body)

@@ -46,6 +46,9 @@ All components are modular. Install only the layers you need.
      ```
    - `--init <project_slug>` enforces a strict ASCII slug (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, rejecting spaces, CJK, traversal, and Windows reserved names `CON`/`PRN`/`AUX`/`NUL`/`COM1`..`9`/`LPT1`..`9`) before touching disk.
    - All newly scaffolded plans, phase contracts, rules, skills, and handoff batons are **100% English** (`(one-shot baton, <=50 lines)`, `- none`) while coordinators communicate with humans in plain ELI5 user language. Existing in-flight legacy Chinese batons continue passing `--lint` and `--boot` untouched, and cleanly upgrade to the canonical English header on `--write-auto` while preserving tail bytes bit-for-bit.
+   - In v3.3.3, `--init` starts new workspaces with an initial commit on `main`, a safe `.gitignore` if absent, and `PROGRESS.md`, then checks out `dev/workspace`. Use `--no-git` only with `--init` to opt out. Existing repositories keep their branches and history. Schema-2 workspaces outside Git receive `LOCAL_WORKSPACE_NOT_GIT_WARNING` during lint and boot.
+   - Version local coordination and the remote experiment repo separately. Keep raw data, checkpoints and sealed hold-outs outside Git and track `DATASET_CARD.md`, `data.sha256` and `split_manifest.json`. Lint and boot reject circular `## Claims` and verify local `VERIFY_RECEIPT*.json` citations. ML R3 requires the opening Plan-to-Code Parity Table and full production source inspection.
+   - Verify the updated harness with `python -B -O -m pytest -p no:cacheprovider -q local-guard/hooks/tests skills/gemini/handoff/tests skills/gemini/pin/tests skills/codex/project-handoff/tests`.
 5. Optional: set `PIN_BOARD_DIR` if you want `/pin` boards stored in a central notes folder instead of `./ideas`:
    ```bash
    export PIN_BOARD_DIR="/path/to/your/notes/ideas"

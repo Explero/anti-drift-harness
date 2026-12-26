@@ -42,6 +42,18 @@ split|scaler|fit\(|mask|reduction|\.mean\(|\.sum\(|denom|fillna|default=|\.get\(
   5. **Zero-Leakage Splits & Failing Negative Fixtures**: Verify `0` overlap across `Train / Val / Test` on full InChIKey, 14-char connectivity block (blocking stereoisomer leakage), and Bemis-Murcko scaffolds; run `locked/tests/` negative lie fixtures and confirm they fail red.
 
 ### R3 — Deep Learning Model, Training & Evaluation Code (Hard Gate Unlocking `expkit launch --stage confirmatory`)
+- **Diff-Only R3 Audits Forbidden**. Inspect full production source against `01_*_Master_Plan.md` and the active `phases/` contract. Diffs and verbal summaries alone are insufficient.
+- **Mandatory Opening Plan-to-Code Parity Table**. Start every R3 report with this table. An unverified row or mismatch is a blocking `P0 FAIL`.
+
+| Spec Item | Master Plan / Phase Contract Requirement | Production Source (file:line) | Measured Runtime Value | Parity Verdict |
+| --- | --- | --- | --- | --- |
+| Backbone architecture and measured parameter count | | | | |
+| Timestep, noise and sampling schedule (explicit single-pass inference or LR schedule for non-generative predictors) | | | | |
+| Loss terms, masking and denominator | | | | |
+| Input features, physical units and scaler provenance | | | | |
+| Baseline and control arms parity | | | | |
+| Inference and post-processing steps | | | | |
+
 - **Mandatory Line-by-Line Tensor & Loop Audit** (`modules/mod_*.py`, `src/` models / losses / eval):
   1. **Live Submodule Wiring & Gradient Flow**: Every layer defined in `__init__` participates in `forward`, with zero dead branches, accidental overwrites, or stray `.detach()`.
   2. **Padding / Attention Mask Polarity & Normalization**: `key_padding_mask` / `attn_mask` propagates through every message-passing and attention layer; pooling divides by true valid atom/node counts (forbid `.mean(dim=1)` over zero-padded tensors; verify `True=keep` vs `True=mask` polarity).

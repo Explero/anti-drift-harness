@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -25,16 +26,16 @@ PHASE_CARD_HARD_MAX_LINES = 200
 PHASE_CARD_HARD_MAX_BYTES = 32768
 WORKTREE_WARN_THRESHOLD = 6
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
-SCHEMA_MARKER_RE = re.compile(r"\bplan[_-]?schema\b\s*[:：]", re.IGNORECASE)
+SCHEMA_MARKER_RE = re.compile(r"\bplan[_-]?schema\b\s*[:\uff1a]", re.IGNORECASE)
 MASTER_PLAN_NAME_RE = re.compile(r"01_.*_master_plan\.md", re.IGNORECASE)
 METADATA_RE = re.compile(
-    r"^[ \t]*(plan_schema|plan_version|status|parent_plan|verify_exit_code|verify_evidence)[ \t]*[:：]",
+    r"^[ \t]*(plan_schema|plan_version|status|parent_plan|verify_exit_code|verify_evidence)[ \t]*[:\uff1a]",
     re.IGNORECASE,
 )
 HEADER_RE = re.compile(
     r"^# HANDOFF · ([^·]+) · mode=(NORMAL|STUCK) · plan=v(\d+\.\d+)"
     r"(?: · anchor=pass@(?P<anchor_sha>[0-9a-f]{4,40}))?"
-    r"(?: \(one-shot baton, <=(?P<cap_en>\d+) lines\)|（一次性接力棒，≤(?P<cap_zh>\d+) 行）)$"
+    r"(?: \(one-shot baton, <=(?P<cap_en>\d+) lines\)|\uff08\u4e00\u6b21\u6027\u63a5\u529b\u68d2\uff0c≤(?P<cap_zh>\d+) \u884c\uff09)$"
 )
 PROJECT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 WINDOWS_RESERVED_SLUGS = frozenset(
@@ -52,17 +53,25 @@ GPU01_INFO_RE = re.compile(
 OPINION_WORDS_RE = re.compile(
     r"(\bprobably\b|\blikely\b|\bseems\b|\bi think\b|\bi believe\b|\bpromising\b"
     r"|\bmaybe\b|\bmight\b|\bcould\b|\bappears\b|\blooks like\b|\bsuspect\b|\bpresumably\b"
-    r"|我觉得|可能是|大概|猜测|疑似|应该|估计|似乎|看起来|好像|也许|或许|推测|感觉)",
+    r"|\u6211\u89c9\u5f97|\u53ef\u80fd\u662f|\u5927\u6982|\u731c\u6d4b|\u7591\u4f3c|\u5e94\u8be5|\u4f30\u8ba1|\u4f3c\u4e4e|\u770b\u8d77\u6765|\u597d\u50cf|\u4e5f\u8bb8|\u6216\u8bb8|\u63a8\u6d4b|\u611f\u89c9)",
     flags=re.IGNORECASE,
 )
-PLACEHOLDER_TOKENS = frozenset({"none", "todo", "tbd", "null", "n/a", "na", "?", "-", "...", "无"})
+PLACEHOLDER_TOKENS = frozenset({"none", "todo", "tbd", "null", "n/a", "na", "?", "-", "...", "\u65e0"})
 EVIDENCE_ASSIGN_RE = re.compile(r"(?:^|\s)evidence=(.*)$", flags=re.IGNORECASE)
 QUOTED_EV_RE = re.compile(r'^([\'"])(.+?)\1(?::L?\d+(?:-L?\d+)?)?(?:\s|$)', flags=re.IGNORECASE)
-TEST_SPEC_CAPTURE_RE = re.compile(r"(?:(?<!\w)test|验证)[ \t]*[:：][ \t]*(\S+)", flags=re.IGNORECASE)
+TEST_SPEC_CAPTURE_RE = re.compile(r"(?:(?<!\w)test|\u9a8c\u8bc1)[ \t]*[:\uff1a][ \t]*(\S+)", flags=re.IGNORECASE)
 REMOTE_EVIDENCE_PREFIXES = ("remote:", "gpu01:", "cluster:", "run:", "commit:")
 LINE_ANCHOR_RE = re.compile(r":L?\d+(?:-L?\d+)?$", flags=re.IGNORECASE)
+EVIDENCE_STRIP_CHARS = ".,;:!?\u3002\uff1b\uff0c\uff01\uff1f\"'`()[]<>-—…"
+VERIFY_RECEIPT_NAME_RE = re.compile(r"^verify_receipt.*\.json$", re.IGNORECASE)
+NARRATIVE_SELF_EVIDENCE_RE = re.compile(r"^(?:progress|00_session_handoff|01_.*_master_plan)\.md$", re.IGNORECASE)
+PLANNING_DOC_STEM_RE = re.compile(
+    r"(?:(?:^|[^A-Za-z0-9])(?:(?i:plan|roadmap|blueprint)(?:$|[^A-Za-z0-9]|(?=[0-9]))|(?:[Pp]lan|[Rr]oadmap|[Bb]lueprint)(?=[A-Z]))"
+    r"|[a-z0-9](?:Plan|Roadmap|Blueprint)(?:$|[^A-Za-z0-9]|(?=[A-Z0-9]))"
+    r"|[a-z0-9](?:PLAN|ROADMAP|BLUEPRINT)(?:$|[^A-Za-z0-9]|(?=[0-9])))"
+)
 WIN_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
-NONE_BULLET_RE = re.compile(r"^-[ \t]*(?:none|无)[.。!！ \t]*$", flags=re.IGNORECASE)
+NONE_BULLET_RE = re.compile(r"^-[ \t]*(?:none|\u65e0)[.\u3002!\uff01 \t]*$", flags=re.IGNORECASE)
 H2_HEADING_RE = re.compile(r"^[ ]{0,3}##[ \t]+([^\r\n]+?)(?:[ \t]+#+)?[ \t]*\r?$", flags=re.MULTILINE)
 PLAN_H2_RE = re.compile(r"^ {0,3}##(?:[ \t]+|$)(.*)$")
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
@@ -88,12 +97,17 @@ LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+\.)[ \t]+")
 CONTAINER_PREFIX_RE = re.compile(r"^(?:>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+)")
 CARD_H1_H2_RE = re.compile(r"^#{1,2}(?:[ \t]|$)")
 PLACEHOLDER_RE = re.compile(
-    r"^(?:(?:todo|tbd|none|n/a|na|manual check)\b|无|待定|待填|待拍板|人工确认|<[^>]+>|\?|\.\.\.)",
+    r"^(?:(?:todo|tbd|none|n/a|na|manual check)\b|\u65e0|\u5f85\u5b9a|\u5f85\u586b|\u5f85\u62cd\u677f|\u4eba\u5de5\u786e\u8ba4|<[^>]+>|\?|\.\.\.)",
     re.IGNORECASE,
 )
 VERIFY_NO_OP_RE = re.compile(r"(?:true|:|pass|exit[ \t]+0|echo(?:[ \t]+.*)?)(?:[ \t]+#.*)?", re.IGNORECASE)
 VERIFY_BYPASS_RE = re.compile(r"(?:\|\||[;|])[ \t]*true\b|\|\|[ \t]*:(?=$|[\s;|&])", re.IGNORECASE)
 GOVERNANCE_NAME_RE = re.compile(r"(?:agents|claude|gemini|00_session_handoff|01_.*_master_plan)\.md", re.IGNORECASE)
+GIT_STRIP_ENV = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+})
+GIT_IDENTITY_ENV = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"})
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -158,12 +172,20 @@ def _locate_strict_auto_span(text: str) -> tuple[list[str], int, int]:
     return raw_lines, close_idx, close_end_char
 
 
+def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in GIT_STRIP_ENV and (key not in GIT_IDENTITY_ENV or value.strip())
+    }
+    return subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "--no-replace-objects", *args],
+        cwd=cwd, env=env, capture_output=True, check=False,
+    )
+
+
 def _git_bytes(cwd: Path, *args: str) -> tuple[int, bytes]:
     try:
-        proc = subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", "--no-replace-objects", *args],
-            cwd=cwd, capture_output=True, check=False,
-        )
+        proc = _run_git(cwd, *args)
     except FileNotFoundError:
         return 127, b""
     return proc.returncode, proc.stdout
@@ -280,7 +302,7 @@ class PlanMarkdown:
 
 def _substantive(text: str) -> bool:
     text = LIST_PREFIX_RE.sub("", text.strip()).strip()
-    text = text.rstrip(".,;:!?。；，！？").rstrip()
+    text = text.rstrip(".,;:!?\u3002\uff1b\uff0c\uff01\uff1f").rstrip()
     return bool(re.search(r"\w", text) and not PLACEHOLDER_RE.match(text))
 
 
@@ -367,14 +389,43 @@ def _raise_walk_error(error: OSError) -> None:
     raise error
 
 
+def _is_circular_doc_name(name: str) -> bool:
+    norm = name.rstrip(". ")
+    return bool(NARRATIVE_SELF_EVIDENCE_RE.fullmatch(norm)) or (
+        norm.lower().endswith(".md") and bool(PLANNING_DOC_STEM_RE.search(norm[:-3]))
+    )
+
+
+def _is_circular_remote_target(raw_target: str, *, allow_archived_phase: bool, block_governance: bool) -> bool:
+    clean = raw_target.strip(EVIDENCE_STRIP_CHARS)
+    for _ in range(2):
+        clean = LINE_ANCHOR_RE.sub("", clean).strip(EVIDENCE_STRIP_CHARS)
+    norm = posixpath.normpath(clean.replace("\\", "/"))
+    segs = [segment for segment in norm.split("/") if segment and segment != "."]
+    if not segs:
+        return True
+    base = segs[-1].rstrip(". ")
+    if _is_circular_doc_name(base) or (block_governance and GOVERNANCE_NAME_RE.fullmatch(base)):
+        return True
+    for index, segment in enumerate(segs):
+        if segment.casefold() == "phases" and base.lower().endswith(".md"):
+            rest = segs[index + 1:]
+            if not allow_archived_phase or len(rest) != 2 or rest[0].casefold() not in {"completed", "archived"}:
+                return True
+    return False
+
+
+def _has_phase_component(root: Path, path: Path) -> bool:
+    return path.is_relative_to(root) and any(part.casefold() == "phases" for part in path.relative_to(root).parts)
+
+
 def _links_to_nested_governance(root: Path, resolved: Path) -> bool:
-    phases = root / "phases"
     for directory, subdirs, files in os.walk(root, onerror=_raise_walk_error):
         subdirs[:] = [name for name in subdirs if name.casefold() != ".git"]
         parent = Path(directory)
-        in_phases = parent.is_relative_to(phases)
+        in_phases = _has_phase_component(root, parent)
         for name in files:
-            if (in_phases or GOVERNANCE_NAME_RE.fullmatch(name)) and resolved.samefile(parent / name):
+            if (in_phases or GOVERNANCE_NAME_RE.fullmatch(name) or _is_circular_doc_name(name)) and resolved.samefile(parent / name):
                 return True
     return False
 
@@ -408,6 +459,44 @@ def _is_link_or_reparse(path: Path) -> bool:
         return bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)
     except OSError:
         return False
+
+
+def _has_safe_uncollapsed_path(root: Path, candidate: Path, resolved: Path) -> bool:
+    if _is_link_or_reparse(candidate) or _is_link_or_reparse(resolved) or not resolved.is_relative_to(root):
+        return False
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        return False
+    if ".." in relative.parts:
+        return False
+    for path in (relative, resolved.relative_to(root)):
+        current = root
+        for part in path.parts:
+            current = current / part
+            if _is_link_or_reparse(current):
+                return False
+    return True
+
+
+def _is_verified_archived_card(root: Path, cand_path: Path, resolved: Path, stat: os.stat_result) -> bool:
+    if stat.st_nlink != 1 or not resolved.is_relative_to(root):
+        return False
+    rel = resolved.relative_to(root).parts
+    if (
+        len(rel) != 3 or rel[0].casefold() != "phases" or rel[1].casefold() not in {"completed", "archived"}
+        or not rel[2].rstrip(". ").lower().endswith(".md")
+        or NARRATIVE_SELF_EVIDENCE_RE.fullmatch(resolved.name.rstrip(". "))
+        or not _has_safe_uncollapsed_path(root, cand_path, resolved)
+    ):
+        return False
+    card = PlanMarkdown(resolved)
+    evidence = card.field("verify_evidence", r"\S(?:.*?\S)?")
+    return (
+        (card.field("status", r"[A-Za-z_]+") or "").upper() in {"COMPLETED", "ARCHIVED"}
+        and not card.duplicates() and card.field("verify_exit_code", "0") == "0"
+        and bool(evidence and _valid_receipt_evidence(root, resolved, evidence))
+    )
 
 
 def _sha256_variants(raw: bytes) -> set[str]:
@@ -459,10 +548,10 @@ def _verify_receipt_contract_sha(csha: str, git_head: object, root: Path | None)
 def _validate_verify_receipt_json(
     candidate: Path, resolved: Path, stat: os.stat_result, *, root: Path | None = None
 ) -> bool | None:
-    """Validate VERIFY_RECEIPT.json or schema=verify_receipt_v1 files; return None if not a receipt."""
-    is_named = (
-        candidate.name.casefold() == "verify_receipt.json"
-        or resolved.name.casefold() == "verify_receipt.json"
+    """Validate named or schema-tagged receipts. Return None for other files."""
+    is_named = bool(
+        VERIFY_RECEIPT_NAME_RE.fullmatch(candidate.name.rstrip(". "))
+        or VERIFY_RECEIPT_NAME_RE.fullmatch(resolved.name.rstrip(". "))
     )
     is_json = candidate.suffix.lower() == ".json" or resolved.suffix.lower() == ".json"
     try:
@@ -490,17 +579,10 @@ def _validate_verify_receipt_json(
         return False if (is_named or "verify_receipt_v1" in raw) else None
     if not isinstance(data, dict) or (not is_named and data.get("schema") != "verify_receipt_v1"):
         return False if is_named else None
-    if _is_link_or_reparse(candidate) or _is_link_or_reparse(resolved) or stat.st_nlink > 1:
+    if _is_link_or_reparse(candidate) or _is_link_or_reparse(resolved) or stat.st_nlink != 1:
         return False
-    if root is not None:
-        try:
-            cur = root
-            for part in candidate.relative_to(root).parts:
-                cur = cur / part
-                if _is_link_or_reparse(cur):
-                    return False
-        except ValueError:
-            return False
+    if root is not None and not _has_safe_uncollapsed_path(root, candidate, resolved):
+        return False
     if not REQUIRED_VERIFY_RECEIPT_KEYS.issubset(data.keys()):
         return False
     exit_code, red_ec, receipt_sha = data.get("exit_code"), data.get("red_exit_code"), data.get("receipt_sha256")
@@ -539,7 +621,10 @@ def _valid_receipt_evidence(root: Path, card_path: Path, evidence: str) -> bool:
     remote = re.fullmatch(r"(?:remote|gpu01|cluster):([^\s:]+)(?::L?\d+(?:-L?\d+)?)?", evidence)
     if remote:
         target = remote[1].strip("\"'`")
-        return _substantive(target) and target.casefold() not in PLACEHOLDER_TOKENS
+        return (
+            _substantive(target) and target.casefold() not in PLACEHOLDER_TOKENS
+            and not _is_circular_remote_target(remote[1], allow_archived_phase=False, block_governance=True)
+        )
     if re.fullmatch(r"commit:[0-9a-fA-F]{7,40}", evidence):
         return True
     path = PureWindowsPath(evidence)
@@ -550,7 +635,11 @@ def _valid_receipt_evidence(root: Path, card_path: Path, evidence: str) -> bool:
     candidate = root.joinpath(*path.parts)
     try:
         resolved = candidate.resolve()
-        if GOVERNANCE_NAME_RE.fullmatch(candidate.name) or GOVERNANCE_NAME_RE.fullmatch(resolved.name):
+        if any(
+            GOVERNANCE_NAME_RE.fullmatch(path.name) or _is_circular_doc_name(path.name)
+            or _has_phase_component(root, path)
+            for path in (candidate, resolved)
+        ):
             return False
         if not resolved.is_relative_to(root) or not resolved.is_file() or resolved.samefile(card_path):
             return False
@@ -850,6 +939,8 @@ def inspect_plan(root: Path) -> dict:
                 f"WORKTREE_SPRAWL_WARNING: {wt_count} worktrees ({prunable} prunable); "
                 "run 'git worktree prune' / 'git worktree remove'"
             )
+    elif plan["mode"] == "schema2":
+        plan["notices"].append("LOCAL_WORKSPACE_NOT_GIT_WARNING: coordinator workspace is outside Git")
     return plan
 
 
@@ -892,7 +983,7 @@ def _build_auto_lines(
     active_total = len(plan["done"]) + len(plan["active_open"])
     anchor_suffix = f" · anchor=pass@{anchor_sha}" if anchor_sha else ""
     header_suffix = (
-        f"（一次性接力棒，≤{max_lines} 行）"
+        f"\uff08\u4e00\u6b21\u6027\u63a5\u529b\u68d2\uff0c≤{max_lines} \u884c\uff09"
         if header_style == "zh"
         else f" (one-shot baton, <={max_lines} lines)"
     )
@@ -988,18 +1079,20 @@ def _validate_claim_evidence(bullet_lines: list[str], root: Path, errors: list[s
     if first_tok.lower().startswith(REMOTE_EVIDENCE_PREFIXES):
         prefix, rest = first_tok.split(":", 1)
         rest_base = LINE_ANCHOR_RE.sub("", LINE_ANCHOR_RE.sub("", rest.strip()).strip().strip("\"'")).strip()
-        rest_norm = rest_base.strip(".,;:!?。；，！？\"'`()[]<>-—…").lower()
+        rest_norm = rest_base.strip(EVIDENCE_STRIP_CHARS).lower()
         if not rest_base or rest_base.startswith(":") or not rest_norm or rest_norm in PLACEHOLDER_TOKENS:
             errors.append(f"INVALID_REMOTE_EVIDENCE: empty or placeholder target after '{prefix}:': {joined}")
+        elif _is_circular_remote_target(rest, allow_archived_phase=True, block_governance=False):
+            errors.append(f"CIRCULAR_CLAIM_EVIDENCE: {joined}")
         return
 
-    first_norm = first_tok.strip(".,;:!?。；，！？\"'`()[]<>-—…").lower()
+    first_norm = first_tok.strip(EVIDENCE_STRIP_CHARS).lower()
     if not first_norm or first_norm in PLACEHOLDER_TOKENS:
         errors.append(f"UNVERIFIED_CLAIM: placeholder 'evidence={first_tok}' is forbidden: {joined}")
         return
 
     ev_target = LINE_ANCHOR_RE.sub("", raw_ev).strip()
-    ev_norm = ev_target.strip(".,;:!?。；，！？\"'`()[]<>-—…").lower()
+    ev_norm = ev_target.strip(EVIDENCE_STRIP_CHARS).lower()
     if not ev_target or not ev_norm or ev_norm in PLACEHOLDER_TOKENS:
         errors.append(f"UNVERIFIED_CLAIM: empty local 'evidence=' target: {joined}")
         return
@@ -1009,11 +1102,28 @@ def _validate_claim_evidence(bullet_lines: list[str], root: Path, errors: list[s
         errors.append(
             f"MISSING_LOCAL_EVIDENCE: '{ev_target}' is not an existing local file (prefix remote paths with 'remote:' or 'gpu01:'): {joined}"
         )
+        return
+
+    try:
+        resolved = cand_path.resolve()
+        stat = resolved.stat()
+        if _is_verified_archived_card(root, cand_path, resolved, stat):
+            return
+        if (
+            _is_circular_doc_name(cand_path.name) or _is_circular_doc_name(resolved.name)
+            or _has_phase_component(root, cand_path) or _has_phase_component(root, resolved)
+            or (stat.st_nlink > 1 and _links_to_nested_governance(root, resolved))
+        ):
+            errors.append(f"CIRCULAR_CLAIM_EVIDENCE: {joined}")
+        elif _validate_verify_receipt_json(cand_path, resolved, stat, root=root) is False:
+            errors.append(f"INVALID_VERIFY_RECEIPT: {joined}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        errors.append(f"UNVERIFIED_CLAIM: cannot inspect '{ev_target}': {exc}")
 
 
 def _has_valid_test_spec(bullet: str) -> bool:
     for m in TEST_SPEC_CAPTURE_RE.finditer(bullet):
-        tok = m.group(1).strip(".,;:!?。；，！？\"'`()[]<>-—…")
+        tok = m.group(1).strip(".,;:!?\u3002\uff1b\uff0c\uff01\uff1f\"'`()[]<>-—…")
         if tok and tok.lower() not in PLACEHOLDER_TOKENS:
             return True
     return False
@@ -1223,12 +1333,64 @@ def write_auto_in_place(
     )
 
 
-def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info: str) -> None:
+def _already_initialized(root: Path) -> bool:
+    return (root / "00_SESSION_HANDOFF.md").is_file() or (
+        root.is_dir() and any(MASTER_PLAN_NAME_RE.fullmatch(path.name) for path in root.iterdir() if path.is_file())
+    )
+
+
+def _init_workspace_git(root: Path, project_name: str, plan_file: Path) -> None:
+    ignore = root / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text(
+            "__pycache__/\n*.py[cod]\n.pytest_cache/\n.ruff_cache/\n.venv/\n"
+            "*.parquet\n*.pt\n*.pth\n*.ckpt\n*.chk\n*.safetensors\n*.bin\n*.h5\n*.hdf5\n*.npz\n*.npy\n"
+            "*.tar\n*.tar.gz\n*.tgz\n*.zip\n*.7z\ndata/raw/\ndata/sealed/\ncheckpoints/\n"
+            "!*.sha256\n!split_manifest.json\n!DATASET_CARD.md\n!VERIFY_RECEIPT*.json\n",
+            encoding="utf-8",
+        )
+    progress = root / "PROGRESS.md"
+    if not progress.exists():
+        progress.write_text(
+            f"# {project_name} Progress\n\nRecord dated attempts, observations, and evidence links here.\n",
+            encoding="utf-8",
+        )
+
+    def run(*args: str, required: bool = True) -> int:
+        try:
+            proc = _run_git(root, *args)
+        except OSError as exc:
+            raise ValueError(f"GIT_INIT_FAILED: git {' '.join(args)}: {exc}") from exc
+        if required and proc.returncode != 0:
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(f"GIT_INIT_FAILED: git {' '.join(args)} exited {proc.returncode}: {detail}")
+        return proc.returncode
+
+    if run("init", "-b", "main", required=False) != 0:
+        run("init")
+        run("symbolic-ref", "HEAD", "refs/heads/main")
+    identity = ()
+    for key in ("user.name", "user.email"):
+        rc, value = _git(root, "config", key)
+        if rc != 0 or not value:
+            identity = ("-c", "user.name=anti-drift-init", "-c", "user.email=anti-drift-init@localhost")
+            break
+    run("add", "--", ignore.name, "AGENTS.md", plan_file.name, "phases/Phase_0_Contract.md", progress.name)
+    run(*identity, "commit", "-m", f"chore(init): scaffold {project_name} coordinator workspace")
+    run("checkout", "-b", "dev/workspace")
+
+
+def init_coordinator_workspace(
+    project_dir: Path, project_name: str, gpu01_info: str, *, init_git: bool = True, already_init: bool = False,
+) -> None:
     project_name = _validate_project_slug(project_name)
     if gpu_err := _validate_gpu01_cli(gpu01_info):
         raise ValueError(gpu_err)
     root = project_dir.resolve()
+    already_init = already_init or _already_initialized(root)
     root.mkdir(parents=True, exist_ok=True)
+    rc_top, top = _git(root, "rev-parse", "--show-toplevel")
+    has_own_git = rc_top == 0 and bool(top) and Path(top).resolve() == root
     is_local = gpu01_info == "N/A-local-only"
     agents_file = root / "AGENTS.md"
     if not agents_file.exists():
@@ -1242,6 +1404,8 @@ def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info:
         agents_file.write_text(
             f"# AGENTS.md — {project_name} Coordination, Write/Review Separation & Anti-Drift Redlines\n\n"
             + wt_rule
+            + "- **Dual-Site Git**: Version coordination on `main` and `dev/workspace` and experiments in their remote Git repo. "
+            "Keep raw data, checkpoints and sealed hold-outs outside Git. Track immutable data SHA-256 manifests.\n"
             + "- **Language Isolation**: Keep all internal plans, docs, code, logs, commits, agent-to-agent briefs, "
             "and remote `gpu01`/`bwg` communications in 100% English; reply to the human user in plain ELI5 user language.\n"
             + "- **3-State Exit**: Every run MUST exit as `DONE` (with `VERIFY_RECEIPT.json`), "
@@ -1316,6 +1480,8 @@ def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info:
                 "`verify_evidence: logs/VERIFY_RECEIPT.json`, and move this card to `phases/completed/`.\n",
                 encoding="utf-8",
             )
+    if init_git and not has_own_git and not already_init:
+        _init_workspace_git(root, project_name, plan_file)
     write_auto_in_place(root, gpu01_info=gpu01_info, mode="NORMAL")
 
 
@@ -1401,6 +1567,7 @@ def main() -> int:
     parser.add_argument("--no-smoke", action="store_true", help="Skip baseline smoke_cmd execution")
     parser.add_argument("--require-signed", action="store_true", help="Require git verify-tag signature check")
     parser.add_argument("--init", metavar="PROJECT_SLUG", help="Scaffold a two-layer coordinator workspace using a strict ASCII slug")
+    parser.add_argument("--no-git", action="store_true", help="Skip Git setup during --init")
     parser.add_argument("--write-auto", action="store_true", help="Refresh ONLY <!-- AUTO --> block in place")
     parser.add_argument("--lint", action="store_true", help="Outgoing pre-handoff anti-poisoning & plan-sync check")
     parser.add_argument("--boot", action="store_true", help="Incoming zero-trust cold-boot verification")
@@ -1435,6 +1602,9 @@ def main() -> int:
     if args.projects_root is not None and args.init is None:
         print("INVALID_ARGS: --projects-root is only valid with --init <project_slug>", file=sys.stderr)
         return 1
+    if args.no_git and args.init is None:
+        print("INVALID_ARGS: --no-git is only valid with --init <project_slug>", file=sys.stderr)
+        return 1
     if args.projects_root is not None and not args.projects_root.strip():
         print("INVALID_ARGS: --projects-root must be a non-empty directory path", file=sys.stderr)
         return 1
@@ -1449,16 +1619,14 @@ def main() -> int:
             print(err, file=sys.stderr)
             return 1
         root = _resolve_init_project_dir(slug, args.project_dir, args.projects_root)
-        already_init = (root / "00_SESSION_HANDOFF.md").is_file() or (
-            root.is_dir() and any(MASTER_PLAN_NAME_RE.fullmatch(p.name) for p in root.iterdir() if p.is_file())
-        )
+        already_init = _already_initialized(root)
         if already_init:
             dirty_err = _require_clean_worktree(root, None)
             if dirty_err or inspect_plan(root)["untracked_card"] is not None:
                 print(dirty_err or "DIRTY_WORKTREE: Uncommitted changes outside 00_SESSION_HANDOFF.md.", file=sys.stderr)
                 return 1
         try:
-            init_coordinator_workspace(root, slug, gpu01_info=args.gpu01_info)
+            init_coordinator_workspace(root, slug, args.gpu01_info, init_git=not args.no_git, already_init=already_init)
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1

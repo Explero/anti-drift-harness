@@ -2,7 +2,7 @@
 
 > **A minimal, zero-dependency, 3-layer engineering harness that prevents AI coding & research agents from drifting off-goal, degrading in long contexts, corrupting `main`, or faking empirical results.**
 >
-> 一套极简、零第三方依赖、科研与软件工程通用的三层防跑偏护栏框架：把容易被 AI 遗忘的长篇文字规矩下沉为代码级硬拦截。
+> The three layers enforce rules in code that agents can lose track of in long instructions. The harness works for research and software engineering without third-party runtime dependencies.
 
 ## Why This Exists
 
@@ -98,6 +98,12 @@ Scoped strictly to ML / scientific experiment workspaces (completely optional fo
   - `assert_non_vacuous_checks`, `assert_domain_bounds_and_baseline_parity`, and stratified `variance_mode` (`stochastic` | `multistart` | `deterministic`).
 
 ## Quick Verification (Run All Tests)
+
+**v3.3.3** adds dual-site Git traceability and immutable data SHA-256 anchors. New coordinator workspaces start with a scaffold commit on `main` and check out `dev/workspace`. Use `--no-git` only with `--init` to opt out. Keep raw data, checkpoints and sealed hold-outs outside both Git repositories, and version the data hashes and split manifest. Handoff rejects circular claims and validates local `VERIFY_RECEIPT*.json` citations. ML R3 opens with the six-row Plan-to-Code Parity Table backed by full production source and measured runtime values.
+
+```bash
+python -B -O -m pytest -p no:cacheprovider -q local-guard/hooks/tests skills/gemini/handoff/tests skills/gemini/pin/tests skills/codex/project-handoff/tests
+```
 
 All suites pass under `python -B -O` (ensuring zero reliance on bare `assert` statements):
 
