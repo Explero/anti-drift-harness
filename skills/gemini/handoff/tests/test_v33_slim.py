@@ -365,8 +365,8 @@ class TestV33Slim(unittest.TestCase):
                 _expect(path.is_file(), f"Missing {path}")
                 text = path.read_text(encoding="utf-8-sig")
                 _expect(
-                    len(text) <= 3350,
-                    f"{path.name} must be <= 3350 chars (<= 3500 hard cap), got {len(text)}",
+                    len(text) <= 4000,
+                    f"{path.name} must be <= 4000 chars (English fidelity cap), got {len(text)}",
                 )
                 for tok in locked_tokens:
                     _expect(tok in text, f"{path.name} missing locked substring {tok!r}")

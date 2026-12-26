@@ -939,7 +939,8 @@ def test_ac5_mechanical_handoff_truth_and_anti_forgery() -> None:
         _expect("mode=STUCK" in f_txt and "anchor=pass@" not in f_txt, f"Failed probe must force mode=STUCK without anchor=pass@:\n{f_txt}")
 
         # Add valid Ask PI question -> STUCK with BASELINE_PROBE_FAILED passes --lint/--boot
-        f_txt_q = f_txt.replace("## Ask PI\n- 无", "## Ask PI\n- Smoke probe failed after refactor; should we revert?")
+        f_txt_q = f_txt.replace("## Ask PI\n- none", "## Ask PI\n- Smoke probe failed after refactor; should we revert?")
+        _expect(f_txt_q != f_txt, f"Expected '## Ask PI\\n- none' in handoff skeleton:\n{f_txt}")
         (r_fail / "00_SESSION_HANDOFF.md").write_text(f_txt_q, encoding="utf-8")
         _expect(_run_handoff(r_fail, "--lint").returncode == 0, "Valid STUCK handoff for BASELINE_PROBE_FAILED must pass --lint")
         _expect(_run_handoff(r_fail, "--boot").returncode == 0, "Valid STUCK handoff for BASELINE_PROBE_FAILED must pass --boot")
@@ -970,7 +971,7 @@ def test_hooks_template_and_rule_templates() -> None:
     _expect(rg_cfg["PostToolUse"][0]["hooks"][0]["timeout"] == 30, f"PostToolUse timeout must be 30: {rg_cfg}")
     for tpl in (AGENTS_TEMPLATE, GEMINI_TEMPLATE):
         txt = tpl.read_text(encoding="utf-8")
-        _expect(len(txt) <= 3500, f"{tpl.name} exceeds 3500 char budget ({len(txt)})")
+        _expect(len(txt) <= 4000, f"{tpl.name} exceeds 4000 char budget ({len(txt)})")
         _expect("release/*" in txt and "merge --ff-only" in txt, f"{tpl.name} must encode release/* and merge --ff-only rule")
 
 

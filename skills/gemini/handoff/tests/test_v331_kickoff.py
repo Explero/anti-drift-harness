@@ -85,7 +85,7 @@ class TestV331KickoffAndInitSync(unittest.TestCase):
         skill_text = KICKOFF_SKILL.read_text(encoding="utf-8-sig")
         lines = skill_text.splitlines()
         _expect(len(lines) <= 55, f"kickoff/SKILL.md must be <= 55 lines, got {len(lines)}")
-        _expect(len(skill_text) <= 3800, f"kickoff/SKILL.md must be <= 3800 chars, got {len(skill_text)}")
+        _expect(len(skill_text) <= 4200, f"kickoff/SKILL.md must be <= 4200 chars, got {len(skill_text)}")
 
         fm_match = re.match(r"\A---\r?\n(.*?)\r?\n---\r?\n", skill_text, re.DOTALL)
         _expect(fm_match is not None, "kickoff/SKILL.md must have valid YAML frontmatter")
@@ -190,7 +190,7 @@ class TestV331KickoffAndInitSync(unittest.TestCase):
             "expkit init-project",
             "expkit launch --stage scout",
             "32",
-            "跑前预测",
+            "pre-run prediction",
             "<NOTES_DIR>",
             "claim_id",
             "core_e2e_goal",
@@ -248,8 +248,8 @@ class TestV331KickoffAndInitSync(unittest.TestCase):
 
         master_text = (proj / "01_Demo_Master_Plan.md").read_text(encoding="utf-8-sig")
         _expect(
-            "研究立项" not in master_text,
-            f"Local-mode Master Plan must use domain-neutral title (no '研究立项'):\n{master_text}",
+            "Research Master Plan" not in master_text and "研究立项" not in master_text,
+            f"Local-mode Master Plan must use domain-neutral title:\n{master_text}",
         )
         _expect("title: Demo Master Plan" in master_text, "Local-mode Master Plan missing domain-neutral title")
         _expect(len(master_text.splitlines()) <= 35, f"Local-mode Master Plan > 35 lines: {len(master_text.splitlines())}")
@@ -291,7 +291,7 @@ class TestV331KickoffAndInitSync(unittest.TestCase):
 
         master_text = (proj / "01_Demo_Master_Plan.md").read_text(encoding="utf-8-sig")
         _expect(len(master_text.splitlines()) <= 35, f"Remote-mode Master Plan > 35 lines: {len(master_text.splitlines())}")
-        for tok in ("研究立项", "expkit freeze", "DATASET_CARD"):
+        for tok in ("Research Master Plan", "expkit freeze", "DATASET_CARD"):
             _expect(tok in master_text, f"Remote-mode Master Plan must preserve {tok!r}")
 
         agents_text = (proj / "AGENTS.md").read_text(encoding="utf-8-sig")

@@ -32,8 +32,15 @@ METADATA_RE = re.compile(
     re.IGNORECASE,
 )
 HEADER_RE = re.compile(
-    r"^# HANDOFF · ([^·]+) · mode=(NORMAL|STUCK) · plan=v(\d+\.\d+)(?: · anchor=pass@(?P<anchor_sha>[0-9a-f]{4,40}))?（一次性接力棒，≤(?P<cap>\d+) 行）$"
+    r"^# HANDOFF · ([^·]+) · mode=(NORMAL|STUCK) · plan=v(\d+\.\d+)"
+    r"(?: · anchor=pass@(?P<anchor_sha>[0-9a-f]{4,40}))?"
+    r"(?: \(one-shot baton, <=(?P<cap_en>\d+) lines\)|（一次性接力棒，≤(?P<cap_zh>\d+) 行）)$"
 )
+PROJECT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+WINDOWS_RESERVED_SLUGS = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+PROJECTS_ROOT_ENV = "ANTI_DRIFT_PROJECTS_ROOT"
 RAW_PLAN_VER_RE = re.compile(r"^[ \t]*\W*plan_version\W*:.*$", flags=re.MULTILINE | re.IGNORECASE)
 STEP_LINE_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+\.)[ \t]+\[(.)\][ \t]*(.*)$", flags=re.MULTILINE)
 VERSION_TAG_RE = re.compile(r"(?<![\w.])@v(\d+\.\d+)(?![\d.])")
@@ -93,6 +100,32 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 def _validate_max_lines(max_lines: int) -> None:
     if max_lines < 1 or max_lines > HARD_MAX_LINES:
         raise ValueError(f"INVALID_MAX_LINES: --max-lines must be between 1 and {HARD_MAX_LINES} (got {max_lines})")
+
+
+def _validate_project_slug(project_slug: str) -> str:
+    if (
+        not isinstance(project_slug, str)
+        or PROJECT_SLUG_RE.fullmatch(project_slug) is None
+        or project_slug.upper() in WINDOWS_RESERVED_SLUGS
+    ):
+        raise ValueError(
+            f"INVALID_PROJECT_SLUG: '{project_slug}' must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$ "
+            "and must not be a reserved Windows device name"
+        )
+    return project_slug
+
+
+def _resolve_init_project_dir(
+    project_slug: str, project_dir: str | None, projects_root: str | None,
+) -> Path:
+    if project_dir is not None:
+        return Path(project_dir)
+    if projects_root is not None:
+        return Path(projects_root.strip()).expanduser() / project_slug
+    env_root = os.environ.get(PROJECTS_ROOT_ENV, "").strip()
+    if env_root:
+        return Path(env_root).expanduser() / project_slug
+    return Path.cwd() / "projects" / project_slug
 
 
 def _locate_strict_auto_span(text: str) -> tuple[list[str], int, int]:
@@ -829,6 +862,7 @@ def _git_dirty(root: Path, untracked_card: str | None = None) -> tuple[int, bool
 def _build_auto_lines(
     root: Path, gpu01_info: str, mode: str, max_lines: int = 50, timestamp: str | None = None,
     *, anchor_sha: str | None = None, local_head: str | None = None, plan: dict | None = None,
+    header_style: str = "en",
 ) -> list[str]:
     now_str = timestamp or dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
     agents_path = root / "AGENTS.md"
@@ -857,8 +891,13 @@ def _build_auto_lines(
     )
     active_total = len(plan["done"]) + len(plan["active_open"])
     anchor_suffix = f" · anchor=pass@{anchor_sha}" if anchor_sha else ""
+    header_suffix = (
+        f"（一次性接力棒，≤{max_lines} 行）"
+        if header_style == "zh"
+        else f" (one-shot baton, <={max_lines} lines)"
+    )
     return [
-        f"# HANDOFF · {now_str} · mode={mode.upper()} · plan=v{plan_ver_disp}{anchor_suffix}（一次性接力棒，≤{max_lines} 行）",
+        f"# HANDOFF · {now_str} · mode={mode.upper()} · plan=v{plan_ver_disp}{anchor_suffix}{header_suffix}",
         "<!-- AUTO extract_handoff_state.py — do not hand-edit -->",
         (
             f"Plan: {plan['name']} (v{plan_ver_disp}) · {len(plan['done'])}/{active_total} active done "
@@ -907,13 +946,13 @@ def _parse_bullets_strict(section_name: str, body: str, errors: list[str]) -> li
                 errors.append(f"NESTED_LIST_FORBIDDEN_IN_{sec_tag}: nested list items are forbidden: {stripped}")
                 continue
             if NONE_BULLET_RE.fullmatch(bullets[-1][0]):
-                errors.append(f"MIXED_NONE_BULLET: {section_name} cannot append continuation lines to '- 无': {stripped}")
+                errors.append(f"MIXED_NONE_BULLET: {section_name} cannot append continuation lines to '- none': {stripped}")
             else:
                 bullets[-1].append(stripped)
         else:
             errors.append(f"INVALID_LINE_IN_{sec_tag}: only '- ' bullets allowed, got: {stripped}")
     if not bullets:
-        errors.append(f"EMPTY_SECTION_{sec_tag}: write '- 无' if empty")
+        errors.append(f"EMPTY_SECTION_{sec_tag}: write '- none' if empty")
     return bullets
 
 
@@ -1017,9 +1056,9 @@ def lint_or_boot(
     if not hdr_m:
         errors.append("BAD_HEADER: line 1 must match script-generated '# HANDOFF · ...' header")
         return 1, errors, ""
-    ts_str, mode_str, hdr_plan_ver, hdr_cap_str = (
-        hdr_m.group(1).strip(), hdr_m.group(2), hdr_m.group(3), hdr_m.group("cap"),
-    )
+    ts_str, mode_str, hdr_plan_ver = hdr_m.group(1).strip(), hdr_m.group(2), hdr_m.group(3)
+    header_style = "zh" if hdr_m.group("cap_zh") else "en"
+    hdr_cap_str = hdr_m.group("cap_en") or hdr_m.group("cap_zh")
     anchor_sha = hdr_m.group("anchor_sha")
     _ = no_smoke
     valid_anchor = bool(
@@ -1052,7 +1091,7 @@ def lint_or_boot(
 
     expected_auto_lines = _build_auto_lines(
         root, gpu01_info=gpu01_cell, mode=mode_str, max_lines=max_lines,
-        timestamp=ts_str, anchor_sha=anchor_sha, plan=plan,
+        timestamp=ts_str, anchor_sha=anchor_sha, plan=plan, header_style=header_style,
     )
     if valid_anchor:
         local_row_idx = 2 + AUTO_BODY_PREFIXES.index("| local (")
@@ -1095,7 +1134,7 @@ def lint_or_boot(
     if len(claim_bullets) > 4:
         errors.append(f"CLAIMS_BLOAT: {len(claim_bullets)} bullets > 4")
     if len(claim_bullets) > 1 and any(NONE_BULLET_RE.fullmatch(" ".join(b)) for b in claim_bullets):
-        errors.append("MIXED_NONE_BULLET: Claims cannot mix '- 无' with substantive bullets")
+        errors.append("MIXED_NONE_BULLET: Claims cannot mix '- none' with substantive bullets")
     for b_lines in claim_bullets:
         b = " ".join(b_lines)
         if NONE_BULLET_RE.fullmatch(b):
@@ -1108,17 +1147,17 @@ def lint_or_boot(
     if len(hyp_bullets) > 3:
         errors.append(f"HYPOTHESES_BLOAT: {len(hyp_bullets)} bullets > 3")
     if len(hyp_bullets) > 1 and any(NONE_BULLET_RE.fullmatch(" ".join(b)) for b in hyp_bullets):
-        errors.append("MIXED_NONE_BULLET: Hypotheses cannot mix '- 无' with substantive bullets")
+        errors.append("MIXED_NONE_BULLET: Hypotheses cannot mix '- none' with substantive bullets")
     for b_lines in hyp_bullets:
         b = " ".join(b_lines)
         if NONE_BULLET_RE.fullmatch(b):
             continue
         if not _has_valid_test_spec(b):
-            errors.append(f"UNTESTABLE_HYPOTHESIS: must state non-empty 'Test: <exp>' or '验证: <exp>': {b}")
+            errors.append(f"UNTESTABLE_HYPOTHESIS: must state non-empty 'Test: <exp>': {b}")
 
     ask_bullets = _parse_bullets_strict("Ask PI", sections["Ask PI"], errors)
     if len(ask_bullets) > 1 and any(NONE_BULLET_RE.fullmatch(" ".join(b)) for b in ask_bullets):
-        errors.append("MIXED_NONE_BULLET: Ask PI cannot mix '- 无' with substantive bullets")
+        errors.append("MIXED_NONE_BULLET: Ask PI cannot mix '- none' with substantive bullets")
     has_question = any(
         not NONE_BULLET_RE.fullmatch(item) and item[1:].strip().casefold() not in PLACEHOLDER_TOKENS
         for item in (" ".join(bullet) for bullet in ask_bullets)
@@ -1180,28 +1219,39 @@ def write_auto_in_place(
         return
     new_header_and_auto = "\n".join(auto_lines)
     path.write_bytes(
-        f"{new_header_and_auto}\n\n## Claims\n- 无\n\n## Hypotheses\n- 无\n\n## Ask PI\n- 无\n".encode()
+        f"{new_header_and_auto}\n\n## Claims\n- none\n\n## Hypotheses\n- none\n\n## Ask PI\n- none\n".encode()
     )
 
 
 def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info: str) -> None:
+    project_name = _validate_project_slug(project_name)
+    if gpu_err := _validate_gpu01_cli(gpu01_info):
+        raise ValueError(gpu_err)
     root = project_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     is_local = gpu01_info == "N/A-local-only"
     agents_file = root / "AGENTS.md"
     if not agents_file.exists():
         wt_rule = (
-            "- **写审物理分离与隔离开发**：严禁同会话自审；写代码仅在非 `main` 的 `git worktree` 进行，严禁改 `locked/**` 或已锁定 `contract.json`。\n"
+            "- **Write/Review Separation & Worktree Isolation**: Never self-review in the same session; "
+            "perform all code edits in a non-`main` `git worktree`, and never modify `locked/**` or a locked `contract.json`.\n"
             if is_local
-            else "- **写审物理分离与三看硬查物**：严禁同会话自审；Codex 仅在 `gpu01` 非 `main` `git worktree` 开发，严禁改 `locked/**`。\n"
+            else "- **Write/Review Separation & Raw-Evidence Verification**: Never self-review in the same session; "
+            "run coding workers only in a non-`main` `gpu01` `git worktree`, and never modify `locked/**` or a locked `contract.json`.\n"
         )
         agents_file.write_text(
-            f"# AGENTS.md — {project_name} 协同、写审分离与防伪红线\n\n"
+            f"# AGENTS.md — {project_name} Coordination, Write/Review Separation & Anti-Drift Redlines\n\n"
             + wt_rule
-            + "- **3-State Exit**：每次运行必落盘 `DONE`（含 `VERIFY_RECEIPT.json`）、`INCOMPLETE`（`PROGRESS.json`）或 `BLOCKED`（`BLOCKED.json` + `--verify-blocked`）；动态日志记 `PROGRESS.md`。\n"
-            + "- **Two-Sided Anomaly Brake**：反常失败与反常暴涨同等视作红灯，先查泄漏与测试完整性；限时未证实必输出 `UNEXPLAINED`。\n"
-            + "- **3-Tier Merge Rule**：一律独立 `git merge --ff-only <40-hex-sha>` 且禁自动 push；控制面与高成本动作必经人类审批。\n"
-            + "- **金丝雀与熔断**：严格走 `N=1 -> N=4 -> N=32 -> 批量`，单次 ≤40 步/25 分钟，禁 `sleep` 轮询。\n"
+            + "- **Language Isolation**: Keep all internal plans, docs, code, logs, commits, agent-to-agent briefs, "
+            "and remote `gpu01`/`bwg` communications in 100% English; reply to the human user in plain ELI5 user language.\n"
+            + "- **3-State Exit**: Every run MUST exit as `DONE` (with `VERIFY_RECEIPT.json`), "
+            "`INCOMPLETE` (`PROGRESS.json`), or `BLOCKED` (`BLOCKED.json` + `--verify-blocked`); log dynamic notes in `PROGRESS.md`.\n"
+            + "- **Two-Sided Anomaly Brake**: Treat anomalous failures and anomalous jumps identically as red flags; "
+            "inspect leakage and test integrity first, or exit `UNEXPLAINED` if unproven within budget.\n"
+            + "- **3-Tier Merge Rule**: Integrate only via standalone `git merge --ff-only <40-hex-sha>` with zero auto-push; "
+            "control-plane, split/metric, and high-cost actions require human approval.\n"
+            + "- **Canary & Circuit Breaker**: Scale strictly `N=1 -> N=4 -> N=32 -> full`, cap delegations at `<= 40` steps / 25 min, "
+            "and forbid `sleep` polling.\n"
             "- Trust locked tests over docs for facts (paths, APIs, commands); flag the doc. "
             "Redlines, anchors, gates, BOUNDARY are never stale: on conflict, stop and ask.\n"
             "- Keep global anchors in `01_*_Master_Plan.md` and scope work in one live `phases/` card.\n",
@@ -1213,17 +1263,17 @@ def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info:
             plan_title = f"{project_name} Master Plan"
             plan_h1 = f"# {project_name} Master Plan (v1.0)"
             steps_block = (
-                "- [ ] S1 @v1.0 deps=data card=Phase_0_Contract.md 跑通端到端 Walking Skeleton 并固化 contract.json 目标\n"
-                "- [ ] S2 @v1.0 deps=model card=Phase_1_Contract.md 实现核心模块与 DoD-1/DoD-2 正反回归测试\n"
-                "- [ ] S3 @v1.0 deps=model card=Phase_2_Contract.md 通过独立只读双段审稿并收口发布\n"
+                "- [ ] S1 @v1.0 deps=data card=Phase_0_Contract.md Build end-to-end Walking Skeleton and lock contract.json targets\n"
+                "- [ ] S2 @v1.0 deps=model card=Phase_1_Contract.md Implement core modules and DoD-1/DoD-2 positive/negative regression tests\n"
+                "- [ ] S3 @v1.0 deps=model card=Phase_2_Contract.md Pass independent read-only two-stage review and close out release\n"
             )
         else:
-            plan_title = f"{project_name} 研究立项与执行总纲"
-            plan_h1 = f"# {project_name} 主方案 (v1.0)"
+            plan_title = f"{project_name} Research Master Plan"
+            plan_h1 = f"# {project_name} Research Master Plan (v1.0)"
             steps_block = (
-                "- [ ] S1 @v1.0 deps=data card=Phase_0_Contract.md 清洗数据、生成 DATASET_CARD 并完成 expkit freeze\n"
-                "- [ ] S2 @v1.0 deps=model card=Phase_1_Contract.md 跑通 20 行便宜基线 Floor 与 32 样本过拟合快检\n"
-                "- [ ] S3 @v1.0 deps=model card=Phase_2_Contract.md 跑 Tuned Baseline (≥3 Seeds) 与验证集化学错例切片表\n"
+                "- [ ] S1 @v1.0 deps=data card=Phase_0_Contract.md Clean dataset, generate DATASET_CARD, and complete expkit freeze\n"
+                "- [ ] S2 @v1.0 deps=model card=Phase_1_Contract.md Run 20-line cheap Floor baseline and N=32 overfit sanity check\n"
+                "- [ ] S3 @v1.0 deps=model card=Phase_2_Contract.md Run Tuned Baseline (>=3 seeds) and validation error-slice audit table\n"
             )
         plan_file.write_text(
             f"---\ntitle: {plan_title}\nproject_code: {project_name.lower()}\n"
@@ -1338,19 +1388,40 @@ def main() -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project-dir", default=".", help="Coordinator project folder")
+    parser.add_argument("--project-dir", default=None, help="Explicit coordinator project folder (defaults to '.' for non---init modes)")
+    parser.add_argument(
+        "--projects-root",
+        default=None,
+        help="Root directory for --init <project_slug> (overrides ANTI_DRIFT_PROJECTS_ROOT; defaults to ./projects)",
+    )
     parser.add_argument("--gpu01-info", default="N/A-local-only", help="'<branch>@<sha> dirty=yes|no [jobs=...]' or 'N/A-local-only'")
     parser.add_argument("--mode", choices=["NORMAL", "STUCK"], default="NORMAL")
     parser.add_argument("--max-lines", type=int, default=50)
     parser.add_argument("--baseline-tag", default=None, help="Explicit baseline/* Git tag to anchor against")
     parser.add_argument("--no-smoke", action="store_true", help="Skip baseline smoke_cmd execution")
     parser.add_argument("--require-signed", action="store_true", help="Require git verify-tag signature check")
-    parser.add_argument("--init", metavar="PROJECT_NAME", help="Scaffold a two-layer coordinator workspace")
+    parser.add_argument("--init", metavar="PROJECT_SLUG", help="Scaffold a two-layer coordinator workspace using a strict ASCII slug")
     parser.add_argument("--write-auto", action="store_true", help="Refresh ONLY <!-- AUTO --> block in place")
     parser.add_argument("--lint", action="store_true", help="Outgoing pre-handoff anti-poisoning & plan-sync check")
     parser.add_argument("--boot", action="store_true", help="Incoming zero-trust cold-boot verification")
-    args = parser.parse_args()
-    root = Path(args.project_dir)
+    raw_argv = list(sys.argv[1:])
+    norm_argv: list[str] = []
+    idx = 0
+    while idx < len(raw_argv):
+        tok = raw_argv[idx]
+        if (
+            tok == "--init"
+            and idx + 1 < len(raw_argv)
+            and raw_argv[idx + 1].startswith("-")
+            and raw_argv[idx + 1] not in {"-h", "--help"}
+            and not raw_argv[idx + 1].startswith("--")
+        ):
+            norm_argv.append(f"--init={raw_argv[idx + 1]}")
+            idx += 2
+            continue
+        norm_argv.append(tok)
+        idx += 1
+    args = parser.parse_args(norm_argv)
 
     try:
         _validate_max_lines(args.max_lines)
@@ -1358,7 +1429,26 @@ def main() -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    if args.init:
+    if args.project_dir is not None and args.projects_root is not None:
+        print("INVALID_ARGS: --project-dir and --projects-root are mutually exclusive", file=sys.stderr)
+        return 1
+    if args.projects_root is not None and args.init is None:
+        print("INVALID_ARGS: --projects-root is only valid with --init <project_slug>", file=sys.stderr)
+        return 1
+    if args.projects_root is not None and not args.projects_root.strip():
+        print("INVALID_ARGS: --projects-root must be a non-empty directory path", file=sys.stderr)
+        return 1
+
+    if args.init is not None:
+        try:
+            slug = _validate_project_slug(args.init)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if err := _validate_gpu01_cli(args.gpu01_info):
+            print(err, file=sys.stderr)
+            return 1
+        root = _resolve_init_project_dir(slug, args.project_dir, args.projects_root)
         already_init = (root / "00_SESSION_HANDOFF.md").is_file() or (
             root.is_dir() and any(MASTER_PLAN_NAME_RE.fullmatch(p.name) for p in root.iterdir() if p.is_file())
         )
@@ -1368,7 +1458,7 @@ def main() -> int:
                 print(dirty_err or "DIRTY_WORKTREE: Uncommitted changes outside 00_SESSION_HANDOFF.md.", file=sys.stderr)
                 return 1
         try:
-            init_coordinator_workspace(root, args.init, gpu01_info=args.gpu01_info)
+            init_coordinator_workspace(root, slug, gpu01_info=args.gpu01_info)
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -1379,6 +1469,8 @@ def main() -> int:
             return rc
         print(f"INIT_OK: {root}")
         return 0
+
+    root = Path(args.project_dir) if args.project_dir is not None else Path(".")
 
     anchor = None
     if args.write_auto or args.lint or args.boot:

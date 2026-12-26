@@ -323,17 +323,33 @@ class TestTwoLayerPlan(unittest.TestCase):
             if (EFLOW / "AGENTS.md").is_file():
                 shutil.copy2(EFLOW / "AGENTS.md", root / "AGENTS.md")
             shutil.copytree(EFLOW / "phases", root / "phases")
+            for archived_card in (root / "phases").rglob("*.md"):
+                ev_m = re.search(
+                    r"(?m)^verify_evidence:[ \t]*(\S[^\r\n]*?)[ \t]*$",
+                    archived_card.read_text(encoding="utf-8-sig"),
+                )
+                if ev_m and ":" not in ev_m.group(1):
+                    src_ev = EFLOW / ev_m.group(1)
+                    if src_ev.is_file():
+                        dst_ev = root / ev_m.group(1)
+                        dst_ev.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_ev, dst_ev)
             refresh(root)
             lint_and_boot(root)
 
     def test_10_inspect_live_reference_projects_read_only(self) -> None:
-        for project, master, mode in (
-            (Path(r"E:\test"), "01_ADCR_TS_Master_Plan.md", "legacy"), (EFLOW, EFLOW_MASTER, "auto2"),
+        for project, master, fallback_mode in (
+            (Path(r"E:\test"), "01_ADCR_TS_Master_Plan.md", "legacy"),
+            (EFLOW, EFLOW_MASTER, "auto2"),
         ):
             with self.subTest(project=str(project)):
-                if not (project / master).is_file():
-                    self.skipTest(f"Live master plan unavailable: {project / master}")
-                assert_mode(project, mode)
+                master_path = project / master
+                if not master_path.is_file():
+                    self.skipTest(f"Live master plan unavailable: {master_path}")
+                has_schema2 = bool(
+                    re.search(r"(?m)^plan_schema:[ \t]*2[ \t]*$", master_path.read_text(encoding="utf-8-sig"))
+                )
+                assert_mode(project, "schema2" if has_schema2 else fallback_mode)
 
     def test_11_schema_and_card_metadata_ignore_fence_and_comment_smuggling(self) -> None:
         malformed = {
@@ -574,7 +590,7 @@ class TestTwoLayerPlan(unittest.TestCase):
                     require(headings == HEADINGS, f"{path.name} has headings {headings!r}, expected {HEADINGS!r}")
                     fragments = ("phases/completed/", "verify_exit_code", "verify_evidence")
                 else:
-                    require(len(template) <= 3500, f"{path.name}: {len(template)} chars > 3500")
+                    require(len(template) <= 4000, f"{path.name}: {len(template)} chars > 4000")
                     fragments = ("01_*_Master_Plan.md", "phases/")
                     if name == "AGENTS":
                         fragments += ("Trust locked tests over docs for facts",

@@ -4,7 +4,7 @@ description: "Catch the user up on what changed since their last message (or ove
 disable-model-invocation: true
 ---
 
-# `/ketchup` — 一分钟人话进度与待拍板简报
+# `/ketchup` — 1-Minute Plain-Language Progress & Decision Briefing
 
 Catch the user up on what happened since their last message (including subagents or overnight remote runs) in **`/bro` plain human language** — read-only, zero jargon, under ~120 words for the summary.
 

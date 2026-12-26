@@ -1,75 +1,75 @@
 # Redteam Domain Profile — Scientific ML & Chemistry (`R1–R4` + `exp-kit`)
 
-> **双层自动锁**：
-> 1. **总控自动唤醒（Layer 1）**：推进到 **R1 方案定稿/大升代**、**R2 数据管线冻结**、**R3 正式确认训练**、**R4 实验报喜与论点晋升** 四节点时，必须自动激活本 profile 发起独立审查（含 `/redteam [R1|R2|R3|R4]`）。
-> 2. **`exp-kit` 代码硬门禁（仅实验工作区）**：`project.toml: require_audit = true` 时，无匹配当前 Git/文件 `sha256` 的 `records/<project>/audits/R{2,3,4}__*.json` 凭证，`expkit freeze`、`expkit launch --stage confirmatory` 与 `expkit verdict <run_id> keep` 直接拒跑（`AUDIT_REQUIRED`）；探索期可用 `--stage scout` 隔离试水。
-> 3. **异构复核铁律**：`R1` 与 `R4` 强制拉独立异构模型家族复核 + 实验机磁盘原始字节实测；`R2` 与 `R3` 涉及核心数学/物理方程同步拉异构模型复核；本硬门禁仅阻断正式冻结/确认/晋升，绝不阻断预算内夜间探索（`budget.json` / `MAX_NIGHT_PIVOTS=2`）。跨模型评审提示词统一使用学术同行评审术语（`Independent Verification / Falsification Check / Error-Slice Audit`）。
+> **Two-Layer Automatic Lock**:
+> 1. **Coordinator Auto-Activation (Layer 1)**: Whenever work reaches **R1 plan freeze / major version bump**, **R2 data pipeline freeze**, **R3 confirmatory training launch**, or **R4 result promotion / claim advancement**, automatically activate this profile for an independent audit (including `/redteam [R1|R2|R3|R4]`).
+> 2. **`exp-kit` Code Hard Gate (Experimental Workspaces Only)**: When `project.toml` sets `require_audit = true`, `expkit freeze`, `expkit launch --stage confirmatory`, and `expkit verdict <run_id> keep` refuse to run (`AUDIT_REQUIRED`) unless a matching `records/<project>/audits/R{2,3,4}__*.json` receipt matches the current Git/file `sha256`. Use `--stage scout` for isolated exploration.
+> 3. **Cross-Family Verification Iron Rule**: `R1` and `R4` require an independent cross-family reviewer plus raw-byte inspection on the experiment host; `R2` and `R3` require cross-family review whenever core mathematical/physical equations change. Hard gates block only formal freeze/confirmatory/keep transitions — never budgeted overnight scouting (`budget.json` / `MAX_NIGHT_PIVOTS=2`). Use academic peer-review phrasing (`Independent Verification / Falsification Check / Error-Slice Audit`) in cross-model prompts.
 
-## 敏感符号扩展（合并 `SKILL.md` §0.4 通用底座）
+## Extended Sensitive Symbol Regex (Merged with `SKILL.md` §0.4 Universal Floor)
 
 ```regex
 split|scaler|fit\(|mask|reduction|\.mean\(|\.sum\(|denom|fillna|default=|\.get\(|errors=.coerce|dropna|drop_duplicates|unit|convert|seed|metric|eval\(|no_grad
 ```
 
-## 通用物理与训练-评测一致性快检指针
-- **Train-Eval Tolerance Check**：核对训练与评测管线的特征缩放、坐标系、精度与掩码容差一致（同一批样本在 `eval()` 下前向复算偏差须 `<= 1e-5`，禁止训练/评测预处理分支漂移）。
-- **QC/MD Sanity Check**：涉及量子化学/分子动力学数据时，必查 SCF 收敛标志、虚频筛选、能量/力单位与正负号约定、能量守恒及几何塌缩/非物理键长异常值。
+## Universal Physical & Train-Eval Consistency Quick Pointers
+- **Train-Eval Tolerance Check**: Verify that training and evaluation pipelines use identical feature scaling, coordinate frames, precision, and mask tolerances (re-evaluating the same batch under `eval()` must match within `<= 1e-5`; forbid train/eval preprocessing drift).
+- **QC/MD Sanity Check**: For quantum chemistry / molecular dynamics data, verify SCF convergence flags, imaginary-frequency filters, energy/force units and sign conventions, energy conservation, and geometric collapse / unphysical bond-length outliers.
 
-## 1. 四大必审关卡：逐文件、逐行逻辑与原始字节实证清单
+## 1. Four Mandatory Audit Gates: File-by-File, Line-by-Line & Raw-Byte Evidence Checklist
 
-### R1 — 课题方案定稿与大版本升代（`01_*_Master_Plan.md` 新建或 `vX.0` 升代）
-- **必打开文件**：`01_*_Master_Plan.md`、实验机原始数据清单/磁盘文件、集群算力队列状态。
-- **核验两层方案**：确认 Master Plan `<= 80` 行且 `<= 16 KiB`（`plan_schema: 2`），只在 `phases/` 展开至多 1 张当前阶段合同卡，提前写好的后续阶段卡为零；运行 handoff `--lint`，确认当前卡通过五节结构（`GOAL/CONTEXT/OUTPUT/BOUNDARY/VERIFY`）与静态 `VERIFY` 检查。
-- **必交 ≤200 字最坏情形必拒备忘录**：先假设该方案将在顶会/顶刊被直接拒稿，用 ≤200 字直击最致命的 1–2 个物理、数据、泄漏或基线死穴及对应实测证伪路径。
-- **必跑 5 项实证核查（含 T1–T4 四关证伪）**：
-  1. **T4 磁盘真值与统计功效底数**：实查磁盘上真实存在且非空的过筛总样本数 $N_{\text{total}}$ 与目标难切片测试样本数 $N_{\text{slice,test}}$；校验 $N_{\text{slice,test}} \ge (1.96\sigma/\delta)^2$，不达标或关键物理条件缺失直接判 `FAIL / BLOCKED`。
-  2. **T1 数学物理 0 步对称性实测 & T3 训练–推理路径回放**：不训练直接核验核心表示/方程是否满足置换/旋转/守恒/立体化学约束（`T1`）；沿真实推理输入字段回放，确认部署时所有输入可得、无训练期特权标签悄悄泄漏（`T3`）。
-  3. **算力预算可行性**：核算 $\text{GPUh} = N_{\text{HPO}} \times N_{\text{seeds}} \times N_{\text{arms}} \times \text{epochs} \times t_{\text{epoch}} \le 50\%$ 可用预算。
-  4. **近 3 年文献撞车检索、代码优先四刀全文验真与静默归档**：先查本地文献库与 `<NOTES_DIR>` 已存体检笔记，再用 $\ge 3$ 组检索式查 Semantic Scholar / arXiv / ChemRxiv（2024–2026）。对 Top 3–5 篇高危工作必走一手瀑布（官方开源代码优先 $\rightarrow$ `arxiv.org/html` 或 `.tex` $\rightarrow$ 本地 PDF 跳页与公式截图 $\rightarrow$ 公开 PDF 切页工具）核实 4 刀位点（单反应重训 vs 跨反应泛化协议、定理/先验硬假设、元素范围与推理算力账单、末页 `Limitations`），合法 OA PDF 可归档并挂 $\le 8$ 行子笔记（暂存 `<NOTES_DIR>/.inbox_staging/`）；汇成《实证能力·缺口与可复用轮子热力矩阵》（标 `p.X / Prop.Y`，无全文标 `⚪ 仅摘要·禁判撞车`）；确属“同任务 + 同数据 + 同方法类”或重复自研现成轮子判 `FAIL`。
-  5. **T2 20 行傻瓜基线地板（Floor）与 Oracle 天花板夹逼**：在计划切分（全集 + 目标难切片）上实跑均值/中位数与 `Morgan/DRFP + kNN/RF` 地板分，并校验理想特征/实验噪声天花板提升空间；若简单基线已达标或 Oracle 天花板提不动，判 `FAIL`。
+### R1 — Plan Freeze & Major Version Bump (New `01_*_Master_Plan.md` or `vX.0` Upgrade)
+- **Files to Open**: `01_*_Master_Plan.md`, raw data manifest / on-disk files on the experiment host, and cluster compute queue state.
+- **Two-Layer Plan Audit**: Verify the Master Plan is `<= 80` lines and `<= 16 KiB` (`plan_schema: 2`), at most 1 live phase contract card exists in `phases/`, and zero future phase cards are pre-authored; run handoff `--lint` to verify the five-section schema (`GOAL/CONTEXT/OUTPUT/BOUNDARY/VERIFY`) and static `VERIFY` fence.
+- **Mandatory `<= 200`-Word Worst-Case Desk-Reject Memo**: Assume the plan will be desk-rejected at a top venue and write `<= 200` words pinpointing the 1–2 most fatal physical, data, leakage, or baseline flaws and their cheapest empirical falsification tests.
+- **5 Mandatory Empirical Checks (Including T1–T4 Falsification Gates)**:
+  1. **T4 On-Disk Ground Truth & Statistical Power Floor**: Verify actual non-empty filtered sample count $N_{\text{total}}$ and hard target-slice test count $N_{\text{slice,test}}$ on disk; verify $N_{\text{slice,test}} \ge (1.96\sigma/\delta)^2$. Mark `FAIL / BLOCKED` if underpowered or critical physical conditions are missing.
+  2. **T1 Zero-Step Mathematical/Physical Symmetry Probe & T3 Train-Inference Replay**: Verify without training that core representations/equations satisfy permutation/rotation/conservation/stereochemical constraints (`T1`); replay the real inference input schema to confirm every input is available at deployment with zero privileged training-label leakage (`T3`).
+  3. **Compute Budget Feasibility**: Verify $\text{GPUh} = N_{\text{HPO}} \times N_{\text{seeds}} \times N_{\text{arms}} \times \text{epochs} \times t_{\text{epoch}} \le 50\%$ of available budget.
+  4. **3-Year Literature Collision Audit, Code-First 4-Cut Primary Verification & Silent Archiving**: Check the local reference library and `<NOTES_DIR>` notes first, then query Semantic Scholar / arXiv / ChemRxiv (2024–2026) with `>= 3` queries. For the Top 3–5 high-risk works, follow the primary-source waterfall (official open-source code -> `arxiv.org/html` or `.tex` -> local PDF page jump & formula crops -> PDF page parser) across all 4 cuts (single-reaction retrain vs cross-reaction generalization protocol, hard theorem/prior assumptions, element coverage & inference compute cost, final-page `Limitations`). Archive legal OA PDFs with `<= 8`-line child notes (staged under `<NOTES_DIR>/.inbox_staging/`) and render the Capability/Gap/Reusable-Wheel Matrix (`p.X / Prop.Y`; mark abstract-only works as abstract-only and never claim collision). Mark `FAIL` on identical task + data + method class or reinvented off-the-shelf wheels.
+  5. **T2 20-Line Floor Baseline & Oracle Ceiling Bracket**: Run mean/median and `Morgan`/`DRFP` + kNN/RF floor baselines on the planned split (overall + target hard slice) and check headroom against the experimental noise / Oracle ceiling; mark `FAIL` if the simple floor already clears the goal or Oracle headroom is flat.
 
-### R2 — 数据处理与切分代码（解锁 `expkit freeze` 的前置硬门槛）
-- **必逐行精读的源码逻辑**（`prepare_and_eval/`、`*ingest*`、`*clean*`、`*split*`）：
-  1. **解析与列映射**：正则提取、表头对齐、文件编码与异常行显式行号报错（`CleanSmiles` / `parse_inputs_strict`）。
-  2. **物理单位与正负号换算**：逐行核对 `Eh ↔ kcal/mol ↔ kJ/mol ↔ eV`、`log/pX` 底数与能垒正负号约定，**手算复核至少 1 处转换系数**。
-  3. **过滤、去重与化学规则**：价态/电荷/配位数判据、去重主键、盐/溶剂剥离顺序与立体化学保留逻辑。
-  4. **零静默兜底扫描**：科学条件与真值列出现 `fillna`、`.get(k, default)`、`or 0`、`errors='coerce'` 或 `try/except` 吞错直接判 `FAIL`（缺数必须输出 `BLOCKED.json`）。
-- **必跑 5 项原始字节检验**：
-  1. **前 20 行并排溯源**：原始输入前 20 行与处理后前 20 行逐列比对数值量级、符号与单位。
-  2. **5 样本垂直穿透（含 $\ge 3$ 条边界样本）**：固定种子抽取 5 个样本（必含盐/混合物、立体异构、极端数值或缺失项边界），从原始日志/SI 页码 `Evidence` 一路手算追踪至终表。
-  3. **行数瀑布精确平账**：`原始总行数 - 各过滤步骤剔除数(附原因) == 最终行数`，差 1 行即判 `FAIL`。
-  4. **全列分布与防拷贝**：输出每列直方图、空值率、唯一值数、极值；过 `assert_physical_scale_and_disjoint`（防把 `xTB` 拷进 `DFT`），分类科学字段单一值占比 $>30\%$ 强制排查默认填充。
-  5. **零泄漏切分与负例必红**：`Train / Val / Test` 在全长 InChIKey、14 位连通性骨架块（防立体异构泄漏）及 Bemis–Murcko 骨架上交集严格为 `0`；跑 `locked/tests/` 负例谎言夹具必须红灯拦截。
+### R2 — Data Ingestion, Cleaning & Splitting Code (Hard Gate Unlocking `expkit freeze`)
+- **Mandatory Line-by-Line Source Audit** (`prepare_and_eval/`, `*ingest*`, `*clean*`, `*split*`):
+  1. **Parsing & Column Mapping**: Regex extraction, header alignment, file encodings, and explicit line-numbered errors on malformed rows (`CleanSmiles` / `parse_inputs_strict`).
+  2. **Physical Units & Sign Conventions**: Audit every `Eh <-> kcal/mol <-> kJ/mol <-> eV`, `log/pX` base, and barrier sign conversion line by line, **hand-verifying at least 1 conversion factor**.
+  3. **Filtering, Deduplication & Chemical Rules**: Valence/charge/coordination predicates, deduplication keys, salt/solvent stripping order, and stereochemistry retention.
+  4. **Zero Silent Fallbacks Scan**: Any `fillna`, `.get(k, default)`, `or 0`, `errors='coerce'`, or error-swallowing `try/except` on scientific conditions or ground-truth columns is an immediate `FAIL` (missing ground truth must emit `BLOCKED.json`).
+- **5 Mandatory Raw-Byte Checks**:
+  1. **First-20-Row Side-by-Side Trace**: Compare the first 20 raw input rows against the first 20 processed rows for magnitude, sign, and units.
+  2. **5-Sample Vertical Trace (Including `>= 3` Boundary Cases)**: Using a fixed seed, trace 5 samples (including salts/mixtures, stereoisomers, extreme values, or missing-field edge cases) by hand from raw log / SI page `Evidence` to the final table.
+  3. **Exact Row-Count Waterfall Reconciliation**: `raw_rows - sum(dropped_per_filter_with_reason) == final_rows`; even a 1-row discrepancy is `FAIL`.
+  4. **Full-Column Distributions & Anti-Copy Guard**: Print per-column histograms, null rates, unique counts, and extrema; run `assert_physical_scale_and_disjoint` (blocking `xTB`-copied-as-`DFT`); investigate any categorical scientific field where one value exceeds `30%` for silent default fills.
+  5. **Zero-Leakage Splits & Failing Negative Fixtures**: Verify `0` overlap across `Train / Val / Test` on full InChIKey, 14-char connectivity block (blocking stereoisomer leakage), and Bemis-Murcko scaffolds; run `locked/tests/` negative lie fixtures and confirm they fail red.
 
-### R3 — 深度学习模型、训练与评测代码（解锁 `expkit launch --stage confirmatory` 的前置硬门槛）
-- **必逐行精读的张量与循环源码**（`modules/mod_*.py`、`src/` 模型/Loss/评测）：
-  1. **子模块真接通与梯度流**：`__init__` 定义的每一层在 `forward` 均参与输出计算，无死分支、无覆盖写、无误加 `.detach()`。
-  2. **Padding / Attention Mask 极性与归一化**：`key_padding_mask` / `attn_mask` 透传至每一层消息传递与注意力；池化分母为真实有效原子/节点数（严禁对含 pad 零向量张量直接 `.mean(dim=1)`，核对 `True=保留` vs `True=屏蔽` 极性）。
-  3. **对称性与置换不变性**：图/集合读出对节点重排不变（禁 `x[:, 0]` 或跨节点 `flatten`），3D 模块满足旋转/平移不变或等变契约。
-  4. **Loss 掩码与有限值护栏**：Loss 仅在有效标签掩码上归约（禁 `nan_to_num(target, 0)`），每步强制 `if not torch.isfinite(loss): raise FloatingPointError(...)`。
-  5. **评测模式与固定分母锁**：`evaluate()` 同时开启 `model.eval()` + `torch.no_grad()`，评测 `DataLoader` 必为 `drop_last=False`，走 `evaluate_fixed_denominator` 锁死 `n_eval == n_expected`（严禁 `dropna` 或 `preds[~isnan(preds)]` 偷删失败预测）。
-  6. **预处理防泄漏**：Scaler / Normalizer / 词表仅在 `Train` 切分上 `fit` 并盖 `stamp_train_fit` 指纹戳。
-- **必跑 6 项运行期实证**：
-  - `assert_flag_off_identical`（开关关闭与 Baseline 逐位一致）
-  - `assert_flag_on_differs`（开关开启输出有差异且新分支反传梯度范数非零）
-  - `assert_mask_invariance`（同一样本 2 倍零填充 + 节点顺序打乱，输出误差 $\le 10^{-5}$）
-  - `assert_conditioning_used`（验证集打乱反应条件特征列 5 次，误差必须显著劣化；不掉点判 `FAIL`）
-  - `assert_train_fit_provenance`（保存均值方差与仅训练集重算一致至 $10^{-8}$，且与全表统计量不同）
-  - **Overfit-32 收敛铁证**：32 条固定样本关正则跑 $\le 500$ 步，`overfit32.log` 训练损失下降 $\ge 2$ 个数量级。
+### R3 — Deep Learning Model, Training & Evaluation Code (Hard Gate Unlocking `expkit launch --stage confirmatory`)
+- **Mandatory Line-by-Line Tensor & Loop Audit** (`modules/mod_*.py`, `src/` models / losses / eval):
+  1. **Live Submodule Wiring & Gradient Flow**: Every layer defined in `__init__` participates in `forward`, with zero dead branches, accidental overwrites, or stray `.detach()`.
+  2. **Padding / Attention Mask Polarity & Normalization**: `key_padding_mask` / `attn_mask` propagates through every message-passing and attention layer; pooling divides by true valid atom/node counts (forbid `.mean(dim=1)` over zero-padded tensors; verify `True=keep` vs `True=mask` polarity).
+  3. **Symmetry & Permutation Invariance**: Graph/set readouts are invariant to node permutation (forbid `x[:, 0]` or cross-node `flatten`); 3D modules obey exact rotational/translational invariance or equivariance contracts.
+  4. **Masked Loss & Finite-Value Guard**: Reduce loss strictly over valid target masks (forbid `nan_to_num(target, 0)`) and enforce `if not torch.isfinite(loss): raise FloatingPointError(...)` every step.
+  5. **Eval Mode & Fixed-Denominator Lock**: `evaluate()` enables both `model.eval()` and `torch.no_grad()`, eval `DataLoader` sets `drop_last=False`, and `evaluate_fixed_denominator` enforces `n_eval == n_expected` (forbid `dropna` or `preds[~isnan(preds)]` silently discarding failed predictions).
+  6. **Leakage-Free Preprocessing**: Fit scalers, normalizers, and vocabularies strictly on `Train` and record `stamp_train_fit` provenance.
+- **6 Mandatory Runtime Probes**:
+  - `assert_flag_off_identical` (flag off matches baseline bit-for-bit)
+  - `assert_flag_on_differs` (flag on changes output with non-zero backward gradient norm on the new branch)
+  - `assert_mask_invariance` (2x zero-padding + node permutation on the same sample stays within `<= 1e-5`)
+  - `assert_conditioning_used` (shuffling reaction-condition columns 5x on val must significantly degrade error; otherwise `FAIL`)
+  - `assert_train_fit_provenance` (saved mean/std matches train-only recomputation to `1e-8` and differs from full-dataset stats)
+  - **Overfit-32 Proof**: On 32 fixed samples with regularization disabled for `<= 500` steps, `overfit32.log` training loss drops by `>= 2` orders of magnitude.
 
-### R4 — 实验结果与科学结论晋升（解锁 `expkit verdict <run_id> keep` 与报喜的前置硬门槛）
-- **必打开核验的原始产物**：`runs/<run_id>/manifest.json`（干净 `git_sha`、`protected_tree_sha`、配置哈希与种子）、逐样本原始预测表、`CLAIMS.md`、`verdicts.jsonl`。
-- **必交 ≤200 字最坏情形必拒备忘录 & `DataRefuted` 自动 `KILL` 铁律**：直击最易被审稿人击穿的弱点；公平对照（同 HPO 预算、多 Seed、无实现 Bug）证明核心假设在预注册目标难切片上与基线打平或被击败时，直接判 `FAIL (DataRefuted -> Reject & Pivot)`，立即记入 `DEAD_ENDS.md`（行尾附 `killed_by= / evidence= / valid_under= / revive_if=<data|compute|tool|method|literature>:<非空条件>`），严禁拖延止损。
-- **必跑 5 项硬核对账**：
-  1. **脱离项目脚本独立重算指标**：从逐样本原始预测表独立重算全量指标（固定分母，计入失败样本），与 `final_metrics.json` 偏差 $>10^{-6}$ 判 `FAIL`。
-  2. **预注册目标难切片差分核验**：分别输出预注册目标难切片、互补切片与全集的 $\Delta\text{Metric}$（带 $n$ 与多 Seed 区间）；全集上涨但目标难切片持平/恶化定性为 Masked Regression，直接判 `FAIL`。
-  3. **同调参预算多 Seed 统计裁决（`compare_arms`）**：新模块与 Tuned Baseline 享完全相同 HPO 预算与选模准则，$\ge 3$ 个相同 Seed，按 `variance_mode` 分层验方差（`stochastic`/`multistart` 须 `std > 0`，`deterministic` 允许 `std == 0`），且 `compare_arms` 裁决为 `WIN`。
-  4. **Top-3 最大改善与 Top-3 最大错例个例物理溯源**：核查预测值物理量纲/区间，回溯原始分子与实验出处，排查训练集近邻拷贝。
-  5. **反常暴涨的标签打乱（Y-Scrambling）捷径排查**：涨幅 $>2\times$ 预期或突破实验重复噪声天花板时，用打乱后的训练集标签重训同管线——测试分未跌回均值傻瓜基线必有捷径泄漏，直接判 `FAIL`。
+### R4 — Experimental Results & Scientific Claim Promotion (Hard Gate Unlocking `expkit verdict <run_id> keep`)
+- **Mandatory Raw Artifacts to Inspect**: `runs/<run_id>/manifest.json` (clean `git_sha`, `protected_tree_sha`, config hash, seeds), per-sample raw prediction tables, `CLAIMS.md`, and `verdicts.jsonl`.
+- **Mandatory `<= 200`-Word Worst-Case Desk-Reject Memo & Automatic `DataRefuted` `KILL` Rule**: Target the single weakest point a reviewer can break. When a fair comparison (matched HPO budget, multi-seed, zero implementation bugs) ties or loses to baseline on the pre-registered hard target slice, mark `FAIL (DataRefuted -> Reject & Pivot)` and log immediately in `DEAD_ENDS.md` (with `killed_by= / evidence= / valid_under= / revive_if=<data|compute|tool|method|literature>:<non-empty condition>`); never delay stop-loss.
+- **5 Mandatory Raw Reconciliation Checks**:
+  1. **Independent Metric Recomputation Outside Project Scripts**: Recompute all metrics directly from per-sample raw prediction tables (fixed denominator, counting failures); discrepancy `> 1e-6` vs `final_metrics.json` is `FAIL`.
+  2. **Pre-Registered Hard Target-Slice Differential Audit**: Report $\Delta\text{Metric}$ (with $n$ and multi-seed spread) separately for the pre-registered hard slice, complementary slice, and overall set; overall gain with flat/regressed target slice is Masked Regression -> `FAIL`.
+  3. **Matched-HPO Multi-Seed Statistical Verdict (`compare_arms`)**: Same HPO budget and model selection criterion as Tuned Baseline, `>= 3` matched seeds, stratified variance check by `variance_mode` (`stochastic`/`multistart` requires `std > 0`, `deterministic` permits `std == 0`), and `compare_arms` verdict == `WIN`.
+  4. **Top-3 Largest Gains & Top-3 Worst Errors Physical Trace**: Verify physical units/ranges of predictions, trace back to raw molecules and experimental sources, and screen for training-set nearest-neighbor copying.
+  5. **Y-Scrambling Shortcut Audit on Anomalous Jumps**: Whenever gains exceed `2x` expectation or pierce the experimental noise ceiling, retrain the identical pipeline with shuffled training labels — if test performance fails to collapse to the mean floor baseline, a shortcut/leak exists -> `FAIL`.
 
-## 2. 一行命令签发 `exp-kit` 摘要凭证（通过审查后执行）
+## 2. Single-Command `exp-kit` Audit Receipt Issuance (Run After Full `PASS`)
 
-仅当审查全项 `PASS` 后，由总控在非构建模式（`EXPKIT_AGENT=0`）调用 `expkit record-audit`（绝不手搓 JSON）：
+Only after every item passes `PASS`, the coordinator runs `expkit record-audit` outside builder mode (`EXPKIT_AGENT=0`) — NEVER hand-craft audit JSON:
 
 ```bash
 <EXPKIT_VENV>/bin/expkit record-audit \

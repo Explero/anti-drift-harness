@@ -35,16 +35,25 @@ All components are modular. Install only the layers you need.
 
 ## 3. Install Layer 2 — Slim Maps & Core Skills
 
-1. Copy `rules/GEMINI.template.md` to your global Gemini instructions path (e.g., `~/.gemini/config/GEMINI.md`) and replace `<NOTES_DIR>`, `<REFERENCE_MANAGER>`, and `<COMPUTE_HANDBOOK_PATH>` with your local paths (or remove optional sections).
+1. Copy `rules/GEMINI.template.md` to your global Gemini instructions path (e.g., `~/.gemini/config/GEMINI.md`) and replace `<PROJECTS_ROOT>`, `<NOTES_DIR>`, `<REFERENCE_MANAGER>`, and `<COMPUTE_HANDBOOK_PATH>` with your local paths (or remove optional sections).
 2. Copy `rules/AGENTS.template.md` to your repository root as `AGENTS.md`.
-3. Copy any desired skills from `skills/gemini/` into your `~/.gemini/config/skills/` directory and replace `<SKILLS_DIR>` / `<NOTES_DIR>` placeholders in `SKILL.md`. Also copy `local-guard/hooks/baseline_anchor.py` into `~/.gemini/config/hooks/baseline_anchor.py` (or next to `extract_handoff_state.py`) so `--lint`/`--boot` always find the baseline anchor verifier.
-4. Optional: set `PIN_BOARD_DIR` if you want `/pin` boards stored in a central notes folder instead of `./ideas`:
+3. Copy any desired skills from `skills/gemini/` into your `~/.gemini/config/skills/` directory and replace `<SKILLS_DIR>`, `<PROJECTS_ROOT>`, and `<NOTES_DIR>` placeholders in `SKILL.md` and domain profiles. Also copy `local-guard/hooks/baseline_anchor.py` into `~/.gemini/config/hooks/baseline_anchor.py` (or next to `extract_handoff_state.py`) so `--lint`/`--boot` always find the baseline anchor verifier.
+4. **Unified Project Root & English-Internal Isolation (v3.3.2)**:
+   - Set `ANTI_DRIFT_PROJECTS_ROOT` (or pass `--projects-root <dir>` on `--init <project_slug>`) so every new coordinator workspace is scaffolded cleanly under `<PROJECTS_ROOT>/<project_slug>` (defaults portably to `./projects/<project_slug>` when unset; `--project-dir` remains supported for explicit overrides and is mutually exclusive with `--projects-root`):
+     ```bash
+     export ANTI_DRIFT_PROJECTS_ROOT="/path/to/projects"
+     python -B -O skills/gemini/handoff/scripts/extract_handoff_state.py --init my-project --gpu01-info N/A-local-only
+     ```
+   - `--init <project_slug>` enforces a strict ASCII slug (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, rejecting spaces, CJK, traversal, and Windows reserved names `CON`/`PRN`/`AUX`/`NUL`/`COM1`..`9`/`LPT1`..`9`) before touching disk.
+   - All newly scaffolded plans, phase contracts, rules, skills, and handoff batons are **100% English** (`(one-shot baton, <=50 lines)`, `- none`) while coordinators communicate with humans in plain ELI5 user language. Existing in-flight legacy Chinese batons continue passing `--lint` and `--boot` untouched, and cleanly upgrade to the canonical English header on `--write-auto` while preserving tail bytes bit-for-bit.
+5. Optional: set `PIN_BOARD_DIR` if you want `/pin` boards stored in a central notes folder instead of `./ideas`:
    ```bash
    export PIN_BOARD_DIR="/path/to/your/notes/ideas"
    ```
-5. Verify skill linters:
+6. Verify skill linters:
    ```bash
    python -B -O skills/gemini/handoff/tests/test_handoff_redteam.py
+   python -B -O skills/gemini/handoff/tests/test_v332_workspace_and_language.py
    python -B -O skills/gemini/pin/tests/test_pin_board.py
    ```
 
