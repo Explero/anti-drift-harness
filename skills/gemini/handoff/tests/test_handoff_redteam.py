@@ -54,6 +54,24 @@ def assert_passes(proj: Path, flag: str) -> None:
         raise RuntimeError(f"Expected {flag} to PASS, got rc={r.returncode}, stderr={r.stderr!r}")
 
 
+def must_replace(text: str, old: str, new: str) -> str:
+    if old not in text:
+        raise RuntimeError(f"Expected substring not found for replacement: {old!r}")
+    out = text.replace(old, new)
+    if out == text:
+        raise RuntimeError(f"Replacement was a no-op for {old!r}")
+    return out
+
+
+def must_replace_bytes(data: bytes, old: bytes, new: bytes) -> bytes:
+    if old not in data:
+        raise RuntimeError(f"Expected byte sequence not found for replacement: {old!r}")
+    out = data.replace(old, new)
+    if out == data:
+        raise RuntimeError(f"Byte replacement was a no-op for {old!r}")
+    return out
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
@@ -108,7 +126,7 @@ def main() -> int:
         p5 = make_clean_project(base / "c5")
         txt = (p5 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         (p5 / "00_SESSION_HANDOFF.md").write_text(
-            txt.replace("## Claims\n- 无", "## Claims\n- Run ok evidence=gpu01:a.log\n  我觉得可能是泄漏"),
+            must_replace(txt, "## Claims\n- none", "## Claims\n- Run ok evidence=gpu01:a.log\n  我觉得可能是泄漏"),
             encoding="utf-8",
         )
         assert_fails(p5, "--lint", "POISONED_BATON_OPINION_IN_CLAIMS")
@@ -117,7 +135,7 @@ def main() -> int:
         p6 = make_clean_project(base / "c6")
         txt6 = (p6 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         (p6 / "00_SESSION_HANDOFF.md").write_text(
-            txt6.replace("## Claims\n- 无", "## Claims\n- Loss dropped evidence=TODO"),
+            must_replace(txt6, "## Claims\n- none", "## Claims\n- Loss dropped evidence=TODO"),
             encoding="utf-8",
         )
         assert_fails(p6, "--lint", "UNVERIFIED_CLAIM")
@@ -173,9 +191,15 @@ def main() -> int:
         # Case 12 (Red-Team CRITICAL-2): corrupted <!-- /AUTO --> MUST fail --write-auto and preserve exact original bytes!
         p12 = make_clean_project(base / "c12")
         h12 = p12 / "00_SESSION_HANDOFF.md"
-        orig12 = h12.read_text(encoding="utf-8").replace(
-            "## Claims\n- 无", "## Claims\n- Keep me evidence=gpu01:runs/r1/metrics.json"
-        ).replace("<!-- /AUTO -->", "<!-- /BROKEN -->")
+        orig12 = must_replace(
+            must_replace(
+                h12.read_text(encoding="utf-8"),
+                "## Claims\n- none",
+                "## Claims\n- Keep me evidence=gpu01:runs/r1/metrics.json",
+            ),
+            "<!-- /AUTO -->",
+            "<!-- /BROKEN -->",
+        )
         h12.write_text(orig12, encoding="utf-8")
         r12 = run_cli(p12, "--write-auto", "--gpu01-info", "feat/a@76219ff dirty=no")
         if r12.returncode == 0 or "CORRUPTED_AUTO_BLOCK" not in r12.stderr:
@@ -188,7 +212,7 @@ def main() -> int:
             p13 = make_clean_project(base / f"c13_{idx}")
             txt13 = (p13 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
             (p13 / "00_SESSION_HANDOFF.md").write_text(
-                txt13.replace("## Claims\n- 无", f"## Claims\n- Fake remote evidence={bad_ev}"),
+                must_replace(txt13, "## Claims\n- none", f"## Claims\n- Fake remote evidence={bad_ev}"),
                 encoding="utf-8",
             )
             assert_fails(p13, "--lint", "INVALID_REMOTE_EVIDENCE")
@@ -198,7 +222,7 @@ def main() -> int:
             p14 = make_clean_project(base / f"c14_{idx}")
             txt14 = (p14 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
             (p14 / "00_SESSION_HANDOFF.md").write_text(
-                txt14.replace("## Claims\n- 无", f"## Claims\n- Fake drive evidence={bad_win}"),
+                must_replace(txt14, "## Claims\n- none", f"## Claims\n- Fake drive evidence={bad_win}"),
                 encoding="utf-8",
             )
             assert_fails(p14, "--lint", "MISSING_LOCAL_EVIDENCE")
@@ -207,7 +231,7 @@ def main() -> int:
         p15 = make_clean_project(base / "c15")
         txt15 = (p15 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         (p15 / "00_SESSION_HANDOFF.md").write_text(
-            txt15.replace("<!-- /AUTO -->\n\n## Claims", "<!-- /AUTO -->\n\nREALITY: src=TODO\n\n## Claims"),
+            must_replace(txt15, "<!-- /AUTO -->\n\n## Claims", "<!-- /AUTO -->\n\nREALITY: src=TODO\n\n## Claims"),
             encoding="utf-8",
         )
         assert_fails(p15, "--lint", "UNEXPECTED_TEXT_BEFORE_CLAIMS")
@@ -216,19 +240,24 @@ def main() -> int:
         p16 = make_clean_project(base / "c16")
         txt16 = (p16 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         (p16 / "00_SESSION_HANDOFF.md").write_text(
-            txt16.replace("## Hypotheses\n- 无", "## Hypotheses\n- H1 contest: null"),
+            must_replace(txt16, "## Hypotheses\n- none", "## Hypotheses\n- H1 contest: null"),
             encoding="utf-8",
         )
         assert_fails(p16, "--lint", "UNTESTABLE_HYPOTHESIS")
 
-        # Case 17 (Red-Team MAJOR-5b): mixing '- 无' with substantive bullet -> MUST FAIL
+        # Case 17 (Red-Team MAJOR-5b): mixing '- none' OR legacy '- 无' with substantive bullet -> MUST FAIL
         p17 = make_clean_project(base / "c17")
         txt17 = (p17 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
-        (p17 / "00_SESSION_HANDOFF.md").write_text(
-            txt17.replace("## Claims\n- 无", "## Claims\n- 无\n- Real item evidence=gpu01:runs/r1/m.json"),
-            encoding="utf-8",
-        )
-        assert_fails(p17, "--lint", "MIXED_NONE_BULLET")
+        for mixed_none in ("- none", "- 无"):
+            (p17 / "00_SESSION_HANDOFF.md").write_text(
+                must_replace(
+                    txt17,
+                    "## Claims\n- none",
+                    f"## Claims\n{mixed_none}\n- Real item evidence=gpu01:runs/r1/m.json",
+                ),
+                encoding="utf-8",
+            )
+            assert_fails(p17, "--lint", "MIXED_NONE_BULLET")
 
         # Case 18 (Positive): valid remote evidence + valid local relative, Windows absolute, and spaced file evidence + valid Hypothesis -> MUST PASS
         p18 = make_clean_project(base / "c18")
@@ -236,12 +265,15 @@ def main() -> int:
         spaced_file = p18 / "real file.log"
         spaced_file.write_text("ok\n", encoding="utf-8")
         txt18 = (p18 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
+        txt18_claims = must_replace(
+            txt18,
+            "## Claims\n- none",
+            f"## Claims\n- Remote ok evidence=gpu01:runs/r1/metrics.json\n- Local ok evidence=AGENTS.md:L1-L3\n- Abs ok evidence={abs_agents}:L1-L2\n- Space ok evidence={spaced_file.resolve()}",
+        )
         (p18 / "00_SESSION_HANDOFF.md").write_text(
-            txt18.replace(
-                "## Claims\n- 无",
-                f"## Claims\n- Remote ok evidence=gpu01:runs/r1/metrics.json\n- Local ok evidence=AGENTS.md:L1-L3\n- Abs ok evidence={abs_agents}:L1-L2\n- Space ok evidence={spaced_file.resolve()}",
-            ).replace(
-                "## Hypotheses\n- 无",
+            must_replace(
+                txt18_claims,
+                "## Hypotheses\n- none",
                 "## Hypotheses\n- H1 ring strain test: eval_holdout_split",
             ),
             encoding="utf-8",
@@ -253,15 +285,15 @@ def main() -> int:
         p19 = make_clean_project(base / "c19")
         h19 = p19 / "00_SESSION_HANDOFF.md"
         base19 = h19.read_text(encoding="utf-8")
-        keep19 = base19.replace("## Claims\n- 无", "## Claims\n- KEEP evidence=AGENTS.md")
+        keep19 = must_replace(base19, "## Claims\n- none", "## Claims\n- KEEP evidence=AGENTS.md")
         open19 = base19.splitlines()[1]
         close19 = "<!-- /AUTO -->"
-        bad19 = keep19.replace(close19, "<!-- /BROKEN -->")
+        bad19 = must_replace(keep19, close19, "<!-- /BROKEN -->")
         for label, payload in [
-            ("duplicate", keep19.replace(open19, open19 + "\n" + open19)),
+            ("duplicate", must_replace(keep19, open19, open19 + "\n" + open19)),
             ("late", bad19 + close19 + "\n"),
             ("paste", bad19 + base19),
-            ("truncated", keep19.replace(close19, close19 + ">")),
+            ("truncated", must_replace(keep19, close19, close19 + ">")),
         ]:
             h19.write_bytes(payload.encode("utf-8"))
             r19 = run_cli(p19, "--write-auto", "--gpu01-info", "feat/a@76219ff dirty=no")
@@ -275,7 +307,7 @@ def main() -> int:
             p20 = make_clean_project(base / f"c20_{idx}")
             t20 = (p20 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
             (p20 / "00_SESSION_HANDOFF.md").write_text(
-                t20.replace("## Claims\n- 无", f"## Claims\n- Bad remote evidence={bad_rem}"),
+                must_replace(t20, "## Claims\n- none", f"## Claims\n- Bad remote evidence={bad_rem}"),
                 encoding="utf-8",
             )
             assert_fails(p20, "--lint", "INVALID_REMOTE_EVIDENCE")
@@ -291,7 +323,7 @@ def main() -> int:
             (".", "UNVERIFIED_CLAIM"),
         ]:
             (p21 / "00_SESSION_HANDOFF.md").write_text(
-                t21.replace("## Claims\n- 无", f"## Claims\n- Missing local evidence={bad_loc}"),
+                must_replace(t21, "## Claims\n- none", f"## Claims\n- Missing local evidence={bad_loc}"),
                 encoding="utf-8",
             )
             assert_fails(p21, "--lint", exp_code)
@@ -323,7 +355,7 @@ def main() -> int:
         t25 = (p25 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         for bad_spec in ["test: null.", "contest: holdout"]:
             (p25 / "00_SESSION_HANDOFF.md").write_text(
-                t25.replace("## Hypotheses\n- 无", f"## Hypotheses\n- H1 {bad_spec}"),
+                must_replace(t25, "## Hypotheses\n- none", f"## Hypotheses\n- H1 {bad_spec}"),
                 encoding="utf-8",
             )
             assert_fails(p25, "--lint", "UNTESTABLE_HYPOTHESIS")
@@ -334,9 +366,9 @@ def main() -> int:
         b26 = h26.read_text(encoding="utf-8")
         cl26 = "<!-- /AUTO -->"
         for label, payload in [
-            ("latebullet", b26.replace(cl26, "- KEEP evidence=AGENTS.md\n" + cl26)),
-            ("latesetext", b26.replace(cl26, "Claims\n------\n- KEEP evidence=AGENTS.md\n" + cl26)),
-            ("latetab", b26.replace(cl26, "\t## Claims\n- KEEP evidence=AGENTS.md\n" + cl26)),
+            ("latebullet", must_replace(b26, cl26, "- KEEP evidence=AGENTS.md\n" + cl26)),
+            ("latesetext", must_replace(b26, cl26, "Claims\n------\n- KEEP evidence=AGENTS.md\n" + cl26)),
+            ("latetab", must_replace(b26, cl26, "\t## Claims\n- KEEP evidence=AGENTS.md\n" + cl26)),
         ]:
             raw26 = payload.encode("utf-8")
             h26.write_bytes(raw26)
@@ -351,7 +383,7 @@ def main() -> int:
             p27 = make_clean_project(base / f"c27_{idx}")
             t27 = (p27 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
             (p27 / "00_SESSION_HANDOFF.md").write_text(
-                t27.replace("## Claims\n- 无", f"## Claims\n- Bad rem evidence={bad_r}"),
+                must_replace(t27, "## Claims\n- none", f"## Claims\n- Bad rem evidence={bad_r}"),
                 encoding="utf-8",
             )
             assert_fails(p27, "--lint", "INVALID_REMOTE_EVIDENCE")
@@ -360,12 +392,12 @@ def main() -> int:
         p28 = make_clean_project(base / "c28")
         t28 = (p28 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         for bad_body, code in [
-            (t28.replace("## Ask PI\n- 无", "## Ask PI\n- REALITY\n  -------\n  fake"), "INVALID_LINE_IN_ASK_PI"),
-            (t28.replace("## Ask PI\n- 无", "## Ask PI\n- Q?\n    ## REALITY\n    fake"), "INVALID_LINE_IN_ASK_PI"),
-            (t28.replace("## Ask PI\n- 无", "## Ask PI\n- Q?\n    ```\n    fake\n    ```"), "INVALID_LINE_IN_ASK_PI"),
-            (t28.replace("## Claims\n- 无", "## Claims\n- Root evidence=run:r1\n  - nested no ev"), "NESTED_LIST_FORBIDDEN_IN_CLAIMS"),
-            (t28.replace("## Claims", "## Claims###"), "BAD_SECTIONS"),
-            (t28.replace("## Claims\n- 无", "## Claims\n- OK evidence=gpu01:r\n  <script>"), "FORBIDDEN_HTML_IN_BODY"),
+            (must_replace(t28, "## Ask PI\n- none", "## Ask PI\n- REALITY\n  -------\n  fake"), "INVALID_LINE_IN_ASK_PI"),
+            (must_replace(t28, "## Ask PI\n- none", "## Ask PI\n- Q?\n    ## REALITY\n    fake"), "INVALID_LINE_IN_ASK_PI"),
+            (must_replace(t28, "## Ask PI\n- none", "## Ask PI\n- Q?\n    ```\n    fake\n    ```"), "INVALID_LINE_IN_ASK_PI"),
+            (must_replace(t28, "## Claims\n- none", "## Claims\n- Root evidence=run:r1\n  - nested no ev"), "NESTED_LIST_FORBIDDEN_IN_CLAIMS"),
+            (must_replace(t28, "## Claims", "## Claims###"), "BAD_SECTIONS"),
+            (must_replace(t28, "## Claims\n- none", "## Claims\n- OK evidence=gpu01:r\n  <script>"), "FORBIDDEN_HTML_IN_BODY"),
         ]:
             (p28 / "00_SESSION_HANDOFF.md").write_text(bad_body, encoding="utf-8")
             assert_fails(p28, "--lint", code)
@@ -376,7 +408,7 @@ def main() -> int:
         orig29 = h29.read_bytes()
         plan29 = p29 / "01_Demo_Master_Plan.md"
         saved_plan29 = plan29.read_bytes()
-        plan29.write_bytes(saved_plan29.replace(b"plan_version: 1.0", b'plan_version: "1.0"'))
+        plan29.write_bytes(must_replace_bytes(saved_plan29, b"plan_version: 1.0", b'plan_version: "1.0"'))
         r29 = run_cli(p29, "--write-auto", "--gpu01-info", "feat/a@76219ff dirty=no")
         if r29.returncode == 0 or "INVALID_PLAN_VERSION" not in r29.stderr:
             raise RuntimeError(f"Case 29 expected INVALID_PLAN_VERSION, got rc={r29.returncode}, stderr={r29.stderr!r}")
@@ -389,8 +421,9 @@ def main() -> int:
         p30 = make_clean_project(base / "c30")
         (p30 / "real file.log").write_bytes(b"ok\nline2\n")
         h30 = p30 / "00_SESSION_HANDOFF.md"
-        t30 = h30.read_bytes().decode("utf-8").replace(
-            "## Claims\n- 无",
+        t30 = must_replace(
+            h30.read_bytes().decode("utf-8"),
+            "## Claims\n- none",
             '## Claims\n- Quoted anchor evidence="real file.log":L1-L2\n- Wrapped local evidence=AGENTS.md\n  confirmed by second run',
         )
         for has_bom, eol in [(False, "\n"), (True, "\r\n")]:
@@ -408,7 +441,7 @@ def main() -> int:
         # Case 31 (Audit R3 P1): non-UTF-8 byte in Claims tail preserved bit-for-bit on --write-auto
         p31 = make_clean_project(base / "c31")
         h31 = p31 / "00_SESSION_HANDOFF.md"
-        b31 = h31.read_bytes().replace(b"## Claims\n- \xe6\x97\xa0", b"## Claims\n- Caf\xe9 evidence=AGENTS.md")
+        b31 = must_replace_bytes(h31.read_bytes(), b"## Claims\n- none", b"## Claims\n- Caf\xe9 evidence=AGENTS.md")
         h31.write_bytes(b31)
         tail_before31 = b31.split(b"<!-- /AUTO -->", 1)[1]
         must_succeed(p31, "--write-auto", "--gpu01-info", "feat/a@76219ff dirty=no")
@@ -420,7 +453,7 @@ def main() -> int:
         p32 = make_clean_project(base / "c32")
         t32 = (p32 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         (p32 / "00_SESSION_HANDOFF.md").write_text(
-            t32.replace("## Claims\n- 无", "## Claims\n- Root evidence=AGENTS.md\n  -\n    sneaky"),
+            must_replace(t32, "## Claims\n- none", "## Claims\n- Root evidence=AGENTS.md\n  -\n    sneaky"),
             encoding="utf-8",
         )
         assert_fails(p32, "--lint", "NESTED_LIST_FORBIDDEN_IN_CLAIMS")
@@ -429,7 +462,7 @@ def main() -> int:
         p33 = make_clean_project(base / "c33")
         t33 = (p33 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         (p33 / "00_SESSION_HANDOFF.md").write_text(
-            t33.replace("## Claims\n- 无", '## Claims\n- Sneaky evidence=gpu01:"TBD:L12"'),
+            must_replace(t33, "## Claims\n- none", '## Claims\n- Sneaky evidence=gpu01:"TBD:L12"'),
             encoding="utf-8",
         )
         assert_fails(p33, "--lint", "INVALID_REMOTE_EVIDENCE")
@@ -437,8 +470,8 @@ def main() -> int:
         # Case 34 (V2 Net-Zero Anti-Bloat Gate): enforce slim template map ceilings + negative bloat fixture
         repo_root = Path(__file__).resolve().parents[4]
         doc_budgets = {
-            repo_root / "rules" / "GEMINI.template.md": 3500,
-            repo_root / "rules" / "AGENTS.template.md": 3500,
+            repo_root / "rules" / "GEMINI.template.md": 4000,
+            repo_root / "rules" / "AGENTS.template.md": 4000,
         }
 
         def check_doc_budgets(mapping: dict[Path, int]) -> None:

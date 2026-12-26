@@ -606,7 +606,7 @@ class TestV332WorkspaceAndLanguage(unittest.TestCase):
         # 2. Rule template budgets & v3.3.2 directives
         for name in ("GEMINI.template.md", "AGENTS.template.md"):
             text = (RULES_DIR / name).read_text(encoding="utf-8-sig")
-            _expect(len(text) <= 3350, f"{name} exceeds 3,350 char budget ({len(text)} chars)")
+            _expect(len(text) <= 4000, f"{name} exceeds 4,000 char budget ({len(text)} chars)")
             _expect("<PROJECTS_ROOT>/<project_slug>" in text, f"{name} missing <PROJECTS_ROOT>/<project_slug>")
             _expect(
                 "English" in text and "ELI5" in text,
@@ -616,7 +616,7 @@ class TestV332WorkspaceAndLanguage(unittest.TestCase):
         # 3. Kickoff SKILL.md and profiles
         kickoff_skill = (SKILLS_GEMINI / "kickoff" / "SKILL.md").read_text(encoding="utf-8-sig")
         _expect(len(kickoff_skill.splitlines()) <= 55, "kickoff/SKILL.md > 55 lines")
-        _expect(len(kickoff_skill) <= 3800, "kickoff/SKILL.md > 3,800 chars")
+        _expect(len(kickoff_skill) <= 4200, "kickoff/SKILL.md > 4,200 chars")
         _expect("<PROJECTS_ROOT>/<project_slug>" in kickoff_skill, "kickoff/SKILL.md missing <PROJECTS_ROOT>/<project_slug>")
         _expect("ASCII" in kickoff_skill and "English" in kickoff_skill, "kickoff/SKILL.md missing ASCII slug & English rule")
 

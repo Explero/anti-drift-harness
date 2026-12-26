@@ -1,9 +1,9 @@
 # Kickoff Domain Profile — AI Agent, Harness & Eval Systems
 
 ## Initialization Mode
-- Always initialize with `--gpu01-info N/A-local-only`:
+- Always initialize under `<PROJECTS_ROOT>/<project_slug>` (strict ASCII slug, no spaces/CJK) with `--gpu01-info N/A-local-only` (or set `ANTI_DRIFT_PROJECTS_ROOT`):
   ```bash
-  python -B -O "<SKILLS_DIR>/handoff/scripts/extract_handoff_state.py" --project-dir "<ProjectDir>" --init <ProjectName> --gpu01-info N/A-local-only
+  python -B -O "<SKILLS_DIR>/handoff/scripts/extract_handoff_state.py" --projects-root "<PROJECTS_ROOT>" --init <project_slug> --gpu01-info N/A-local-only
   ```
 
 ## Framing Checks

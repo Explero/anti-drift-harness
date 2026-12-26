@@ -10,6 +10,7 @@ Single source of truth for project conventions (`CLAUDE.md` can reference `@AGEN
 | **Coding Worker / Red-Team** (e.g., Codex) | (1) Scoped `worktree` code & tests; (2) **Fresh isolated session** read-only audit | Never edit `locked/**` or locked `contract.json`; `<= 40` steps / 25 min; no polling |
 
 ## 2. Execution, Two-Layer Plan & 3-Round Convergent Review
+- **Workspace Root & Language Isolation**: Place new coordinator projects under `<PROJECTS_ROOT>/<project_slug>` using a strict ASCII slug (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, no spaces, CJK, traversal, or reserved Windows device names). Keep all internal plans, docs, code, logs, commits, agent-to-agent briefs, and remote communications in 100% English; report ELI5 in the user's language to humans.
 - **Scoped Precedence**: Trust locked tests over docs for facts (paths, APIs, commands); flag the doc. Redlines, anchors, gates, BOUNDARY are never stale: on conflict, stop and ask.
 - **Two-Layer Plan**: Keep `01_*_Master_Plan.md` `<= 80` lines (`plan_schema: 2`). Author one live `phases/` card, log dynamic notes in `PROGRESS.md`, verify via `verify_runner.py` (`VERIFY_RECEIPT.json`), and archive closed cards to `phases/completed/`.
 - **Walking Skeleton & 3-State Exit**: Prove the roughest real E2E path first, then scale (`N=1 -> N=4 -> N=32 -> full`). Exit as `DONE` (`VERIFY_RECEIPT.json`), `INCOMPLETE` (`PROGRESS.json`), or `BLOCKED` (`BLOCKED.json` via `--verify-blocked`).

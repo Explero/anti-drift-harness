@@ -1,28 +1,28 @@
 # Kickoff Domain Profile — Scientific ML & Chemistry (`S0`/`S3` + `exp-kit`)
 
-> **适用节点**：仅在 **S0 课题首次冻结前**（`expkit freeze` 之前）或 **S3 同假设连败触发 `PREMISE_STALL` 需换路线** 时启用。只做认知对齐、跑几分钟原型与立 `contract.json` 草案，**不写正式训练代码**。
+> **Applicable Gates**: Invoke ONLY at **S0 before initial project freeze** (prior to `expkit freeze`) or **S3 after repeated same-hypothesis failures trigger `PREMISE_STALL`** requiring a route pivot. Perform framing, minutes-long floor prototyping, and `contract.json` drafting only — **no production training code**.
 
-## 1. 钉住问题、竞争解释与 Walking Skeleton 基线
-1. **先查再问 + 人类先手**：先查本地文献库、`<NOTES_DIR>` 与 `DEAD_ENDS.md`；凡查库/跑统计可知的事实不反问用户。若描述对应多个子任务，用 ≤200 字大白话对齐口径与代价；先收 PI 直觉，过“换名词空壳自检”。
-2. **竞争解释与防循环验证**：从失败/掉点切入时，列 ≥3 类竞争解释（数据泄漏/噪声、管线 Bug、基线欠调、真实机制瓶颈）与最便宜区分检验（`test_split ≠ discovery_slice`，含真阴性对照）；从新方向切入时追问“真机会还是无数据死坑”及“物理上限还是旧表示假象”。
-3. **四刀验真与最糙端到端骨架**：外部候选/撞车 Top 3–5 篇复用 `/paper` 四刀瀑布与 HTML 热力矩阵（禁凭摘要判撞车）。数据就绪时先跑 20 行便宜强基线（如 `DRFP/Morgan + Ridge/RF` 严格分组切分）并设计**最糙端到端 Walking Skeleton**，确认投入紧扣核心端到端目标而非沉溺单子问题。
+## 1. Ground the Problem, Competing Explanations & Walking Skeleton Baseline
+1. **Inspect First + Human Intuition First**: Inspect the local reference library, `<NOTES_DIR>`, and `DEAD_ENDS.md` before asking anything; never ask facts checkable via disk lookup or a quick stat script. If the request spans multiple sub-tasks, lay out their scope and cost in plain language (`<= 200` words); capture PI intuition first and pass a terminology-swap empty-shell check.
+2. **Competing Explanations & Anti-Circular Validation**: When entering from a failure or metric drop, list `>= 3` competing explanations (data leakage/noise, pipeline bug, undertuned baseline, true mechanistic bottleneck) paired with the cheapest distinguishing test (`test_split != discovery_slice`, including a true negative control). When entering a new direction, probe whether it is a real opportunity or a zero-data dead end, and a true physical ceiling or a legacy-representation artifact.
+3. **4-Cut Primary Verification & Roughest E2E Skeleton**: For the Top 3–5 candidate or colliding papers, reuse the `/paper` 4-cut primary-source waterfall and HTML capability matrix (never judge collision from abstracts alone). Once data is ready, run a 20-line cheap floor baseline (e.g., `DRFP`/`Morgan` + Ridge/RF under strict grouped splits) and design the roughest end-to-end **Walking Skeleton** tied to the final objective rather than an isolated proxy sub-task.
 
-## 2. 防同质发散与 ≤3 张指挥官概念卡
-1. **双模型发散**：确认非 Bug/噪声天花板后，用 Gemini + Claude 新鲜上下文从 2 个互补视角发散，过滤“代理指标 ≠ 真实化学目标”的假好点子；探索期不提前逼收口。
-2. **≤3 张概念卡（每张 ≤4 行）**：只挑当前决定生死的 ≤3 个核心概念（全集转 `/reframe`）：
-   - ① 一句话人话定义；
-   - ② `<NOTES_DIR>` 笔记或 `concepts/` 玩具代码路径；
-   - ③ 有论文/笔记出处的化学失效边界；
-   - ④ 学会后指挥 AI 的一句杠杆话术。
+## 2. Anti-Homogeneous Divergence & `<= 3` Commander Concept Cards
+1. **Cross-Model Divergence**: Once bug and noise ceilings are ruled out, diverge from two complementary perspectives using fresh Gemini + Claude contexts to filter out false-good ideas where proxy metrics diverge from the true chemical objective; do not prematurely force convergence during exploration.
+2. **`<= 3` Concept Cards (`<= 4` lines each)**: Pick only the `<= 3` make-or-break concepts needed right now (defer the full 8–12 term glossary to `/reframe`):
+   - (1) One-sentence plain-language definition;
+   - (2) Path to a verified note in `<NOTES_DIR>` or runnable toy script under `concepts/`;
+   - (3) Cited chemical failure boundary from primary papers/notes;
+   - (4) One concrete steering phrase to direct AI execution.
 
-## 3. 拍板收口与实验仓初始化
-1. **初始化协调骨架（严禁省略 `--gpu01-info`）**：
-   - S0 在本机运行（**必须显式传 `--gpu01-info`**，否则会静默回退为 `N/A-local-only` 导致漏掉远端 `gpu01` 检查清单）：
+## 3. Sign-Off Close-Out & Experiment Workspace Initialization
+1. **Initialize Coordinator Workspace Under `<PROJECTS_ROOT>/<project_slug>` (NEVER omit `--gpu01-info`)**:
+   - Choose a strict ASCII slug (`[A-Za-z0-9_-]`, `<= 64` chars, no spaces/CJK) and run locally with an **explicit `--gpu01-info`** (omitting it silently falls back to `N/A-local-only` and skips the remote `gpu01` checklist):
      ```bash
-     python -B -O "<SKILLS_DIR>/handoff/scripts/extract_handoff_state.py" --project-dir "<ProjectDir>" --init <ProjectName> --gpu01-info "<branch>@<sha> dirty=no"
+     python -B -O "<SKILLS_DIR>/handoff/scripts/extract_handoff_state.py" --projects-root "<PROJECTS_ROOT>" --init <project_slug> --gpu01-info "<branch>@<sha> dirty=no"
      ```
-   - 在实验工作区运行 `expkit init-project` 生成含 `contract.json` 模板（`claim_id`、`core_e2e_goal`、`domain_redlines`、`min_clusters`、`alpha`、`passes: false`）、`locked/` 与 Git 钩子的实验仓；
-   - S3 换路线同步升 `plan_version` 并过 `--lint`。
-2. **锁定两层方案**：把预注册、硬锚点与 If-Then 止损门槛写进 `<= 80` 行的 Master Plan（`plan_schema: 2`）。S0 只写 `Phase_0_Contract.md`；Phase 1 及之后逐张展开，先查实上一阶段的完成凭据（如 `VERIFY_RECEIPT.json`）和真实错例切片。
-3. **分歧实测裁决**：实现分歧不文字争论 >1 轮，直接拿 32 样本真实切片跑 5 分钟对比定胜负。
-4. **跑前预测与探索启动**：请 PI 补一句**跑前预测**记入预注册后，再交由执行通道开工（探索期用 `expkit launch --stage scout`）。
+   - In the remote experiment workspace, run `expkit init-project` to scaffold the `contract.json` template (`claim_id`, `core_e2e_goal`, `domain_redlines`, `min_clusters`, `alpha`, `passes: false`), `locked/`, and Git hooks.
+   - On an S3 route pivot, bump `plan_version` and pass `--lint`.
+2. **Lock the Two-Layer Plan**: Write pre-registration, hard anchors, and If-Then stop gates into the `<= 80`-line Master Plan (`plan_schema: 2`) in English. At S0 author ONLY `Phase_0_Contract.md`; author Phase 1+ one card at a time only after inspecting prior completion receipts (`VERIFY_RECEIPT.json`) and real error slices.
+3. **Empirical Dispute Resolution**: Never argue implementation disagreements in prose for `> 1` round — run a 5-minute comparison on a real 32-sample slice to decide.
+4. **Pre-Run Prediction & Scout Launch**: Ask the PI to record a one-sentence **pre-run prediction** in pre-registration before handing off to execution (use `expkit launch --stage scout` during exploration).

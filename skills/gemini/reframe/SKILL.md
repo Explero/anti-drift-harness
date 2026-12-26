@@ -8,41 +8,41 @@ description: >-
 disable-model-invocation: true
 ---
 
-# `/reframe` — 提炼专家术语与指挥杠杆（词汇与跨领域类比单一真相源）
+# `/reframe` — Extract Expert Vocabulary & Steering Levers (Single Source of Truth)
 
-> **边界**：本 Skill 只做“建立 8–12 个精准专业词汇 + 邻近领域同构类比与破产边界”，不替代通用提示词深化（`/sharpen`）或 S0/S3 通用项目立项与路线破局（`/kickoff`）。
+> **Boundary**: This skill builds ONLY **8–12 precise expert terms + isomorphic neighboring-field analogies and breakdown boundaries**. It does NOT replace general prompt deepening (`/sharpen`) or S0/S3 universal project framing and route pivots (`/kickoff`).
 
-从用户现有的文件、代码与原话描述出发（绝不靠空洞摘要套模板），教会用户所做之事的**精准专家词汇与操控 AI 的方向盘**。若涉及科学计算或深度学习，优先检索并锚定本地知识库 `<NOTES_DIR>`（论文精读笔记与 `concepts/` 下的可运行玩具代码）。
+Start from the user's actual files, code, and verbatim problem statement (never fill a generic template from vague summaries), and equip the user with the **exact expert terms and steering handles** needed to direct AI systems. For scientific computing or deep learning, search and anchor against the local knowledge base `<NOTES_DIR>` (full-text paper notes and runnable toy code under `concepts/`).
 
-## 执行步骤
+## Execution Steps
 
-### 0. 问题消歧（防做错题，必做）
-如果用户的模糊描述可能对应 **2–3 个完全不同的底层问题**（例如“做反应预测”可能是正向产物生成、单步逆合成、产率/条件回归、或 3D 过渡态与活化能预测），**先拆开列出这 2–3 个问题**：
-- 每个问题给出它的**唯一精准专业名称** + **一眼区分它们的判别特征/实验代价**；
-- 明确说明你接下来针对其中最匹配的哪一个展开，并给出一句话理由（若用户本意是另一个，可随时切换）。
+### 0. Problem Disambiguation (Mandatory — Prevent Solving the Wrong Problem)
+If the user's rough description could map to **2–3 distinct underlying problems** (e.g., "reaction prediction" could mean forward product generation, single-step retrosynthesis, yield/condition regression, or 3D transition-state and barrier prediction), **split and list all 2–3 problems first**:
+- Give each problem its **exact canonical name** + the **discriminating feature / experimental cost** that separates them at a glance;
+- State explicitly which one best matches the current goal with a 1-sentence justification (so the user can switch immediately if they meant another).
 
-### 1. 提炼 8–12 个高杠杆专家术语（按“对最终造出来的系统改变程度”降序排列，分两层防填鸭）
-将 8–12 个术语按影响力从大到小排序，并显式分为两层呈现：
-- **第一层（Top 3 生死核心词 —— 开工前必懂）**：直接决定评测切分、架构底座或课题成败的前 3 个词；
-- **第二层（5–9 个进阶控制词 —— 后续迭代按需查阅）**：在具体模块设计、排障与消融阶段发挥作用的控制词。
+### 1. Extract 8–12 High-Leverage Expert Terms (Ranked by Impact, Split into Two Tiers)
+Order the 8–12 terms by how strongly they change the final system, presented in two tiers to avoid info-dumping:
+- **Tier 1 (Top 3 Make-or-Break Terms — Know Before Building)**: Terms that directly govern evaluation splits, core architecture, or project viability;
+- **Tier 2 (5–9 Control Terms — Reference During Iteration)**: Terms used for module design, debugging, and ablations.
 
-**每个术语必须严格包含以下 4 要素（写不出第 4 要素的词直接剔除，禁止凑数）**：
-1. **术语名称 + 一句话人话定义**：不掉书袋，像资深师兄当面大白话讲透本质；
-2. **对应你原话里的哪部分**：指出它精准命名了用户刚才哪句模糊描述或痛点；
-3. **真实可核验锚点**：
-   - 优先链接本地知识库已核验笔记（如 `[[Domain_Benchmark_Note]]`）或 `concepts/` 可运行玩具脚本（如 `<NOTES_DIR>/concepts/optimal_transport/sinkhorn_min.py`，提示改哪个参数能亲眼看到现象）；
-   - 若引用外部开源项目或论文，**必须先亲自核验链接真实存在且确实按此含义使用该词**，无法核验的引用直接删掉，严禁编造。
-4. **指挥官杠杆（学会它你能怎么指挥 AI）**：给出一句用户学会该词后，可以直接用来指令、约束或拆穿 AI 敷衍方案的具体话术。
+**Every term MUST contain all 4 elements below (drop any term that lacks element #4; never pad):**
+1. **Term Name + One-Sentence Plain Definition**: Explain the core mechanism clearly without jargon bloat;
+2. **Mapping to the User's Own Words**: Point out which vague phrase or pain point in the user's prompt this term names precisely;
+3. **Verifiable Grounded Anchor**:
+   - Prefer linking verified local notes in `<NOTES_DIR>` (e.g., `[[Domain_Benchmark_Note]]`) or runnable toy scripts in `concepts/` (e.g., `<NOTES_DIR>/concepts/optimal_transport/sinkhorn_min.py`, noting which parameter to tweak to observe the effect directly);
+   - When citing external open-source repos or papers, **verify directly that the link exists and uses the term with this exact meaning**; delete unverified citations rather than inventing them.
+4. **Commander Steering Lever**: Give one concrete directive the user can speak or paste to constrain AI plans or expose hand-wavy shortcuts.
 
-### 2. 借用 2–3 个邻近领域的同构解法（严防类比幻觉）
-挑选 2–3 个在其他名字下解过相同数学/结构问题的邻近领域。对每一个明确写出：
-- **什么能搬过来**（同构的核心机制）；
-- **类比在哪里破产**（在当前领域——尤其是化学中的原子置换对称性、电子/质量守恒、对映体手性坍缩、骨架 OOD 等物理约束下——哪里会失效）；
-- **带回哪些精准词汇**。
-> **硬红线**：任何“类比破产点”必须有明确机理依据或论文/笔记出处支撑；拿不准或无实据的类比整条丢弃，绝不硬编充权威。
+### 2. Borrow 2–3 Isomorphic Solutions from Neighboring Fields (Zero Analogy Hallucination)
+Select 2–3 neighboring fields that solve the same mathematical or structural problem under a different name. For each, state explicitly:
+- **What transfers cleanly** (the shared mathematical/structural mechanism);
+- **Where the analogy breaks down** (under domain constraints such as atomic permutation symmetry, mass/charge conservation, enantiomer chirality collapse, or scaffold OOD shifts);
+- **Which exact vocabulary transfers back**.
+> **Hard Redline**: Every breakdown boundary MUST have an explicit mechanistic or cited paper/note basis; drop any analogy whose failure mode cannot be verified.
 
-### 3. 点出“你没提但决定成败”的盲区
-用 2–3 条短句点出用户原话未提及、但审稿人或真实运行一定会卡住的关键点（如廉价强基线对照、标签噪声地板、数据泄漏切分口径）。
+### 3. Surface Unstated Make-or-Break Blind Spots
+List 2–3 crisp bullets naming critical failure points the user did not mention that reviewers or production runs will hit immediately (e.g., cheap floor baselines, label-noise ceilings, leakage-free split definitions).
 
-### 4. 用精准专家语言重写需求描述
-用上面刚建立的精准词汇，把用户最初的粗糙描述重写为一段**紧凑、无歧义、可直接交给架构/实验流程（如 `/kickoff`）推进的专家级需求陈述**。全程零废话、零凑数。
+### 4. Rewrite the Specification in Expert Steering Language
+Using the newly established terms, rewrite the user's rough statement into a **compact, unambiguous expert specification ready to hand straight into architecture or `/kickoff` framing** — zero filler, zero padding.

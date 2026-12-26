@@ -33,7 +33,7 @@ disable-model-invocation: true
 - Present **at most 2–3 irreversible strategic questions** (each with a concrete recommendation and empirical evidence), then **stop for user sign-off**.
 
 ## 4. Post-Sign-Off Close-Out (Two-Layer Plan + Contract Draft)
-1. **Initialize Workspace**: Run `extract_handoff_state.py --init <ProjectName> --gpu01-info <profile_value>` using the `--gpu01-info` rule from the active domain profile.
+1. **Initialize Workspace (`<PROJECTS_ROOT>/<project_slug>`)**: Choose a strict ASCII slug (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, no spaces, CJK, traversal, or reserved Windows device names) and run `extract_handoff_state.py --projects-root "<PROJECTS_ROOT>" --init <project_slug> --gpu01-info <profile_value>` (or set `ANTI_DRIFT_PROJECTS_ROOT`) using the `--gpu01-info` rule from the active domain profile. Keep all internal plans, phase contracts, logs, and agent/remote briefs in **100% English**; report to the human user in plain ELI5 user language.
 2. **Lock Two-Layer Plan**: Author the frozen `<= 80`-line `plan_schema: 2` Master Plan (`01_*_Master_Plan.md`) and **ONLY** `phases/Phase_0_Contract.md` (`GOAL`/`CONTEXT`/`OUTPUT`/`BOUNDARY` with `### Threat Model & Non-Goals` under `## BOUNDARY`, plus an executable `VERIFY` block using `verify_runner.py`). Leave later phases unauthored until prior receipts are inspected.
 3. **Draft Execution Artifacts**: Create `PROGRESS.md` (dynamic observations log) and draft `contract.json` (plus any profile-specific hooks/anchors).
 4. **Cap Prose Debate**: Never argue implementation disagreements for more than 1 round in prose — settle them on a small real slice.
