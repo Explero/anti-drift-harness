@@ -1,0 +1,84 @@
+# Redteam Domain Profile — Scientific ML & Chemistry (`R1–R4` + `exp-kit`)
+
+> **双层自动锁**：
+> 1. **总控自动唤醒（Layer 1）**：推进到 **R1 方案定稿/大升代**、**R2 数据管线冻结**、**R3 正式确认训练**、**R4 实验报喜与论点晋升** 四节点时，必须自动激活本 profile 发起独立审查（含 `/redteam [R1|R2|R3|R4]`）。
+> 2. **`exp-kit` 代码硬门禁（仅实验工作区）**：`project.toml: require_audit = true` 时，无匹配当前 Git/文件 `sha256` 的 `records/<project>/audits/R{2,3,4}__*.json` 凭证，`expkit freeze`、`expkit launch --stage confirmatory` 与 `expkit verdict <run_id> keep` 直接拒跑（`AUDIT_REQUIRED`）；探索期可用 `--stage scout` 隔离试水。
+> 3. **异构复核铁律**：`R1` 与 `R4` 强制拉独立异构模型家族复核 + 实验机磁盘原始字节实测；`R2` 与 `R3` 涉及核心数学/物理方程同步拉异构模型复核；本硬门禁仅阻断正式冻结/确认/晋升，绝不阻断预算内夜间探索（`budget.json` / `MAX_NIGHT_PIVOTS=2`）。跨模型评审提示词统一使用学术同行评审术语（`Independent Verification / Falsification Check / Error-Slice Audit`）。
+
+## 敏感符号扩展（合并 `SKILL.md` §0.4 通用底座）
+
+```regex
+split|scaler|fit\(|mask|reduction|\.mean\(|\.sum\(|denom|fillna|default=|\.get\(|errors=.coerce|dropna|drop_duplicates|unit|convert|seed|metric|eval\(|no_grad
+```
+
+## 通用物理与训练-评测一致性快检指针
+- **Train-Eval Tolerance Check**：核对训练与评测管线的特征缩放、坐标系、精度与掩码容差一致（同一批样本在 `eval()` 下前向复算偏差须 `<= 1e-5`，禁止训练/评测预处理分支漂移）。
+- **QC/MD Sanity Check**：涉及量子化学/分子动力学数据时，必查 SCF 收敛标志、虚频筛选、能量/力单位与正负号约定、能量守恒及几何塌缩/非物理键长异常值。
+
+## 1. 四大必审关卡：逐文件、逐行逻辑与原始字节实证清单
+
+### R1 — 课题方案定稿与大版本升代（`01_*_Master_Plan.md` 新建或 `vX.0` 升代）
+- **必打开文件**：`01_*_Master_Plan.md`、实验机原始数据清单/磁盘文件、集群算力队列状态。
+- **核验两层方案**：确认 Master Plan `<= 80` 行且 `<= 16 KiB`（`plan_schema: 2`），只在 `phases/` 展开至多 1 张当前阶段合同卡，提前写好的后续阶段卡为零；运行 handoff `--lint`，确认当前卡通过五节结构（`GOAL/CONTEXT/OUTPUT/BOUNDARY/VERIFY`）与静态 `VERIFY` 检查。
+- **必交 ≤200 字最坏情形必拒备忘录**：先假设该方案将在顶会/顶刊被直接拒稿，用 ≤200 字直击最致命的 1–2 个物理、数据、泄漏或基线死穴及对应实测证伪路径。
+- **必跑 5 项实证核查（含 T1–T4 四关证伪）**：
+  1. **T4 磁盘真值与统计功效底数**：实查磁盘上真实存在且非空的过筛总样本数 $N_{\text{total}}$ 与目标难切片测试样本数 $N_{\text{slice,test}}$；校验 $N_{\text{slice,test}} \ge (1.96\sigma/\delta)^2$，不达标或关键物理条件缺失直接判 `FAIL / BLOCKED`。
+  2. **T1 数学物理 0 步对称性实测 & T3 训练–推理路径回放**：不训练直接核验核心表示/方程是否满足置换/旋转/守恒/立体化学约束（`T1`）；沿真实推理输入字段回放，确认部署时所有输入可得、无训练期特权标签悄悄泄漏（`T3`）。
+  3. **算力预算可行性**：核算 $\text{GPUh} = N_{\text{HPO}} \times N_{\text{seeds}} \times N_{\text{arms}} \times \text{epochs} \times t_{\text{epoch}} \le 50\%$ 可用预算。
+  4. **近 3 年文献撞车检索、代码优先四刀全文验真与静默归档**：先查本地文献库与 `<NOTES_DIR>` 已存体检笔记，再用 $\ge 3$ 组检索式查 Semantic Scholar / arXiv / ChemRxiv（2024–2026）。对 Top 3–5 篇高危工作必走一手瀑布（官方开源代码优先 $\rightarrow$ `arxiv.org/html` 或 `.tex` $\rightarrow$ 本地 PDF 跳页与公式截图 $\rightarrow$ 公开 PDF 切页工具）核实 4 刀位点（单反应重训 vs 跨反应泛化协议、定理/先验硬假设、元素范围与推理算力账单、末页 `Limitations`），合法 OA PDF 可归档并挂 $\le 8$ 行子笔记（暂存 `<NOTES_DIR>/.inbox_staging/`）；汇成《实证能力·缺口与可复用轮子热力矩阵》（标 `p.X / Prop.Y`，无全文标 `⚪ 仅摘要·禁判撞车`）；确属“同任务 + 同数据 + 同方法类”或重复自研现成轮子判 `FAIL`。
+  5. **T2 20 行傻瓜基线地板（Floor）与 Oracle 天花板夹逼**：在计划切分（全集 + 目标难切片）上实跑均值/中位数与 `Morgan/DRFP + kNN/RF` 地板分，并校验理想特征/实验噪声天花板提升空间；若简单基线已达标或 Oracle 天花板提不动，判 `FAIL`。
+
+### R2 — 数据处理与切分代码（解锁 `expkit freeze` 的前置硬门槛）
+- **必逐行精读的源码逻辑**（`prepare_and_eval/`、`*ingest*`、`*clean*`、`*split*`）：
+  1. **解析与列映射**：正则提取、表头对齐、文件编码与异常行显式行号报错（`CleanSmiles` / `parse_inputs_strict`）。
+  2. **物理单位与正负号换算**：逐行核对 `Eh ↔ kcal/mol ↔ kJ/mol ↔ eV`、`log/pX` 底数与能垒正负号约定，**手算复核至少 1 处转换系数**。
+  3. **过滤、去重与化学规则**：价态/电荷/配位数判据、去重主键、盐/溶剂剥离顺序与立体化学保留逻辑。
+  4. **零静默兜底扫描**：科学条件与真值列出现 `fillna`、`.get(k, default)`、`or 0`、`errors='coerce'` 或 `try/except` 吞错直接判 `FAIL`（缺数必须输出 `BLOCKED.json`）。
+- **必跑 5 项原始字节检验**：
+  1. **前 20 行并排溯源**：原始输入前 20 行与处理后前 20 行逐列比对数值量级、符号与单位。
+  2. **5 样本垂直穿透（含 $\ge 3$ 条边界样本）**：固定种子抽取 5 个样本（必含盐/混合物、立体异构、极端数值或缺失项边界），从原始日志/SI 页码 `Evidence` 一路手算追踪至终表。
+  3. **行数瀑布精确平账**：`原始总行数 - 各过滤步骤剔除数(附原因) == 最终行数`，差 1 行即判 `FAIL`。
+  4. **全列分布与防拷贝**：输出每列直方图、空值率、唯一值数、极值；过 `assert_physical_scale_and_disjoint`（防把 `xTB` 拷进 `DFT`），分类科学字段单一值占比 $>30\%$ 强制排查默认填充。
+  5. **零泄漏切分与负例必红**：`Train / Val / Test` 在全长 InChIKey、14 位连通性骨架块（防立体异构泄漏）及 Bemis–Murcko 骨架上交集严格为 `0`；跑 `locked/tests/` 负例谎言夹具必须红灯拦截。
+
+### R3 — 深度学习模型、训练与评测代码（解锁 `expkit launch --stage confirmatory` 的前置硬门槛）
+- **必逐行精读的张量与循环源码**（`modules/mod_*.py`、`src/` 模型/Loss/评测）：
+  1. **子模块真接通与梯度流**：`__init__` 定义的每一层在 `forward` 均参与输出计算，无死分支、无覆盖写、无误加 `.detach()`。
+  2. **Padding / Attention Mask 极性与归一化**：`key_padding_mask` / `attn_mask` 透传至每一层消息传递与注意力；池化分母为真实有效原子/节点数（严禁对含 pad 零向量张量直接 `.mean(dim=1)`，核对 `True=保留` vs `True=屏蔽` 极性）。
+  3. **对称性与置换不变性**：图/集合读出对节点重排不变（禁 `x[:, 0]` 或跨节点 `flatten`），3D 模块满足旋转/平移不变或等变契约。
+  4. **Loss 掩码与有限值护栏**：Loss 仅在有效标签掩码上归约（禁 `nan_to_num(target, 0)`），每步强制 `if not torch.isfinite(loss): raise FloatingPointError(...)`。
+  5. **评测模式与固定分母锁**：`evaluate()` 同时开启 `model.eval()` + `torch.no_grad()`，评测 `DataLoader` 必为 `drop_last=False`，走 `evaluate_fixed_denominator` 锁死 `n_eval == n_expected`（严禁 `dropna` 或 `preds[~isnan(preds)]` 偷删失败预测）。
+  6. **预处理防泄漏**：Scaler / Normalizer / 词表仅在 `Train` 切分上 `fit` 并盖 `stamp_train_fit` 指纹戳。
+- **必跑 6 项运行期实证**：
+  - `assert_flag_off_identical`（开关关闭与 Baseline 逐位一致）
+  - `assert_flag_on_differs`（开关开启输出有差异且新分支反传梯度范数非零）
+  - `assert_mask_invariance`（同一样本 2 倍零填充 + 节点顺序打乱，输出误差 $\le 10^{-5}$）
+  - `assert_conditioning_used`（验证集打乱反应条件特征列 5 次，误差必须显著劣化；不掉点判 `FAIL`）
+  - `assert_train_fit_provenance`（保存均值方差与仅训练集重算一致至 $10^{-8}$，且与全表统计量不同）
+  - **Overfit-32 收敛铁证**：32 条固定样本关正则跑 $\le 500$ 步，`overfit32.log` 训练损失下降 $\ge 2$ 个数量级。
+
+### R4 — 实验结果与科学结论晋升（解锁 `expkit verdict <run_id> keep` 与报喜的前置硬门槛）
+- **必打开核验的原始产物**：`runs/<run_id>/manifest.json`（干净 `git_sha`、`protected_tree_sha`、配置哈希与种子）、逐样本原始预测表、`CLAIMS.md`、`verdicts.jsonl`。
+- **必交 ≤200 字最坏情形必拒备忘录 & `DataRefuted` 自动 `KILL` 铁律**：直击最易被审稿人击穿的弱点；公平对照（同 HPO 预算、多 Seed、无实现 Bug）证明核心假设在预注册目标难切片上与基线打平或被击败时，直接判 `FAIL (DataRefuted -> Reject & Pivot)`，立即记入 `DEAD_ENDS.md`（行尾附 `killed_by= / evidence= / valid_under= / revive_if=<data|compute|tool|method|literature>:<非空条件>`），严禁拖延止损。
+- **必跑 5 项硬核对账**：
+  1. **脱离项目脚本独立重算指标**：从逐样本原始预测表独立重算全量指标（固定分母，计入失败样本），与 `final_metrics.json` 偏差 $>10^{-6}$ 判 `FAIL`。
+  2. **预注册目标难切片差分核验**：分别输出预注册目标难切片、互补切片与全集的 $\Delta\text{Metric}$（带 $n$ 与多 Seed 区间）；全集上涨但目标难切片持平/恶化定性为 Masked Regression，直接判 `FAIL`。
+  3. **同调参预算多 Seed 统计裁决（`compare_arms`）**：新模块与 Tuned Baseline 享完全相同 HPO 预算与选模准则，$\ge 3$ 个相同 Seed，按 `variance_mode` 分层验方差（`stochastic`/`multistart` 须 `std > 0`，`deterministic` 允许 `std == 0`），且 `compare_arms` 裁决为 `WIN`。
+  4. **Top-3 最大改善与 Top-3 最大错例个例物理溯源**：核查预测值物理量纲/区间，回溯原始分子与实验出处，排查训练集近邻拷贝。
+  5. **反常暴涨的标签打乱（Y-Scrambling）捷径排查**：涨幅 $>2\times$ 预期或突破实验重复噪声天花板时，用打乱后的训练集标签重训同管线——测试分未跌回均值傻瓜基线必有捷径泄漏，直接判 `FAIL`。
+
+## 2. 一行命令签发 `exp-kit` 摘要凭证（通过审查后执行）
+
+仅当审查全项 `PASS` 后，由总控在非构建模式（`EXPKIT_AGENT=0`）调用 `expkit record-audit`（绝不手搓 JSON）：
+
+```bash
+<EXPKIT_VENV>/bin/expkit record-audit \
+  --project <project> \
+  --gate <R2|R3|R4> \
+  --repo <worktree_path> \
+  --builder-session <builder_thread_id> \
+  --auditor-model <cross_family_auditor_model> \
+  --auditor-session <auditor_thread_id> \
+  --inspect <prepare_and_eval_or_src_or_manifest_file> \
+  --run-check "<verification_command>"
+```

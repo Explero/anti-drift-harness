@@ -1,0 +1,19 @@
+{
+  "claim_id": "CLM-001",
+  "core_e2e_goal": "Keep the walking-skeleton acceptance check green on every change.",
+  "domain_redlines": [
+    "No silent fallbacks or mocked acceptance tests",
+    "Never weaken locked acceptance tests under tests/acceptance/"
+  ],
+  "anchor_type": "local_baseline",
+  "locked": false,
+  "smoke_import_pkg": "app",
+  "core_paths": [
+    "src/"
+  ],
+  "frozen_paths": [
+    "contract.json",
+    "tests/acceptance/"
+  ],
+  "smoke_cmd": "python -B -O -m unittest discover -s tests/acceptance/"
+}

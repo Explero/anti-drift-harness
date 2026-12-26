@@ -8,19 +8,20 @@ parent_plan: ../01_<Project>_Master_Plan.md
 ---
 
 ## GOAL
-State the result this phase must prove and link to the matching Master Plan steps.
+State the single concrete result this phase must prove and link to the matching Master Plan steps.
 
 ## CONTEXT
-Link to inputs and prior receipts. Record the locked equations, invariants, and assumptions that govern this phase.
-
-### Surprises & Discoveries
-Summarize the prior phase's observed errors and explain how they affect this contract.
+Link to frozen inputs, `contract.json`, and prior receipts. Record the locked invariants and assumptions governing this phase.
+Record dynamic observations, surprises, and attempt logs in `PROGRESS.md` (do not append running logs to this locked contract).
 
 ## OUTPUT
-List the artifact paths and the measurable conditions each artifact must meet.
+List exact artifact paths and the measurable conditions each deliverable must satisfy.
 
 ## BOUNDARY
-Record allowed files, protected data, and the conditions that stop the phase.
+Record allowed edit paths, frozen paths, and stop conditions. Every run must exit in one of three states:
+- `DONE`: all `VERIFY` checks pass with a valid `VERIFY_RECEIPT.json`.
+- `INCOMPLETE`: budget/step cap reached cleanly; save checkpoint in `PROGRESS.json`.
+- `BLOCKED`: missing truth/access/contradiction; emit `BLOCKED.json` and prove it with `verify_runner.py --verify-blocked BLOCKED.json`.
 
 ## VERIFY
 Run structured verification via `verify_runner.py` (producing tamper-evident `VERIFY_RECEIPT.json`), or replace with the project's executable check:
