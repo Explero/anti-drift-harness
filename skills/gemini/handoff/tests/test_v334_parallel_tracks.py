@@ -974,6 +974,91 @@ class TestMultiTrackAndLedger(unittest.TestCase):
                 errs = mod.inspect_plan(self.root)["drift_errors"]
                 self.assertTrue(any(err_code in e for e in errs), (label, errs))
 
+    def test_p1_01_return_to_single_track_after_closed_or_superseded_track(self) -> None:
+        mod = _load_handoff_module()
+        # Case A: completed [x] step with track=core followed by untagged open step + single-track live card
+        d_done = self.tmp / "p1_01_done"
+        d_done.mkdir()
+        _make_valid_receipt(d_done, "logs/VERIFY_RECEIPT.json")
+        _setup_schema2(
+            d_done,
+            [
+                "- [x] S1 @v1.0 track=core card=P0.md Closed tracked step",
+                "- [ ] S2 @v1.0 card=P1.md Single-track open step",
+            ],
+            {
+                "phases/completed/P0.md": _make_phase_card(
+                    status="COMPLETED",
+                    extra_fm=["verify_exit_code: 0", "verify_evidence: logs/VERIFY_RECEIPT.json"],
+                ),
+                "phases/P1.md": _make_phase_card(),
+            },
+        )
+        p_done = mod.inspect_plan(d_done)
+        self.assertEqual(p_done["drift_errors"], [])
+        self.assertEqual(p_done["open_tracks"], [])
+        self.assertEqual(p_done["active_tracks"], [])
+
+        # Case B: superseded [~] step with track=scout followed by untagged open step + 0-card Go/No-Go notice
+        d_sup = self.tmp / "p1_01_sup"
+        d_sup.mkdir()
+        _setup_schema2(
+            d_sup,
+            [
+                "- [~] S1 @v1.0 track=scout Replaced by S2",
+                "- [ ] S2 @v1.0 card=P1.md Single-track open step",
+            ],
+        )
+        p_sup = mod.inspect_plan(d_sup)
+        self.assertEqual(p_sup["drift_errors"], [])
+        self.assertEqual(p_sup["open_tracks"], [])
+        self.assertTrue(any("NEXT_PHASE_CARD_REQUIRED" in n for n in p_sup["notices"]), p_sup["notices"])
+
+    def test_p2_02_invalid_patch_evidence_does_not_mutate_active_recipe(self) -> None:
+        _setup_schema2(
+            self.root,
+            ["- [ ] S1 @v1.0 card=Phase_1.md Step one"],
+            {"phases/Phase_1.md": _make_phase_card()},
+            version="1.0",
+        )
+        _make_valid_receipt(self.root, "logs/VERIFY_RECEIPT_eq.json")
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        _write_ledger(
+            self.root,
+            [
+                _make_ledger_row(
+                    event_type="INCIDENT",
+                    intervention_class="NUMERIC_STABILITY",
+                    run_id="run_p2",
+                    checkpoint_step=10,
+                    action="LOG_ONLY",
+                    recipe_sha256=sha_a,
+                ),
+                _make_ledger_row(
+                    event_type="INTERVENTION",
+                    intervention_class="NUMERIC_STABILITY",
+                    run_id="run_p2",
+                    checkpoint_step=10,
+                    action="PATCH_WITH_EQUIV_CHECK",
+                    recipe_sha256=sha_b,
+                    equiv_evidence="logs/VERIFY_RECEIPT_eq.json",
+                    resume_parity_evidence="logs/missing_parity.json",
+                ),
+                _make_ledger_row(
+                    event_type="INTERVENTION",
+                    intervention_class="INFRA_EQUIVALENT",
+                    run_id="run_p2",
+                    checkpoint_step=20,
+                    action="RESUME_SAME_ARM",
+                    recipe_sha256=sha_a,
+                ),
+            ],
+        )
+        errs = _load_handoff_module().inspect_plan(self.root)["drift_errors"]
+        self.assertTrue(any("invalid resume_parity_evidence" in e for e in errs), errs)
+        self.assertFalse(any("recipe_sha256 drifted" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

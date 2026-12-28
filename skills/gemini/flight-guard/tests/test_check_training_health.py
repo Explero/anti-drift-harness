@@ -153,6 +153,32 @@ class TestCheckTrainingHealth(unittest.TestCase):
         )
         self.assertEqual(r_bp.returncode, 2, r_bp.stderr)
 
+        # Integer batch IDs pass, boolean batch IDs fail schema (exit 2)
+        int_parity = self._write("p_int.json", _base_parity(continuous_batch_ids=[1, 2], resumed_batch_ids=[1, 2]))
+        r_int = _run_fg(
+            "--mode",
+            "preflight",
+            "--health",
+            str(health),
+            "--out-baseline",
+            str(self.tmp / "b_int.json"),
+            "--resume-parity-json",
+            str(int_parity),
+        )
+        self.assertEqual(r_int.returncode, 0, r_int.stderr)
+        bool_parity = self._write("p_bool.json", _base_parity(continuous_batch_ids=[True], resumed_batch_ids=[True]))
+        r_bool = _run_fg(
+            "--mode",
+            "preflight",
+            "--health",
+            str(health),
+            "--out-baseline",
+            str(self.tmp / "b_bool.json"),
+            "--resume-parity-json",
+            str(bool_parity),
+        )
+        self.assertEqual(r_bool.returncode, 2, r_bool.stderr)
+
         # Hardlinked input rejected with exit 2
         hl_in = self.tmp / "hl_in.json"
         os.link(health, hl_in)

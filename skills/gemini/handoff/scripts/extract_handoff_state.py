@@ -474,10 +474,7 @@ def _scan_phases_dir(root: Path) -> tuple[list[Path], list[Path], list[str]]:
             rel_posix = "/".join(entry_parts)
             is_link = _is_link_or_reparse(p)
             if is_link:
-                if in_drafts or entry.name.casefold() == "drafts":
-                    scan_errors.append(f"{lifecycle} {rel_posix} must not be a symlink, junction, or broken link")
-                else:
-                    scan_errors.append(f"{lifecycle} {rel_posix} must not be a symlink, junction, or broken link")
+                scan_errors.append(f"{lifecycle} {rel_posix} must not be a symlink, junction, or broken link")
                 continue
             try:
                 is_dir = entry.is_dir(follow_symlinks=False)
@@ -512,10 +509,7 @@ def _scan_phases_dir(root: Path) -> tuple[list[Path], list[Path], list[str]]:
                 else:
                     draft_paths.append(p)
             else:
-                if len(entry_parts) == 3 and entry_parts[1].casefold() == "drafts":
-                    scan_errors.append(f"{lifecycle} {rel_posix} must use exact lowercase 'phases/drafts/'")
-                else:
-                    card_paths.append(p)
+                card_paths.append(p)
 
     _walk(phases, ("phases",))
     return sorted(card_paths), sorted(draft_paths), scan_errors
@@ -1172,11 +1166,13 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
             continue
 
         equiv_ok = False
+        ev_ok = True
         for ev_key in ("equiv_evidence", "resume_parity_evidence"):
             if ev_key in row and row[ev_key] is not None:
                 ev_val = row[ev_key]
                 if not _is_nonempty_stripped_str(ev_val) or not _valid_receipt_evidence(root, ledger_path, str(ev_val)):
                     errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid {ev_key}")
+                    ev_ok = False
                 elif ev_key == "equiv_evidence":
                     equiv_ok = True
 
@@ -1213,6 +1209,8 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
                 if cls == "CONFIRMATORY":
                     if not equiv_ok:
                         errors.append(f"CONFIRMATORY_HOTPATCH_FORBIDDEN: line {line_no} NUMERIC_STABILITY patch requires valid equiv_evidence")
+                    elif not ev_ok:
+                        continue
                     elif impact != "NONE" and not has_valid_ver:
                         errors.append(f"INVALID_TRACK_LEDGER: line {line_no} non-NONE patch impact requires valid plan_version")
                     elif int(rstate["patch_count"]) >= 1:
@@ -1220,14 +1218,14 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
                     else:
                         rstate["patch_count"] = int(rstate["patch_count"]) + 1
                         rstate["active_recipe_sha"] = recipe_sha
-                else:
+                elif ev_ok:
                     rstate["active_recipe_sha"] = recipe_sha
         elif iclass == "SCIENTIFIC_CHANGE":
             if cls == "CONFIRMATORY" and action in {"RESUME_SAME_ARM", "PATCH_WITH_EQUIV_CHECK"}:
                 errors.append(f"CONFIRMATORY_HOTPATCH_FORBIDDEN: line {line_no} CONFIRMATORY SCIENTIFIC_CHANGE forbids {action}")
             elif cls == "CONFIRMATORY" and action == "ABORT_AND_REFORK" and not inv_valid:
                 errors.append(f"INVALID_TRACK_LEDGER: line {line_no} SCIENTIFIC_CHANGE ABORT_AND_REFORK requires invalidates_receipt")
-            elif cls == "EXPLORATORY" and action == "PATCH_WITH_EQUIV_CHECK":
+            elif cls == "EXPLORATORY" and action == "PATCH_WITH_EQUIV_CHECK" and ev_ok:
                 rstate["active_recipe_sha"] = recipe_sha
 
         if action == "ABORT_AND_REFORK":
@@ -1299,7 +1297,8 @@ def _check_card_lifecycle(
     tagged_opens = [s for s in opens if s in track_bindings]
     untagged_opens = [s for s in opens if s not in track_bindings]
     open_tracks = list(dict.fromkeys(track_bindings[s] for s in tagged_opens))
-    multi_track = bool(open_tracks) or has_track_issue
+    _ = has_track_issue
+    multi_track = bool(open_tracks) or any(TRACK_TOKEN_RE.search(s) for s in opens)
     plan["open_tracks"] = open_tracks
 
     if not multi_track:

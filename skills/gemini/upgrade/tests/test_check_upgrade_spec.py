@@ -219,6 +219,19 @@ class TestCheckUpgradeSpec(unittest.TestCase):
             )
             self.assertNotEqual(missing.returncode, 0)
 
+            # Combining --check-live-parity with --require-approved must NOT skip spec validation
+            combo = _run_spec(
+                str(tmp / "nonexistent_spec.md"),
+                "--require-approved",
+                "--check-live-parity",
+                "--repo",
+                str(fake_repo),
+                "--target-root",
+                str(target),
+            )
+            self.assertNotEqual(combo.returncode, 0)
+            self.assertIn("MISSING_SPEC", combo.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -402,6 +402,14 @@ def main() -> int:
         if not args.target_root:
             print("MISSING_TARGET_ROOT: --check-live-parity requires at least one --target-root", file=sys.stderr)
             return 1
+        if args.require_approved or args.check_diff_scope is not None:
+            spec_errors, allowed, frozen = validate_spec(
+                Path(args.spec),
+                require_approved=args.require_approved,
+            )
+            errors.extend(spec_errors)
+            if not spec_errors and args.check_diff_scope is not None:
+                errors.extend(check_diff_scope(repo, args.check_diff_scope, allowed, frozen))
         errors.extend(
             check_live_parity(
                 repo,

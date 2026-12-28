@@ -230,8 +230,10 @@ def _validate_parity(data: dict[str, object]) -> dict[str, object]:
     out: dict[str, object] = {}
     for key in ("continuous_batch_ids", "resumed_batch_ids"):
         val = data.get(key)
-        if not isinstance(val, list) or not val or not all(type(x) is str and bool(x) for x in val):
-            raise ValueError(f"parity field '{key}' must be a non-empty list of non-empty strings")
+        if not isinstance(val, list) or not val or not all(
+            type(x) is int or (type(x) is str and bool(x)) for x in val
+        ):
+            raise ValueError(f"parity field '{key}' must be a non-empty list of ints or non-empty strings")
         out[key] = val
     for key in ("lr_abs_err", "loss_rel_err", "grad_norm_rel_err"):
         out[key] = _req_finite_float(data, key, ge=0.0)
@@ -292,7 +294,7 @@ def _run_preflight(args: argparse.Namespace) -> int:
         parity = None
         if args.resume_parity_json:
             parity = _validate_parity(_load_strict_json(Path(args.resume_parity_json)))
-    except (ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         print(f"SCHEMA_ERROR: {exc}", file=sys.stderr)
         return 2
 
@@ -364,7 +366,7 @@ def _run_monitor(args: argparse.Namespace) -> int:
         baseline = _validate_baseline(_load_strict_json(Path(args.baseline)))
         if health["run_id"] != baseline["run_id"]:
             raise ValueError("run_id mismatch between health and baseline")
-    except (ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         print(f"SCHEMA_ERROR: {exc}", file=sys.stderr)
         return 2
 
