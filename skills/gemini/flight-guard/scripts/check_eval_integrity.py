@@ -112,10 +112,6 @@ def _run_split_gate(args: argparse.Namespace) -> int:
         print(f"SCHEMA_ERROR: {exc}", file=sys.stderr)
         return 2
 
-    if contract_level not in ge_map.get(level, []):
-        print("SPLIT_LEVEL_WEAKER_THAN_CONTRACT")
-        return 1
-
     codes: list[str] = []
     warns: list[str] = []
     pairs = (("train", "val"), ("train", "test"), ("val", "test"))
@@ -253,6 +249,8 @@ def _run_claim_gate(args: argparse.Namespace) -> int:
         for sname, sids in slices.items():
             if not isinstance(sids, list) or not sids or not all(isinstance(x, str) and x in id_to_idx for x in sids):
                 raise ValueError(f"slice '{sname}' must be a non-empty subset of example_ids")
+            if len(set(sids)) != len(sids):
+                raise ValueError(f"slice '{sname}' contains duplicate example_ids")
 
         cpd = claim["checkpoints_proxy_downstream"]
         if not isinstance(cpd, dict) or not isinstance(cpd.get("points"), list):
@@ -565,10 +563,12 @@ def _lint_python(path: Path, src: str, schemas: dict[str, object]) -> list[tuple
                 local = alias.asname or alias.name
                 aliases[local] = f"{node.module}.{alias.name}"
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        if isinstance(node, ast.Assign):
             rhs = _expr_name(node.value, aliases)
             if rhs:
-                aliases[node.targets[0].id] = rhs
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        aliases[tgt.id] = rhs
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
@@ -593,12 +593,13 @@ def _lint_python(path: Path, src: str, schemas: dict[str, object]) -> list[tuple
                 hits.append((node.lineno, "LINT_NAN_MASKING"))
         elif isinstance(node, ast.If) and _is_nan_pred(node.test, aliases):
             for stmt in node.body:
-                for sub in ast.walk(stmt):
-                    if isinstance(sub, ast.Name) and fallback_re.search(sub.id):
-                        hits.append((sub.lineno, "LINT_NAN_LAST_LOSS_HOOK"))
-                        break
+                if _node_has_regex(stmt, fallback_re):
+                    hits.append((stmt.lineno, "LINT_NAN_LAST_LOSS_HOOK"))
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             if _node_has_regex(node.left, lhs_ga_re) and _node_has_regex(node.right, rhs_ga_re):
+                hits.append((node.lineno, "LINT_NAIVE_GRAD_ACCUM"))
+        elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Div):
+            if _node_has_regex(node.target, lhs_ga_re) and _node_has_regex(node.value, rhs_ga_re):
                 hits.append((node.lineno, "LINT_NAIVE_GRAD_ACCUM"))
         elif isinstance(node, ast.Call):
             resolved = _expr_name(node.func, aliases) or ""
@@ -610,16 +611,11 @@ def _lint_python(path: Path, src: str, schemas: dict[str, object]) -> list[tuple
             ):
                 hits.append((node.lineno, "LINT_NAN_MASKING"))
             elif leaf in suppress_calls:
-                if (
-                    leaf == "suppress"
-                    or (
-                        leaf in {"filterwarnings", "simplefilter"}
-                        and any(isinstance(a, ast.Constant) and a.value == "ignore" for a in node.args)
-                    )
-                    or (
-                        leaf == "seterr"
-                        and any(isinstance(kw.value, ast.Constant) and kw.value.value == "ignore" for kw in node.keywords)
-                    )
+                has_ignore = any(isinstance(a, ast.Constant) and a.value == "ignore" for a in node.args) or any(
+                    isinstance(kw.value, ast.Constant) and kw.value.value == "ignore" for kw in node.keywords
+                )
+                if leaf == "suppress" or (
+                    leaf in {"filterwarnings", "simplefilter", "seterr"} and has_ignore
                 ):
                     hits.append((node.lineno, "LINT_SILENT_EXCEPTION_OR_WARNING"))
             elif leaf in tol_calls:

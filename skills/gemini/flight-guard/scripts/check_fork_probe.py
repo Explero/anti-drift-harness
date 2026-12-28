@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
-import itertools
 import json
 import math
 import os
@@ -157,10 +156,16 @@ def _run_compare_forks(args: argparse.Namespace) -> int:
             raise ValueError("probe mode must be 'wsd' or 'ablation'")
         budget_used, _ = _lineage_stats(ledger_rows, parent_run_id)
         sched = contract["decay_probe_schedule"]
-        if not isinstance(sched, dict) or type(sched.get("min_steps")) is not int:
-            raise ValueError("contract.decay_probe_schedule.min_steps must be int")
+        if not isinstance(sched, dict) or type(sched.get("min_steps")) is not int or int(sched["min_steps"]) < 0:
+            raise ValueError("contract.decay_probe_schedule.min_steps must be int >= 0")
         min_steps = int(sched["min_steps"])
-        ratio_max = float(sched.get("lr_ratio_max", fspec["decayed_lr_ratio_max"]))  # type: ignore[index]
+        max_ratio_ceiling = float(fspec["decayed_lr_ratio_max"])  # type: ignore[index]
+        raw_rm = sched.get("lr_ratio_max", fspec["decayed_lr_ratio_max"])  # type: ignore[index]
+        if not _is_finite_num(raw_rm) or not (0.0 < float(raw_rm) <= max_ratio_ceiling):
+            raise ValueError(
+                f"contract.decay_probe_schedule.lr_ratio_max must be finite in (0.0, {max_ratio_ceiling}]"
+            )
+        ratio_max = float(raw_rm)
         kill_criteria = contract.get("kill_criteria", [])
     except (OSError, ValueError, TypeError, KeyError) as exc:
         print(f"SCHEMA_ERROR: {exc}", file=sys.stderr)
@@ -198,7 +203,12 @@ def _run_compare_forks(args: argparse.Namespace) -> int:
                             return _emit_report(run_id, "R4_KILL_ESCALATION", 1, args.out_json)
             band = float(fspec["wsd_noise_band_sigma"]) * float(aa_std)  # type: ignore[index]
             vals = [float(f["val_loss"]) for f in forks]
-            flat_pairs = sum(1 for a, b in itertools.pairwise(vals) if abs(b - a) <= band)
+            flat_pairs = 0
+            for idx in range(len(vals) - 1, 0, -1):
+                if abs(vals[idx] - vals[idx - 1]) <= band:
+                    flat_pairs += 1
+                else:
+                    break
             min_flat = int(fspec["wsd_min_flat_points"])  # type: ignore[index]
             verdict = "TRUE_PLATEAU_INTERVENE" if flat_pairs >= min_flat else "RIVER_VALLEY_WAIT"
             return _emit_report(run_id, verdict, 0, args.out_json)

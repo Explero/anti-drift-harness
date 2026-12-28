@@ -1355,6 +1355,16 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
             if run_id in run_classes and run_classes[run_id] != cls:
                 errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
                 continue
+            existing_state = run_states.get(run_id)
+            if existing_state is not None:
+                if existing_state["classification"] != cls:
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                    continue
+                if existing_state["active_recipe_sha"] != recipe_sha:
+                    errors.append(
+                        f"INVALID_TRACK_LEDGER: line {line_no} RUN_START '{run_id}' conflicts with existing recipe_sha256"
+                    )
+                    continue
             if run_id in run_starts:
                 errors.append(f"INVALID_TRACK_LEDGER: line {line_no} duplicate RUN_START '{run_id}'")
                 continue
@@ -1389,6 +1399,13 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
                 continue
             run_starts[run_id] = cls
             run_classes[run_id] = cls
+            if existing_state is None:
+                run_states[run_id] = {
+                    "classification": cls,
+                    "active_recipe_sha": recipe_sha,
+                    "patch_count": 0,
+                    "aborted": False,
+                }
             if cls == "CONFIRMATORY":
                 active_confirmatory_runs.add(run_id)
             continue
@@ -1451,6 +1468,26 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
                 continue
             if run_id in run_classes and run_classes[run_id] != cls:
                 errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                continue
+            if run_id in run_starts:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT run_id '{run_id}' collides with RUN_START")
+                continue
+            if run_id in probe_parent:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} duplicate PROBE_RESULT run_id '{run_id}'")
+                continue
+            anc_cur = parent_id
+            anc_seen: set[str] = set()
+            creates_cycle = False
+            while True:
+                if anc_cur == run_id:
+                    creates_cycle = True
+                    break
+                if anc_cur not in probe_parent or anc_cur in anc_seen:
+                    break
+                anc_seen.add(anc_cur)
+                anc_cur = probe_parent[anc_cur]
+            if creates_cycle:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT run_id '{run_id}' creates lineage cycle")
                 continue
             ev_path = _valid_probe_evidence(root, ledger_path, str(ev_raw)) if isinstance(ev_raw, str) else None
             if ev_path is None:
@@ -1555,6 +1592,10 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
                 elif ev_key == "equiv_evidence":
                     equiv_ok = True
 
+        if run_id in run_classes and run_classes[run_id] != cls:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+            continue
+
         hotpatch_code = "CONFIRMATORY_HOTPATCH_FORBIDDEN" if cls == "CONFIRMATORY" else "INVALID_TRACK_LEDGER"
         rstate = run_states.get(run_id)
         if rstate is None:
@@ -1565,6 +1606,7 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
                 "aborted": False,
             }
             run_states[run_id] = rstate
+            run_classes[run_id] = cls
         else:
             if rstate["classification"] != cls:
                 errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
@@ -1609,7 +1651,8 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
 
         if action == "ABORT_AND_REFORK":
             rstate["aborted"] = True
-            active_confirmatory_runs.discard(run_id)
+            if cls == "CONFIRMATORY":
+                active_confirmatory_runs.discard(run_id)
 
 
 def _check_two_layer_plan(

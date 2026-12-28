@@ -503,15 +503,39 @@ def _check_preflight_probes_v2(
         raise ValueError(f"unknown telemetry_profile '{profile}'")
     allowed_na = set(na_allowed_map[profile])
     cons_spec = pspec["conservative_profiles"]  # type: ignore[index]
+    cons_na_fields = {
+        "a3_physics_symmetry.conservative_force_err",
+        "a3_physics_symmetry.conservative_tol",
+    }
+    raw_req_cons = contract.get("require_conservative")
+    if raw_req_cons is not None and type(raw_req_cons) is not bool:
+        raise ValueError("contract.require_conservative must be bool")
+    profile_allows_cons_na = cons_na_fields.issubset(allowed_na)
     require_conservative = (
-        profile in set(cons_spec["telemetry_profiles"])
-        or sym_group in set(cons_spec["symmetry_groups"])
+        raw_req_cons is True
+        or profile in set(cons_spec["telemetry_profiles"])
+        or (sym_group in set(cons_spec["symmetry_groups"]) and not (profile == "flow_ts" and profile_allows_cons_na))
     )
     if require_conservative:
-        allowed_na.discard("a3_physics_symmetry.conservative_force_err")
-        allowed_na.discard("a3_physics_symmetry.conservative_tol")
+        allowed_na.difference_update(cons_na_fields)
 
-    tol_ceilings = pspec["tolerance_ceilings"]  # type: ignore[index]
+    schema_tol_ceilings = pspec["tolerance_ceilings"]  # type: ignore[index]
+    tol_ceilings = {k: float(v) for k, v in schema_tol_ceilings.items()}  # type: ignore[union-attr]
+    contract_tols = contract.get("tolerance_ceilings")
+    if contract_tols is not None:
+        if not isinstance(contract_tols, dict):
+            raise ValueError("contract.tolerance_ceilings must be an object")
+        for tk, tv in contract_tols.items():
+            if tk not in tol_ceilings:
+                raise ValueError(f"unknown contract.tolerance_ceilings key '{tk}'")
+            if not _is_finite_num(tv) or float(tv) <= 0.0:
+                raise ValueError(f"contract.tolerance_ceilings.{tk} must be finite > 0")
+            schema_ceil = tol_ceilings[tk]
+            if float(tv) > schema_ceil:
+                raise ValueError(
+                    f"contract.tolerance_ceilings.{tk} ({float(tv)}) exceeds schema ceiling {schema_ceil}"
+                )
+            tol_ceilings[tk] = min(schema_ceil, float(tv))
     a4_thresh = pspec["a4_training_mechanics"]["thresholds"]  # type: ignore[index]
 
     for sec in ("a1_split_disjointness", "a2_data_conservation", "a3_physics_symmetry", "a4_training_mechanics"):
@@ -1002,7 +1026,7 @@ def _run_monitor(args: argparse.Namespace) -> int:
             seen = set(target)
             for _, _, c in sorted(v2_hits[ec]):
                 if c not in seen:
-                    target.insert(0, c) if False else target.append(c)
+                    target.append(c)
                     seen.add(c)
             if ec == 20 and v2_hits[20]:
                 ordered = [c for _, _, c in sorted(v2_hits[20])]
