@@ -12,6 +12,7 @@ import datetime as dt
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import posixpath
 import re
@@ -109,11 +110,70 @@ SPINE_BASENAMES = frozenset({
     "00_session_handoff.md", "agents.md", "claude.md", "gemini.md",
     "contract.json", "data.sha256", "split_manifest.json", "dataset_card.md", "track_ledger.jsonl",
 })
-INCIDENT_EVENT_TYPES = frozenset({"TRACK_EVENT", "INCIDENT", "INTERVENTION"})
+INCIDENT_EVENT_TYPES = frozenset({
+    "TRACK_EVENT", "INCIDENT", "INTERVENTION", "RUN_START", "PROBE_RESULT", "DEAD_END",
+})
 INCIDENT_KEYS = frozenset({
     "intervention_class", "run_id", "checkpoint_step", "action",
     "recipe_sha256", "equiv_evidence", "resume_parity_evidence",
 })
+TRACK_EVENT_BANNED_EXTRA_KEYS = frozenset({
+    "probe_evidence", "dead_end_evidence", "compute_frac", "preflight_evidence",
+})
+BANNED_ON_NEW_EVENT_TYPES = frozenset({"intervention_class", "action"})
+RUN_START_ALLOWLIST = frozenset({
+    "event_type", "run_id", "classification", "recipe_sha256", "what",
+    "reason", "timing", "spine_invariant_impact", "preflight_evidence",
+})
+PROBE_RESULT_ALLOWLIST = frozenset({
+    "event_type", "parent_run_id", "run_id", "classification", "what",
+    "reason", "timing", "spine_invariant_impact", "probe_type",
+    "checkpoint_step", "verdict", "compute_frac", "probe_evidence",
+})
+DEAD_END_ALLOWLIST = frozenset({
+    "event_type", "run_id", "classification", "what", "reason", "timing",
+    "spine_invariant_impact", "checkpoint_step", "dead_end_evidence",
+    "killed_by", "revive_if",
+})
+DEAD_END_REQUIRED_KEYS = frozenset({
+    "event_type", "run_id", "classification", "what", "reason", "timing",
+    "spine_invariant_impact", "checkpoint_step", "killed_by", "revive_if",
+})
+PROBE_TYPES = frozenset({
+    "WSD_FORK_DECAY", "PAIRED_FORK_ABLATION", "SPIKE_TRIAGE", "CRYSTAL_BALL",
+    "LR_BETA2_SWEEP", "GNS_CHECK", "PHYSICAL_CANARY",
+})
+PRODUCER_BACKED_PROBE_TYPES = frozenset({
+    "WSD_FORK_DECAY", "PAIRED_FORK_ABLATION", "SPIKE_TRIAGE", "CRYSTAL_BALL",
+})
+SPIKE_TRIAGE_VERDICTS = frozenset({
+    "HARDWARE_SDC_QUARANTINE", "TRANSIENT_LOG", "STATE_BATCH_RESONANCE_SKIP",
+    "ROLLBACK_QUOTA_ESCALATED", "DATA_CORRUPTION_R2",
+    "OPTIMIZER_INSTABILITY_SCOUT", "AMBIGUOUS_ESCALATE",
+})
+PRODUCER_BACKED_VERDICTS = {
+    "WSD_FORK_DECAY": frozenset({
+        "TRUE_PLATEAU_INTERVENE", "RIVER_VALLEY_WAIT",
+        "ANNEALING_ILLUSION_FORBIDDEN", "FORK_BUDGET_EXCEEDED", "R4_KILL_ESCALATION",
+    }),
+    "PAIRED_FORK_ABLATION": frozenset({
+        "FORK_WIN", "FORK_NO_GAIN", "ABLATION_INCONCLUSIVE",
+        "ANNEALING_ILLUSION_FORBIDDEN", "FORK_BUDGET_EXCEEDED", "R4_KILL_ESCALATION",
+    }),
+    "SPIKE_TRIAGE": SPIKE_TRIAGE_VERDICTS,
+    "CRYSTAL_BALL": frozenset({"HEALTHY", "SUSPECT_PROBE_REQUIRED", "DOOMED_SCALEUP_BLOCKED"}),
+}
+ENUM_ONLY_PROBE_VERDICTS = {
+    "LR_BETA2_SWEEP": frozenset({"SWEEP_PASS", "SWEEP_REDUCE_LR", "SWEEP_LOWER_BETA2", "SWEEP_UNSTABLE"}),
+    "GNS_CHECK": frozenset({"GNS_OK", "GNS_RAMP_BATCH", "GNS_SATURATED"}),
+    "PHYSICAL_CANARY": frozenset({"CANARY_PASS", "CANARY_DRIFT", "CANARY_COLLAPSE"}),
+}
+CONTRACT_V2_REQUIRED_KEYS = (
+    "split_level", "symmetry_group", "chiral_target", "telemetry_profile",
+    "test_manifest_sha256", "decay_probe_schedule", "declared_slices",
+    "trivial_baselines", "kill_criteria", "declared_stage_switches",
+    "domain_pack_order", "spike_policy", "fork_budget_pct",
+)
 INTERVENTION_CLASSES = frozenset({"INFRA_EQUIVALENT", "NUMERIC_STABILITY", "SCIENTIFIC_CHANGE"})
 INTERVENTION_ACTIONS = frozenset({"LOG_ONLY", "RESUME_SAME_ARM", "PATCH_WITH_EQUIV_CHECK", "ABORT_AND_REFORK"})
 LIVE_CARD_STATUSES = {"ACTIVE", "DRAFT", "BLOCKED"}
@@ -812,6 +872,124 @@ def _valid_receipt_evidence(root: Path, card_path: Path, evidence: str) -> bool:
         return False
 
 
+def _reject_nonfinite_json(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant rejected: {token}")
+
+
+def _no_dup_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _lf_sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _load_locked_contract(path: Path) -> dict[str, object]:
+    """Validate a locked v2 contract.json bound to the baseline/* Git tag."""
+    if not os.path.lexists(path):
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: missing {path}")
+    if _is_link_or_reparse(path):
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: link/reparse rejected: {path}")
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: non-regular or hardlinked file: {path}")
+    raw_bytes = path.read_bytes()
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: UTF-8 BOM rejected")
+    data = json.loads(
+        raw_bytes.decode("utf-8"),
+        object_pairs_hook=_no_dup_json_keys,
+        parse_constant=_reject_nonfinite_json,
+    )
+    if not isinstance(data, dict):
+        raise TypeError("CONTRACT_UNLOCKED_OR_DRIFTED: contract must be a JSON object")
+    rc_top, top = _git(path.parent, "rev-parse", "--show-toplevel")
+    if rc_top != 0 or not top:
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: contract is not inside a Git repository")
+    git_root = Path(top)
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.realpath(git_root / "contract.json")):
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: contract path must equal <git_root>/contract.json")
+    if data.get("locked") is not True:
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: contract locked must be true")
+    for key in CONTRACT_V2_REQUIRED_KEYS:
+        if key not in data or data[key] is None:
+            raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: required v2 key '{key}' is missing or null")
+    rc_tag, tag = _git(git_root, "describe", "--tags", "--abbrev=0", "--match", "baseline/*", "HEAD")
+    if rc_tag != 0 or not tag:
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: missing baseline/* tag on HEAD lineage")
+    rc_blob, blob = _git_bytes(git_root, "show", f"{tag}:contract.json")
+    if rc_blob != 0:
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: tag '{tag}' missing contract.json")
+    if _lf_sha256_bytes(raw_bytes) != _lf_sha256_bytes(blob):
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: contract.json drifted from tag '{tag}'")
+    return data
+
+
+def _valid_probe_evidence(root: Path, ledger_path: Path, evidence: str) -> Path | None:
+    if not _is_nonempty_stripped_str(evidence):
+        return None
+    if re.match(r"^(?:remote|gpu01|cluster|commit|run):", evidence, flags=re.IGNORECASE):
+        return None
+    p = PureWindowsPath(evidence)
+    if p.anchor or ":" in evidence or evidence.startswith("~"):
+        return None
+    if any(part.endswith((".", " ")) or WINDOWS_DEVICE_RE.match(part) for part in p.parts):
+        return None
+    candidate = root.joinpath(*p.parts)
+    try:
+        resolved = candidate.resolve()
+        if _is_link_or_reparse(candidate) or not _has_safe_uncollapsed_path(root, candidate, resolved):
+            return None
+        if any(
+            GOVERNANCE_NAME_RE.fullmatch(x.name)
+            or _is_circular_doc_name(x.name)
+            or x.name.casefold() == "track_ledger.jsonl"
+            or _has_phase_component(root, x)
+            or _has_tracks_component(root, x)
+            for x in (candidate, resolved)
+        ):
+            return None
+        if not resolved.is_relative_to(root) or not resolved.is_file() or resolved.samefile(ledger_path):
+            return None
+        st = os.lstat(candidate)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size == 0:
+            return None
+        return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _load_strict_probe_json(path: Path) -> dict[str, object] | None:
+    try:
+        raw = path.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            return None
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_dup_json_keys,
+            parse_constant=_reject_nonfinite_json,
+        )
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _resolve_probe_root(run_id: str, probe_parent: dict[str, str]) -> str | None:
+    cur = run_id
+    seen: set[str] = set()
+    while cur in probe_parent:
+        if cur in seen:
+            return None
+        seen.add(cur)
+        cur = probe_parent[cur]
+    return cur
+
+
 def _schema_marker_count(markdown: PlanMarkdown) -> int:
     return sum(len(SCHEMA_MARKER_RE.findall(line)) for line in markdown.visible)
 
@@ -1081,6 +1259,22 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
 
     cur_ver_tuple = _parse_ver_tuple(plan["plan_version"]) if plan["plan_version"] else None
     run_states: dict[str, dict[str, object]] = {}
+    run_starts: dict[str, str] = {}
+    run_classes: dict[str, str] = {}
+    probe_parent: dict[str, str] = {}
+    active_confirmatory_runs: set[str] = set()
+    lineage_fracs: dict[str, list[float]] = {}
+    lineage_rollbacks: dict[str, int] = {}
+    cached_contract: tuple[bool, dict[str, object] | None, str] = (False, None, "")
+
+    def _get_locked_contract() -> tuple[dict[str, object] | None, str]:
+        nonlocal cached_contract
+        if not cached_contract[0]:
+            try:
+                cached_contract = (True, _load_locked_contract(root / "contract.json"), "")
+            except (OSError, ValueError, TypeError) as exc:
+                cached_contract = (True, None, str(exc))
+        return cached_contract[1], cached_contract[2]
 
     for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
         if not raw_line.strip():
@@ -1136,9 +1330,194 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
             event_type = "TRACK_EVENT"
 
         if event_type == "TRACK_EVENT":
-            stray = sorted(INCIDENT_KEYS.intersection(row.keys()))
+            stray = sorted(INCIDENT_KEYS.union(TRACK_EVENT_BANNED_EXTRA_KEYS).intersection(row.keys()))
             if stray:
                 errors.append(f"INVALID_TRACK_LEDGER: line {line_no} TRACK_EVENT forbids incident keys {stray}")
+            continue
+
+        if event_type == "RUN_START":
+            banned = sorted(BANNED_ON_NEW_EVENT_TYPES.intersection(row.keys()))
+            if banned or set(row.keys()) != RUN_START_ALLOWLIST:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} RUN_START keys mismatch")
+                continue
+            run_id = row.get("run_id")
+            recipe_sha = row.get("recipe_sha256")
+            ev_raw = row.get("preflight_evidence")
+            if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid run_id")
+                continue
+            if not isinstance(recipe_sha, str) or SHA256_HEX_RE.fullmatch(recipe_sha) is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid recipe_sha256")
+                continue
+            if impact != "NONE":
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} RUN_START requires NONE impact")
+                continue
+            if run_id in run_classes and run_classes[run_id] != cls:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                continue
+            if run_id in run_starts:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} duplicate RUN_START '{run_id}'")
+                continue
+            ev_path = _valid_probe_evidence(root, ledger_path, str(ev_raw)) if isinstance(ev_raw, str) else None
+            if ev_path is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid preflight_evidence")
+                continue
+            base_obj = _load_strict_probe_json(ev_path)
+            if (
+                base_obj is None
+                or base_obj.get("schema") != "preflight_baseline_v1"
+                or base_obj.get("run_id") != run_id
+                or base_obj.get("recipe_sha256") != recipe_sha
+            ):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} preflight_evidence mismatch")
+                continue
+            contract, cerr = _get_locked_contract()
+            if contract is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} {cerr}")
+                continue
+            if contract.get("telemetry_profile") is not None:
+                psha = base_obj.get("probes_sha256")
+                if (
+                    base_obj.get("health_schema") != "training_health_v2"
+                    or not isinstance(psha, str)
+                    or SHA256_HEX_RE.fullmatch(psha) is None
+                ):
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} v1 baseline forbidden under v2 contract")
+                    continue
+            if cls == "CONFIRMATORY" and active_confirmatory_runs:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} multiple active CONFIRMATORY RUN_START entries")
+                continue
+            run_starts[run_id] = cls
+            run_classes[run_id] = cls
+            if cls == "CONFIRMATORY":
+                active_confirmatory_runs.add(run_id)
+            continue
+
+        if event_type == "PROBE_RESULT":
+            banned = sorted(BANNED_ON_NEW_EVENT_TYPES.intersection(row.keys()))
+            if banned or set(row.keys()) != PROBE_RESULT_ALLOWLIST:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT keys mismatch")
+                continue
+            run_id = row.get("run_id")
+            parent_id = row.get("parent_run_id")
+            probe_type = row.get("probe_type")
+            ckpt_step = row.get("checkpoint_step")
+            verdict = row.get("verdict")
+            cfrac = row.get("compute_frac")
+            ev_raw = row.get("probe_evidence")
+            if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid run_id")
+                continue
+            if not isinstance(parent_id, str) or RUN_ID_RE.fullmatch(parent_id) is None or parent_id == run_id:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid parent_run_id")
+                continue
+            if impact != "NONE":
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT requires NONE impact")
+                continue
+            if not isinstance(probe_type, str) or probe_type not in PROBE_TYPES:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid probe_type")
+                continue
+            if type(ckpt_step) is not int or ckpt_step < 0:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} checkpoint_step must be int >= 0")
+                continue
+            if not isinstance(verdict, str) or not verdict:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid verdict")
+                continue
+            if type(cfrac) not in (int, float) or not math.isfinite(float(cfrac)) or not (0.0 < float(cfrac) <= 1.0):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid compute_frac")
+                continue
+            contract, cerr = _get_locked_contract()
+            if contract is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} {cerr}")
+                continue
+            fb = contract.get("fork_budget_pct")
+            sp = contract.get("spike_policy")
+            rq = sp.get("rollback_quota") if isinstance(sp, dict) else None
+            if (
+                type(fb) not in (int, float)
+                or not math.isfinite(float(fb))
+                or not (0.0 < float(fb) <= 0.10)
+                or type(rq) is not int
+                or not (0 <= rq <= 2)
+            ):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} contract PI ceilings out of bounds")
+                continue
+            root_id = _resolve_probe_root(parent_id, probe_parent)
+            if root_id is None or root_id not in run_starts:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} ghost or cyclic parent_run_id '{parent_id}'")
+                continue
+            if run_starts[root_id] != cls:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT classification mismatch vs root")
+                continue
+            if run_id in run_classes and run_classes[run_id] != cls:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                continue
+            ev_path = _valid_probe_evidence(root, ledger_path, str(ev_raw)) if isinstance(ev_raw, str) else None
+            if ev_path is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid probe_evidence")
+                continue
+            if probe_type in PRODUCER_BACKED_PROBE_TYPES:
+                if verdict not in PRODUCER_BACKED_VERDICTS[probe_type]:
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid verdict '{verdict}' for {probe_type}")
+                    continue
+                rep = _load_strict_probe_json(ev_path)
+                if (
+                    rep is None
+                    or rep.get("run_id") != run_id
+                    or rep.get("verdict") != verdict
+                    or type(rep.get("exit_code")) is not int
+                ):
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} probe_evidence report mismatch")
+                    continue
+            else:
+                if verdict not in ENUM_ONLY_PROBE_VERDICTS[probe_type]:
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid enum verdict '{verdict}' for {probe_type}")
+                    continue
+            fracs = lineage_fracs.setdefault(root_id, [])
+            fracs.append(float(cfrac))
+            if math.fsum(fracs) > float(fb) + 1e-9:
+                errors.append(f"FORK_BUDGET_EXCEEDED: line {line_no} lineage '{root_id}' exceeded fork_budget_pct")
+                continue
+            if probe_type == "SPIKE_TRIAGE" and verdict == "STATE_BATCH_RESONANCE_SKIP":
+                cnt = lineage_rollbacks.get(root_id, 0) + 1
+                lineage_rollbacks[root_id] = cnt
+                if cnt > rq:
+                    errors.append(f"ROLLBACK_QUOTA_EXCEEDED: line {line_no} lineage '{root_id}' exceeded rollback_quota")
+                    continue
+            probe_parent[run_id] = parent_id
+            run_classes[run_id] = cls
+            continue
+
+        if event_type == "DEAD_END":
+            banned = sorted(BANNED_ON_NEW_EVENT_TYPES.intersection(row.keys()))
+            keys = set(row.keys())
+            if banned or not DEAD_END_REQUIRED_KEYS.issubset(keys) or not keys.issubset(DEAD_END_ALLOWLIST):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} DEAD_END keys mismatch")
+                continue
+            run_id = row.get("run_id")
+            ckpt_step = row.get("checkpoint_step")
+            if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid run_id")
+                continue
+            if impact != "NONE":
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} DEAD_END requires NONE impact")
+                continue
+            if type(ckpt_step) is not int or ckpt_step < 0:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} checkpoint_step must be int >= 0")
+                continue
+            if not _is_nonempty_stripped_str(row.get("killed_by")) or not _is_nonempty_stripped_str(row.get("revive_if")):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} DEAD_END killed_by/revive_if invalid")
+                continue
+            if "dead_end_evidence" in row and row["dead_end_evidence"] is not None:
+                dev = row["dead_end_evidence"]
+                if not isinstance(dev, str) or _valid_probe_evidence(root, ledger_path, dev) is None:
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid dead_end_evidence")
+                    continue
+            if run_id in run_classes and run_classes[run_id] != cls:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                continue
+            run_classes[run_id] = cls
+            active_confirmatory_runs.discard(run_id)
             continue
 
         iclass = row.get("intervention_class")
@@ -1230,6 +1609,7 @@ def _check_track_ledger(root: Path, plan: dict) -> None:
 
         if action == "ABORT_AND_REFORK":
             rstate["aborted"] = True
+            active_confirmatory_runs.discard(run_id)
 
 
 def _check_two_layer_plan(

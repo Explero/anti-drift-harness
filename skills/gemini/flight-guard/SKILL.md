@@ -1,32 +1,34 @@
 ---
 name: flight-guard
-description: "Run pre-flight readiness gates and mid-flight training health triage (training_health_v1, 3-tier taxonomy, recovery ladder). Use ONLY for /flight-guard."
+description: "Run Flight Guard v2 silent contracts, crystal-ball screening, live dynamics triage, fork probes, and anti-cheat checks. Use ONLY for /flight-guard."
 disable-model-invocation: true
 ---
 
-# `/flight-guard` — Training Pre-Flight & Mid-Flight Incident Protocol
+# `/flight-guard` — Dual-Pillar Training Safety Router (v2)
 
-Governs **observability, readiness, provenance, boundaries, and recovery eligibility** — never model-specific PyTorch math (QK-Norm, Z-loss, LR, `beta2` stay in model code or `EXPLORATORY` scouts).
+Governs **observability, silent contracts, provenance, boundaries, and recovery eligibility**. Model math stays in training code or `EXPLORATORY` scouts.
 
-## 1. Four Pre-Flight Gates (`--mode preflight`)
-Run `skills/gemini/flight-guard/scripts/check_training_health.py --mode preflight --health <h.json> --out-baseline <b.json> [--resume-parity-json <p.json>]`:
-1. **Storage**: Non-ephemeral `output_dir` (blocks `/tmp`, `/var/tmp`, `/dev/shm`, `/scratch`, Windows Temp, env roots) and `scratch_free_gb >= max(min_scratch_gb, 3 * est_ckpt_gb)`.
-2. **Throughput**: `data_wait_frac <= max_data_wait` (`0.30`) and `step_ms_p50 > 0`.
-3. **Numeric**: Finite `loss_curr`, zero non-finite steps, `scaler_scale is None or scaler_scale > 1.0`.
-4. **Parity** (`--resume-parity-json`): Equal batch IDs, `lr_abs_err <= 1e-12`, `loss_rel_err`/`grad_norm_rel_err <= parity_tol`, matching optional `run_id`/`recipe_sha256`.
+## Iron Law
+**Alarms trigger non-destructive forks (`exit 25`), forks decide.** Never apply mitigation-first fixes without a fork-probe diagnosis establishing root cause. Never downgrade a locked `training_health_v2` contract to `training_health_v1`.
 
-Exits `0` (atomic `preflight_baseline_v1`), `1` (gate fail, no write), `2` (schema/link/CLI error, no write).
+## Exit-Code Dispatch Rule
+**Match monitor exit codes by exact set membership** (precedence `30 > 20 > 25 > 10 > 0`):
+- `30` `HARD_ABORT_OR_INVALIDATED`: stop immediately (`RECIPE_DRIFT_ON_RESUME`, `NONFINITE_LOSS_ABORT`, `DOOMED_SCALEUP_BLOCKED`, etc.).
+- `20` `TRIAGE_REQUIRED`: pause and triage (`FORCE_ENERGY_CONFLICT_TRIAGE`, `LOGIT_DIVERGENCE_TRIAGE`, `LOSS_SPIKE_TRIAGE`, etc.).
+- `25` `PROBE_RECOMMENDED`: NEVER kill; launch a non-destructive fork probe (`PLATEAU_PROBE_RECOMMENDED`, `SUSPECT_PROBE_REQUIRED`, `GNS_BATCH_RAMP_PROBE`).
+- `10` `WARN_WATCH`: NEVER kill; log precursor drift (`PRECURSOR_GRAD_DRIFT_WARN`, `SLOWDOWN_WARN`).
+- `0` `HEALTHY`.
 
-## 2. Mid-Flight Monitor (`--mode monitor`)
-Run `--mode monitor --health <h.json> --baseline <b.json> [--max-resumes 3]`:
-- **30 `HARD_ABORT_OR_INVALIDATED`**: `RECIPE_DRIFT_ON_RESUME`, `MAX_RESUMES_EXCEEDED`, `NONFINITE_LOSS_ABORT`, `SEVERE_SPIKE_ABORT`, `SCALER_COLLAPSE_ABORT`, `STALE_HEARTBEAT_ABORT`.
-- **20 `TRIAGE_REQUIRED`**: `LOSS_SPIKE_TRIAGE` (`persist >= 20` or `spike_count_1k >= 3`), `GRAD_EXPLOSION_TRIAGE`, `SLOWDOWN_TRIAGE`, `DISK_HEADROOM_TRIAGE`.
-- **10 `WARN_WATCH`** (KILL FORBIDDEN): `TRANSIENT_SPIKE_WARN` (`persist < 20`), `SLOWDOWN_WARN`.
-- **0 `HEALTHY`**.
-
-## 3. Intervention Taxonomy & `<10`-Min Ladder
-- **Class I `INFRA_EQUIVALENT`**: Unchanged recipe (`/tmp`->NVMe/ZFS, `--exclude`, DataLoader, async ckpt); `RESUME_SAME_ARM` allowed sans `plan_version` bump.
-- **Class II `NUMERIC_STABILITY`**: Proven-equivalent fix (`equiv_evidence`, `<= 1` `PATCH_WITH_EQUIV_CHECK`/run on `CONFIRMATORY`). `RESUME_SAME_ARM` forbidden.
-- **Class III `SCIENTIFIC_CHANGE`**: `ABORT_AND_REFORK` only (`invalidates_receipt`). Examples: `beta2=0.95`, ZClip, QK-Norm, Z-loss, LR/arch changes.
-
-**Anti-Panic / Anti-Boiling-Frog / Anti-Polling**: Never kill on `exit 10`; never ignore `>1.5x` slowdown or `data_wait_frac > 0.30`; never `sleep`-poll. Triage in `<10` min: `data_wait_pct`, `torch.profiler`, `nvidia-smi` throttle/ECC, PaLM rollback+skip, FP32 attn/softmax, or Class III scout.
+## Pillar Entry Points
+1. **Shared Core & Ledger v2**: `extract_handoff_state.py` enforces `RUN_START`, `PROBE_RESULT`, and `DEAD_END` lineage, budget (`<= 0.10`), and rollback quota (`<= 2`). All locked contracts must match the `baseline/*` Git tag via `_load_locked_contract`.
+2. **Pillar A (Contracts & Anti-Cheating)**:
+   - `check_training_health.py --mode preflight --health <h.json> --preflight-probes-json <p.json> --contract <c.json> --out-baseline <b.json>`
+   - `check_eval_integrity.py --mode {split-gate,claim-gate,holdout-audit,lint-anti-cheat}`
+3. **Pillar B (Live Dynamics & Probes)**:
+   - `check_training_health.py --mode {early-check,monitor}`
+   - `check_fork_probe.py --mode {compare-forks,spike-triage,pathology-zoo}`
+   - Telemetry adapter: `templates/flight-guard/flight_telemetry.py` (stdlib core, optional lazy `torch`).
+4. **Pillar C (References)**:
+   - [SCHEMAS_V2.json](references/SCHEMAS_V2.json) — normative schemas, ceilings, triggers, and `pathology_zoo`.
+   - [PLAYBOOK_INDEX.md](references/PLAYBOOK_INDEX.md) — symptom-to-probe index over curated external assets.
+   - [QUARANTINE_OVERLAY.md](references/QUARANTINE_OVERLAY.md) — banned anti-cheat patterns overriding external guides.
