@@ -5,6 +5,15 @@ plan_version: 1.0
 phase: 0
 status: ACTIVE
 parent_plan: ../01_<Project>_Master_Plan.md
+# Optional v3.3.4 multi-track metadata (required when Master Plan uses track=<id>):
+# track: <track_id>
+# track_class: CONFIRMATORY | EXPLORATORY
+# spine_invariant_impact: NONE
+# write_scope: src/module_a, tests/module_a
+# remote_worktree: exp/<track_branch>
+# max_delegations: 6
+# Optional draft-staging metadata (for phases/drafts/*.md only, status: DRAFT):
+# expires_after_step: S1
 ---
 
 ## GOAL
@@ -22,6 +31,9 @@ Record allowed edit paths, frozen paths, and stop conditions. Every run must exi
 - `DONE`: all `VERIFY` checks pass with a valid `VERIFY_RECEIPT.json`.
 - `INCOMPLETE`: budget/step cap reached cleanly; save checkpoint in `PROGRESS.json`.
 - `BLOCKED`: missing truth/access/contradiction; emit `BLOCKED.json` and prove it with `verify_runner.py --verify-blocked BLOCKED.json`.
+
+### Threat Model & Non-Goals
+List the top 2-3 in-scope failure modes (for parallel tracks: overlapping `write_scope`, shared `remote_worktree`, silent spine mutation) and explicit non-goals.
 
 ## VERIFY
 Run structured verification via `verify_runner.py` (producing tamper-evident `VERIFY_RECEIPT.json`), or replace with the project's executable check:

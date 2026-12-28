@@ -94,3 +94,8 @@ Only after every item passes `PASS`, the coordinator runs `expkit record-audit` 
   --inspect <prepare_and_eval_or_src_or_manifest_file> \
   --run-check "<verification_command>"
 ```
+
+## 3. Training Pre-Flight & Mid-Flight Incident Audit
+
+- **R3 Addition — Four Pre-Flight Gates (`check_training_health.py --mode preflight`)**: Before launching confirmatory training, verify (1) non-ephemeral `output_dir` and `scratch_free_gb >= max(min_scratch_gb, 3 * est_ckpt_gb)`, (2) `data_wait_frac <= max_data_wait`, (3) finite `loss_curr`, zero non-finite steps, and `scaler_scale is None or scaler_scale > 1.0`, and (4) resume-parity receipt (identical batch IDs, `lr_abs_err <= 1e-12`, `loss_rel_err`/`grad_norm_rel_err <= parity_tol`). Persist the emitted `preflight_baseline_v1` artifact.
+- **R4 Addition — Mid-Flight Incident Ledger & Control Parity**: Inspect `tracks/TRACK_LEDGER.jsonl` for every `INCIDENT`/`INTERVENTION` row on the promoted `run_id`: confirm `recipe_sha256` continuity, zero `CONFIRMATORY` hot-patches (`SCIENTIFIC_CHANGE` requires `ABORT_AND_REFORK` + `invalidates_receipt`; `INFRA_EQUIVALENT` forbids patching), and matched-control parity for any Class II `NUMERIC_STABILITY` patch (valid `equiv_evidence`, `<= 1` patch per `run_id`).

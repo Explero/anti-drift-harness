@@ -717,8 +717,8 @@ class TestMultiTrackAndLedger(unittest.TestCase):
     def test_t09_track_ledger_basic_validation(self) -> None:
         _setup_schema2(
             self.root,
-            ["- [ ] S1 @v1.0 card=Phase_1.md Step one"],
-            {"phases/Phase_1.md": _make_phase_card()},
+            ["- [ ] S1 @v1.2 card=Phase_1.md Step one"],
+            {"phases/Phase_1.md": _make_phase_card(version="1.2")},
             version="1.2",
         )
         # Historical version 1.1 on 1.2 passes
