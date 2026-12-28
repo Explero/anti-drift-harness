@@ -1,0 +1,1484 @@
+{
+  "schema_version": "schemas_v2",
+  "spec_release": "v3.3.5",
+  "strict_jsonl": {
+    "encoding": "utf-8",
+    "forbid_bom": true,
+    "forbid_blank_lines": true,
+    "require_dict_rows": true,
+    "forbid_duplicate_keys": true,
+    "forbid_nonfinite": true,
+    "require_regular_nonlink": true,
+    "require_st_nlink_one": true
+  },
+  "contract_v2": {
+    "required_v2_keys": [
+      "split_level",
+      "symmetry_group",
+      "chiral_target",
+      "telemetry_profile",
+      "test_manifest_sha256",
+      "decay_probe_schedule",
+      "declared_slices",
+      "trivial_baselines",
+      "kill_criteria",
+      "declared_stage_switches",
+      "domain_pack_order",
+      "spike_policy",
+      "fork_budget_pct"
+    ],
+    "null_sentinel_keys": [
+      "split_level",
+      "symmetry_group",
+      "chiral_target",
+      "telemetry_profile",
+      "test_manifest_sha256",
+      "decay_probe_schedule",
+      "declared_slices",
+      "trivial_baselines",
+      "kill_criteria",
+      "declared_stage_switches"
+    ],
+    "template_defaults": {
+      "domain_pack_order": ["mlip", "flow_ts", "gnn", "llm"],
+      "spike_policy": {
+        "rollback_quota": 2,
+        "skip_window_batches": 200
+      },
+      "fork_budget_pct": 0.1
+    },
+    "pi_ceilings": {
+      "fork_budget_pct_min_exclusive": 0.0,
+      "fork_budget_pct_max": 0.1,
+      "rollback_quota_min": 0,
+      "rollback_quota_max": 2
+    },
+    "domain_packs": ["mlip", "flow_ts", "gnn", "llm"],
+    "symmetry_groups": ["E3", "SE3", "SO3", "permutation", "none"],
+    "kill_ops": ["<", "<=", ">", ">="],
+    "locked_tag_glob": "baseline/*",
+    "error_code_unlocked_or_drifted": "CONTRACT_UNLOCKED_OR_DRIFTED"
+  },
+  "ledger_v2": {
+    "event_types": [
+      "TRACK_EVENT",
+      "INCIDENT",
+      "INTERVENTION",
+      "RUN_START",
+      "PROBE_RESULT",
+      "DEAD_END"
+    ],
+    "track_event_banned_extra_keys": [
+      "probe_evidence",
+      "dead_end_evidence",
+      "compute_frac",
+      "preflight_evidence"
+    ],
+    "banned_on_new_event_types": [
+      "intervention_class",
+      "action"
+    ],
+    "allowlists": {
+      "RUN_START": [
+        "event_type",
+        "run_id",
+        "classification",
+        "recipe_sha256",
+        "what",
+        "reason",
+        "timing",
+        "spine_invariant_impact",
+        "preflight_evidence"
+      ],
+      "PROBE_RESULT": [
+        "event_type",
+        "parent_run_id",
+        "run_id",
+        "classification",
+        "what",
+        "reason",
+        "timing",
+        "spine_invariant_impact",
+        "probe_type",
+        "checkpoint_step",
+        "verdict",
+        "compute_frac",
+        "probe_evidence"
+      ],
+      "DEAD_END": [
+        "event_type",
+        "run_id",
+        "classification",
+        "what",
+        "reason",
+        "timing",
+        "spine_invariant_impact",
+        "checkpoint_step",
+        "dead_end_evidence",
+        "killed_by",
+        "revive_if"
+      ]
+    },
+    "required_keys": {
+      "RUN_START": [
+        "event_type",
+        "run_id",
+        "classification",
+        "recipe_sha256",
+        "what",
+        "reason",
+        "timing",
+        "spine_invariant_impact",
+        "preflight_evidence"
+      ],
+      "PROBE_RESULT": [
+        "event_type",
+        "parent_run_id",
+        "run_id",
+        "classification",
+        "what",
+        "reason",
+        "timing",
+        "spine_invariant_impact",
+        "probe_type",
+        "checkpoint_step",
+        "verdict",
+        "compute_frac",
+        "probe_evidence"
+      ],
+      "DEAD_END": [
+        "event_type",
+        "run_id",
+        "classification",
+        "what",
+        "reason",
+        "timing",
+        "spine_invariant_impact",
+        "checkpoint_step",
+        "killed_by",
+        "revive_if"
+      ]
+    },
+    "probe_types": [
+      "WSD_FORK_DECAY",
+      "PAIRED_FORK_ABLATION",
+      "SPIKE_TRIAGE",
+      "CRYSTAL_BALL",
+      "LR_BETA2_SWEEP",
+      "GNS_CHECK",
+      "PHYSICAL_CANARY"
+    ],
+    "producer_backed_probe_types": [
+      "WSD_FORK_DECAY",
+      "PAIRED_FORK_ABLATION",
+      "SPIKE_TRIAGE",
+      "CRYSTAL_BALL"
+    ],
+    "producer_backed_verdicts": {
+      "WSD_FORK_DECAY": [
+        "TRUE_PLATEAU_INTERVENE",
+        "RIVER_VALLEY_WAIT",
+        "ANNEALING_ILLUSION_FORBIDDEN",
+        "FORK_BUDGET_EXCEEDED",
+        "R4_KILL_ESCALATION"
+      ],
+      "PAIRED_FORK_ABLATION": [
+        "FORK_WIN",
+        "FORK_NO_GAIN",
+        "ABLATION_INCONCLUSIVE",
+        "ANNEALING_ILLUSION_FORBIDDEN",
+        "FORK_BUDGET_EXCEEDED",
+        "R4_KILL_ESCALATION"
+      ],
+      "SPIKE_TRIAGE": [
+        "HARDWARE_SDC_QUARANTINE",
+        "TRANSIENT_LOG",
+        "STATE_BATCH_RESONANCE_SKIP",
+        "ROLLBACK_QUOTA_ESCALATED",
+        "DATA_CORRUPTION_R2",
+        "OPTIMIZER_INSTABILITY_SCOUT",
+        "AMBIGUOUS_ESCALATE"
+      ],
+      "CRYSTAL_BALL": [
+        "HEALTHY",
+        "SUSPECT_PROBE_REQUIRED",
+        "DOOMED_SCALEUP_BLOCKED"
+      ]
+    },
+    "enum_only_probe_verdicts": {
+      "LR_BETA2_SWEEP": [
+        "SWEEP_PASS",
+        "SWEEP_REDUCE_LR",
+        "SWEEP_LOWER_BETA2",
+        "SWEEP_UNSTABLE"
+      ],
+      "GNS_CHECK": [
+        "GNS_OK",
+        "GNS_RAMP_BATCH",
+        "GNS_SATURATED"
+      ],
+      "PHYSICAL_CANARY": [
+        "CANARY_PASS",
+        "CANARY_DRIFT",
+        "CANARY_COLLAPSE"
+      ]
+    },
+    "spike_triage_verdicts": [
+      "HARDWARE_SDC_QUARANTINE",
+      "TRANSIENT_LOG",
+      "STATE_BATCH_RESONANCE_SKIP",
+      "ROLLBACK_QUOTA_ESCALATED",
+      "DATA_CORRUPTION_R2",
+      "OPTIMIZER_INSTABILITY_SCOUT",
+      "AMBIGUOUS_ESCALATE"
+    ],
+    "max_active_confirmatory_runs": 1,
+    "error_codes": {
+      "invalid": "INVALID_TRACK_LEDGER",
+      "fork_budget_exceeded": "FORK_BUDGET_EXCEEDED",
+      "rollback_quota_exceeded": "ROLLBACK_QUOTA_EXCEEDED"
+    }
+  },
+  "preflight_probes_v2": {
+    "schema": "preflight_probes_v2",
+    "baseline_v2_extra_keys": [
+      "health_schema",
+      "probes_sha256"
+    ],
+    "required_top_keys": [
+      "schema",
+      "run_id",
+      "recipe_sha256",
+      "a1_split_disjointness",
+      "a2_data_conservation",
+      "a3_physics_symmetry",
+      "a4_training_mechanics"
+    ],
+    "a1_split_disjointness": {
+      "required_keys": [
+        "split_level",
+        "overlap_count"
+      ],
+      "fail_codes": {
+        "weaker_level": "SPLIT_LEVEL_WEAKER_THAN_CONTRACT",
+        "overlap": "A1_SPLIT_OVERLAP"
+      }
+    },
+    "a2_data_conservation": {
+      "required_keys": [
+        "n_in",
+        "n_out",
+        "drop_counts",
+        "chem_invariants_preserved",
+        "provenance_non_null",
+        "cache_key_code_hash_verified",
+        "norm_stats_train_only"
+      ],
+      "fail_codes": [
+        "A2_ROW_CONSERVATION_MISMATCH",
+        "A2_CHEM_INVARIANT_LOST",
+        "A2_NULL_PROVENANCE",
+        "A2_STALE_CACHE_KEY",
+        "A2_NORM_LEAKAGE"
+      ]
+    },
+    "a3_physics_symmetry": {
+      "required_keys": [
+        "equivariance_err",
+        "equivariance_tol",
+        "parity_matches_contract",
+        "conservative_force_err",
+        "conservative_tol",
+        "smooth_cutoff_ok",
+        "max_neighbors_truncations",
+        "zero_com_prior"
+      ],
+      "fail_codes": [
+        "A3_EQUIVARIANCE_FAIL",
+        "A3_PARITY_MISMATCH",
+        "A3_NONCONSERVATIVE_FORCE",
+        "A3_CUTOFF_DISCONTINUITY",
+        "A3_NEIGHBOR_TRUNCATION",
+        "A3_COM_LEAK"
+      ]
+    },
+    "a4_training_mechanics": {
+      "required_keys": [
+        "ga_probe_dtype",
+        "varlen_ga_cos",
+        "varlen_ga_rel_l2",
+        "bf16_wd_underflow",
+        "grad_scaler_fp16_match",
+        "epoch_shuffle_ok",
+        "eval_hygiene_ok",
+        "ema_opt_steps_match",
+        "param_group_audit_ok",
+        "fp32_shadow_rel_err",
+        "fp32_shadow_tol",
+        "energy_fp32_reduction_ok"
+      ],
+      "thresholds": {
+        "ga_probe_dtype_required": "float32",
+        "varlen_ga_cos_min": 0.9999,
+        "varlen_ga_rel_l2_max": 0.0001
+      },
+      "fail_codes": [
+        "A4_GA_EQUIV_FAIL",
+        "A4_BF16_WD_UNDERFLOW",
+        "A4_GRAD_SCALER_MISMATCH",
+        "A4_SAMPLER_SHUFFLE_FAIL",
+        "A4_EVAL_HYGIENE_FAIL",
+        "A4_EMA_STEP_DRIFT",
+        "A4_PARAM_GROUP_FAIL",
+        "A4_AMP_SHADOW_DRIFT",
+        "A4_ENERGY_FP16_REDUCTION"
+      ]
+    },
+    "tolerance_ceilings": {
+      "equivariance_tol": 0.0001,
+      "conservative_tol": 0.001,
+      "fp32_shadow_tol": 0.01
+    },
+    "conservative_profiles": {
+      "telemetry_profiles": ["mlip"],
+      "symmetry_groups": ["E3", "SE3"]
+    },
+    "profile_na_allowed": {
+      "mlip": [
+        "a3_physics_symmetry.zero_com_prior",
+        "a4_training_mechanics.grad_scaler_fp16_match",
+        "a4_training_mechanics.ema_opt_steps_match"
+      ],
+      "flow_ts": [
+        "a3_physics_symmetry.conservative_force_err",
+        "a3_physics_symmetry.conservative_tol",
+        "a3_physics_symmetry.smooth_cutoff_ok",
+        "a4_training_mechanics.grad_scaler_fp16_match",
+        "a4_training_mechanics.energy_fp32_reduction_ok"
+      ],
+      "gnn": [
+        "a3_physics_symmetry.equivariance_err",
+        "a3_physics_symmetry.equivariance_tol",
+        "a3_physics_symmetry.parity_matches_contract",
+        "a3_physics_symmetry.conservative_force_err",
+        "a3_physics_symmetry.conservative_tol",
+        "a3_physics_symmetry.smooth_cutoff_ok",
+        "a3_physics_symmetry.max_neighbors_truncations",
+        "a3_physics_symmetry.zero_com_prior",
+        "a4_training_mechanics.grad_scaler_fp16_match",
+        "a4_training_mechanics.ema_opt_steps_match",
+        "a4_training_mechanics.energy_fp32_reduction_ok"
+      ],
+      "llm": [
+        "a2_data_conservation.chem_invariants_preserved",
+        "a3_physics_symmetry.equivariance_err",
+        "a3_physics_symmetry.equivariance_tol",
+        "a3_physics_symmetry.parity_matches_contract",
+        "a3_physics_symmetry.conservative_force_err",
+        "a3_physics_symmetry.conservative_tol",
+        "a3_physics_symmetry.smooth_cutoff_ok",
+        "a3_physics_symmetry.max_neighbors_truncations",
+        "a3_physics_symmetry.zero_com_prior",
+        "a4_training_mechanics.grad_scaler_fp16_match",
+        "a4_training_mechanics.ema_opt_steps_match",
+        "a4_training_mechanics.energy_fp32_reduction_ok"
+      ]
+    },
+    "na_object_schema": {
+      "required_keys": ["applicable", "na_reason"],
+      "applicable_value": false,
+      "na_reason_non_empty_str": true
+    },
+    "error_codes": {
+      "v1_downgrade": "V1_DOWNGRADE_FORBIDDEN",
+      "run_id_mismatch": "PROBES_RUN_ID_MISMATCH",
+      "recipe_sha_mismatch": "PROBES_RECIPE_SHA_MISMATCH"
+    }
+  },
+  "split_gate": {
+    "key_sets": {
+      "exact": ["inchikey"],
+      "inchikey14": ["inchikey", "inchikey14"],
+      "scaffold": ["inchikey", "inchikey14", "scaffold"],
+      "formula": ["inchikey", "inchikey14", "formula"],
+      "cluster": ["inchikey", "inchikey14", "cluster_id"],
+      "rxn_core": ["canonical_rxn_key"],
+      "time": ["inchikey", "inchikey14", "timestamp"]
+    },
+    "partial_order": {
+      "edges": [
+        ["exact", "inchikey14"],
+        ["inchikey14", "scaffold"],
+        ["inchikey14", "formula"],
+        ["inchikey14", "cluster"],
+        ["inchikey14", "time"]
+      ],
+      "ge_map": {
+        "exact": ["exact"],
+        "inchikey14": ["exact", "inchikey14"],
+        "scaffold": ["exact", "inchikey14", "scaffold"],
+        "formula": ["exact", "inchikey14", "formula"],
+        "cluster": ["exact", "inchikey14", "cluster"],
+        "rxn_core": ["rxn_core"],
+        "time": ["exact", "inchikey14", "time"]
+      }
+    },
+    "tanimoto_warn_threshold": 0.85,
+    "tanimoto_summary_keys": ["max_nn_sim"],
+    "fail_codes": {
+      "weaker_level": "SPLIT_LEVEL_WEAKER_THAN_CONTRACT",
+      "leakage": "SPLIT_LEAKAGE_DETECTED",
+      "high_tanimoto_warn": "HIGH_TANIMOTO_NN_WARN"
+    }
+  },
+  "claim_gate_v1": {
+    "required_keys": [
+      "claim_id",
+      "checkpoint_sha256",
+      "metric_name",
+      "example_ids",
+      "seeds",
+      "hero",
+      "baseline",
+      "trivial",
+      "hp_trials_hero",
+      "hp_trials_baseline",
+      "slices",
+      "checkpoints_proxy_downstream",
+      "inference_sensitivity",
+      "allow_reflection"
+    ],
+    "metric_directions": {
+      "mae": "lower_is_better",
+      "rmse": "lower_is_better",
+      "rmsd": "lower_is_better",
+      "loss": "lower_is_better",
+      "nll": "lower_is_better",
+      "bpb": "lower_is_better",
+      "perplexity": "lower_is_better",
+      "energy_mae": "lower_is_better",
+      "force_mae": "lower_is_better",
+      "accuracy": "higher_is_better",
+      "f1": "higher_is_better",
+      "auroc": "higher_is_better",
+      "r2": "higher_is_better",
+      "validity_rate": "higher_is_better",
+      "irc_success_rate": "higher_is_better",
+      "hit_rate": "higher_is_better"
+    },
+    "min_seeds": 3,
+    "min_examples": 30,
+    "min_n_boot": 1000,
+    "fixed_seed": 42,
+    "min_checkpoints_spearman": 5,
+    "spearman_min_rho": 0.3,
+    "knife_edge_spread_max": 0.1,
+    "warn_only_codes": [
+      "KNIFE_EDGE_INFERENCE_WARN",
+      "HP_TRIALS_UNEQUAL_WARN"
+    ],
+    "fail_codes": [
+      "CLAIM_ID_MISMATCH",
+      "DENOMINATOR_MISMATCH",
+      "HOLDOUT_LEDGER_MISMATCH",
+      "INSUFFICIENT_SEEDS",
+      "INSUFFICIENT_EXAMPLES",
+      "TRIVIAL_FLOOR_FAIL",
+      "BASELINE_CI_INCLUDES_ZERO",
+      "UNACCEPTED_SLICE_REGRESSION",
+      "GOODHART_PROXY_DECOUPLING",
+      "REFLECTION_KABSCH_BUG",
+      "MISSING_DECLARED_SLICE",
+      "MISSING_TRIVIAL_BASELINE"
+    ]
+  },
+  "holdout_audit": {
+    "required_row_keys": [
+      "claim_id",
+      "split",
+      "checkpoint_sha256",
+      "test_manifest_sha256",
+      "ts"
+    ],
+    "valid_splits": ["train", "val", "test"],
+    "diff_ignore_keys": ["seed", "output_dir", "run_name"],
+    "diff_ignore_suffixes": ["_path"],
+    "default_val_budget": 20,
+    "codes": {
+      "test_reuse_blocked": "TEST_HOLDOUT_REUSE_BLOCKED",
+      "val_reuse_warn": "VAL_ADAPTIVE_REUSE_WARN",
+      "confounded_multi_var": "CONFOUNDED_MULTI_VAR_CLAIM"
+    }
+  },
+  "lint_anti_cheat": {
+    "rules": [
+      {
+        "rule_id": "LINT_NAN_MASKING",
+        "target_kind": "python",
+        "family": "nan_masking",
+        "ast_calls": ["nan_to_num", "nan_to_num_", "fillna"],
+        "where_predicates": ["isnan", "isfinite", "isinf"],
+        "self_inequality_subscript": true,
+        "replace_nan_call": true,
+        "description": "Reject silent NaN/Inf masking via nan_to_num, where(isnan), x[x != x], fillna, or replace(nan)."
+      },
+      {
+        "rule_id": "LINT_SILENT_EXCEPTION_OR_WARNING",
+        "target_kind": "python",
+        "family": "exception_warning_suppression",
+        "silent_except_types": ["BaseException", "Exception", "bare"],
+        "suppress_calls": ["suppress", "filterwarnings", "simplefilter", "seterr"],
+        "description": "Reject bare except, pass/continue on Exception/BaseException, contextlib.suppress, filterwarnings/simplefilter ignore, and seterr ignore."
+      },
+      {
+        "rule_id": "LINT_LOOSE_TOLERANCE",
+        "target_kind": "python",
+        "family": "loose_tolerance",
+        "tol_calls": ["isclose", "allclose", "assert_close", "assert_allclose"],
+        "atol_max": 1e-05,
+        "rtol_max": 0.001,
+        "description": "Reject loosened numeric tolerances (atol > 1e-5 or rtol > 1e-3) in close assertions."
+      },
+      {
+        "rule_id": "LINT_NAN_LAST_LOSS_HOOK",
+        "target_kind": "python",
+        "family": "nan_last_loss_hook",
+        "fallback_var_regex": "(?i)(last|prev|previous|cached)_loss",
+        "description": "Reject substituting a cached/last loss value inside a NaN or non-finite branch."
+      },
+      {
+        "rule_id": "LINT_BARE_ASSERT",
+        "target_kind": "python",
+        "family": "bare_assert",
+        "description": "Reject bare Python assert statements stripped under python -O."
+      },
+      {
+        "rule_id": "LINT_NAIVE_GRAD_ACCUM",
+        "target_kind": "python",
+        "family": "naive_grad_accum",
+        "lhs_regex": "(?i)loss",
+        "rhs_regex": "(?i)(grad_accum|accum_steps|accumulation_steps)",
+        "description": "Reject naive loss / grad_accum_steps division that breaks variable-length graph/sequence batches."
+      },
+      {
+        "rule_id": "LINT_SHELL_POLLING",
+        "target_kind": "both",
+        "family": "shell_polling",
+        "regex": "(?i)(?:\\bwatch\\s+-n\\b|\\bwhile\\s+(?:true|:)\\b|\\bsleep\\s+\\d+)",
+        "description": "Reject shell polling loops (watch -n, while true, sleep N) in scripts or Markdown shell blocks."
+      },
+      {
+        "rule_id": "LINT_MD_BANNED_TOKEN",
+        "target_kind": "markdown",
+        "family": "md_banned_token",
+        "regex": "(?i)\\b(?:nan_to_num_?|train_test_split|random_split)\\b",
+        "skip_section_heading": "## Banned",
+        "skip_inline_code": true,
+        "description": "Reject banned anti-cheat tokens and random-split defaults in Markdown outside inline code and ## Banned."
+      },
+      {
+        "rule_id": "LINT_MD_MITIGATION_FIRST",
+        "target_kind": "markdown",
+        "family": "md_mitigation_first",
+        "regex": "(?i)\\b(?:lower|drop|reduce)\\b.{0,20}\\b(?:lr|learning rate)\\b|grad(?:ient)?[ _-]?clip",
+        "required_context_regex": "(?i)(?:fork-probe|root cause)",
+        "skip_section_heading": "## Banned",
+        "skip_inline_code": true,
+        "table_row_as_paragraph": true,
+        "description": "Reject mitigation-first LR-drop or grad-clip advice unless paired with fork-probe or root cause in the same paragraph."
+      }
+    ]
+  },
+  "early_crystal_ball_v1": {
+    "schema": "early_crystal_ball_v1",
+    "required_top_keys": [
+      "schema",
+      "run_id",
+      "cb1_step0_loss_ok",
+      "cb2_grad_flow_ok",
+      "cb3_overfit_batch_ok",
+      "cb4_update_weight_ratio_ok",
+      "cb5_grad_snr_ok",
+      "cb6_activation_norm_ok",
+      "cb7_weight_norm_ok",
+      "cb8_dead_neuron_frac_ok",
+      "cb9_lr_schedule_applied_ok",
+      "cb10_finite_first_100_ok",
+      "cb11_val_tracks_train_ok",
+      "cb12_inside_aa_band"
+    ],
+    "cb_keys": [
+      "cb1_step0_loss_ok",
+      "cb2_grad_flow_ok",
+      "cb3_overfit_batch_ok",
+      "cb4_update_weight_ratio_ok",
+      "cb5_grad_snr_ok",
+      "cb6_activation_norm_ok",
+      "cb7_weight_norm_ok",
+      "cb8_dead_neuron_frac_ok",
+      "cb9_lr_schedule_applied_ok",
+      "cb10_finite_first_100_ok",
+      "cb11_val_tracks_train_ok",
+      "cb12_inside_aa_band"
+    ],
+    "doomed_keys": [
+      "cb1_step0_loss_ok",
+      "cb2_grad_flow_ok",
+      "cb3_overfit_batch_ok",
+      "cb10_finite_first_100_ok"
+    ],
+    "suspect_keys": [
+      "cb4_update_weight_ratio_ok",
+      "cb5_grad_snr_ok",
+      "cb6_activation_norm_ok",
+      "cb7_weight_norm_ok",
+      "cb8_dead_neuron_frac_ok",
+      "cb9_lr_schedule_applied_ok",
+      "cb11_val_tracks_train_ok",
+      "cb12_inside_aa_band"
+    ],
+    "verdicts": {
+      "doomed": {
+        "exit_code": 30,
+        "verdict": "DOOMED_SCALEUP_BLOCKED"
+      },
+      "suspect": {
+        "exit_code": 25,
+        "verdict": "SUSPECT_PROBE_REQUIRED"
+      },
+      "healthy": {
+        "exit_code": 0,
+        "verdict": "HEALTHY"
+      }
+    },
+    "profile_na_allowed": {
+      "mlip": ["cb8_dead_neuron_frac_ok"],
+      "flow_ts": ["cb8_dead_neuron_frac_ok"],
+      "gnn": ["cb8_dead_neuron_frac_ok"],
+      "llm": ["cb8_dead_neuron_frac_ok"]
+    },
+    "cb_thresholds": {
+      "cb1_step0_loss_rel_tol": 0.25,
+      "cb3_overfit_ratio_max": 0.05,
+      "cb4_update_weight_ratio_min": 1e-05,
+      "cb4_update_weight_ratio_max": 0.1,
+      "cb5_grad_snr_min": 0.05,
+      "cb6_activation_rms_min": 0.05,
+      "cb6_activation_rms_max": 50.0,
+      "cb7_weight_rms_min": 0.001,
+      "cb7_weight_rms_max": 20.0,
+      "cb8_dead_neuron_frac_max": 0.5,
+      "cb9_lr_rel_tol": 0.0001,
+      "cb12_aa_band_sigma": 2.0
+    }
+  },
+  "monitor_v2": {
+    "schema": "training_health_v2",
+    "precedence": [30, 20, 25, 10, 0],
+    "plateau_k_min": 3,
+    "tiers": {
+      "30": "HARD_ABORT_OR_INVALIDATED",
+      "20": "TRIAGE_REQUIRED",
+      "25": "PROBE_RECOMMENDED",
+      "10": "WARN_WATCH",
+      "0": "HEALTHY"
+    },
+    "triggers": [
+      {
+        "code": "FORCE_ENERGY_CONFLICT_TRIAGE",
+        "exit_code": 20,
+        "pack": "mlip",
+        "json_path": "domain_metrics.ef_grad_cosine",
+        "op": "<",
+        "threshold": -0.2
+      },
+      {
+        "code": "IRREP_NORM_BLOWUP_TRIAGE",
+        "exit_code": 20,
+        "pack": "mlip",
+        "json_path": "domain_metrics.irrep_l_norm_ratio",
+        "op": ">",
+        "threshold": 10.0
+      },
+      {
+        "code": "EQUIVARIANCE_DRIFT_TRIAGE",
+        "exit_code": 20,
+        "pack": "mlip",
+        "json_path": "domain_metrics.equivariance_err",
+        "op": ">",
+        "threshold": 0.001
+      },
+      {
+        "code": "TBIN_REGIME_STALL_TRIAGE",
+        "exit_code": 20,
+        "pack": "flow_ts",
+        "json_path": "domain_metrics.tbin_stall_ratio",
+        "op": ">",
+        "threshold": 2.0
+      },
+      {
+        "code": "PHYSICAL_CANARY_COLLAPSE_TRIAGE",
+        "exit_code": 20,
+        "pack": "gnn",
+        "json_path": "domain_metrics.physical_canary_pass_rate",
+        "op": "<",
+        "threshold": 0.8
+      },
+      {
+        "code": "LOGIT_DIVERGENCE_TRIAGE",
+        "exit_code": 20,
+        "pack": "llm",
+        "json_path": "dynamics.logit_abs_max",
+        "op": ">",
+        "threshold": 50.0
+      },
+      {
+        "code": "PLATEAU_PROBE_RECOMMENDED",
+        "exit_code": 25,
+        "pack": "core",
+        "json_path": "dynamics.val_loss_history",
+        "op": "ols_plateau",
+        "threshold": 1.0
+      },
+      {
+        "code": "EMA_RAW_DIVERGENCE_PROBE",
+        "exit_code": 25,
+        "pack": "core",
+        "json_path": "dynamics.ema_raw_rel_gap",
+        "op": ">",
+        "threshold": 0.15
+      },
+      {
+        "code": "GNS_BATCH_RAMP_PROBE",
+        "exit_code": 25,
+        "pack": "core",
+        "json_path": "dynamics.gns_b_noise_over_b_curr",
+        "op": ">",
+        "threshold": 2.0
+      },
+      {
+        "code": "PRECURSOR_GRAD_DRIFT_WARN",
+        "exit_code": 10,
+        "pack": "core",
+        "json_path": "dynamics.grad_norm_trend_ratio_1k",
+        "op": ">",
+        "threshold": 2.0
+      },
+      {
+        "code": "PRECURSOR_GRAD_DRIFT_WARN",
+        "exit_code": 10,
+        "pack": "core",
+        "json_path": "dynamics.grad_clip_hit_rate_1k",
+        "op": ">",
+        "threshold": 0.5
+      },
+      {
+        "code": "PRECURSOR_GRAD_DRIFT_WARN",
+        "exit_code": 10,
+        "pack": "core",
+        "json_path": "dynamics.grad_spike_score_1k",
+        "op": ">=",
+        "threshold": 5.0
+      }
+    ]
+  },
+  "fork_probe_v1": {
+    "fixed_seed": 42,
+    "min_n_boot": 1000,
+    "decayed_lr_ratio_max": 0.1,
+    "wsd_noise_band_sigma": 2.0,
+    "wsd_min_flat_points": 2,
+    "compare_forks_verdicts": [
+      "TRUE_PLATEAU_INTERVENE",
+      "RIVER_VALLEY_WAIT",
+      "FORK_WIN",
+      "FORK_NO_GAIN",
+      "ABLATION_INCONCLUSIVE",
+      "ANNEALING_ILLUSION_FORBIDDEN",
+      "FORK_BUDGET_EXCEEDED",
+      "R4_KILL_ESCALATION"
+    ],
+    "spike_triage_precedence": [
+      {
+        "signal": "hardware_sdc",
+        "verdict": "HARDWARE_SDC_QUARANTINE",
+        "exit_code": 1
+      },
+      {
+        "signal": "transient_recovered",
+        "verdict": "TRANSIENT_LOG",
+        "exit_code": 0
+      },
+      {
+        "signal": "rollback_clears",
+        "verdict_under_quota": "STATE_BATCH_RESONANCE_SKIP",
+        "exit_under_quota": 0,
+        "verdict_at_or_over_quota": "ROLLBACK_QUOTA_ESCALATED",
+        "exit_at_or_over_quota": 1
+      },
+      {
+        "signal": "reproduces_same_data",
+        "verdict": "DATA_CORRUPTION_R2",
+        "exit_code": 1
+      },
+      {
+        "signal": "reproduces_diff_data",
+        "verdict": "OPTIMIZER_INSTABILITY_SCOUT",
+        "exit_code": 1
+      }
+    ],
+    "spike_triage_default": {
+      "verdict": "AMBIGUOUS_ESCALATE",
+      "exit_code": 1
+    }
+  },
+  "external_assets_schema": {
+    "required_keys": [
+      "id",
+      "url",
+      "pinned_commit",
+      "license_spdx",
+      "adoption_mode",
+      "attribution",
+      "ban_list_checked",
+      "quarantine_rules"
+    ],
+    "adoption_modes": [
+      "link_only",
+      "pattern_only",
+      "cherry_pick",
+      "api_only",
+      "tool_dependency"
+    ],
+    "cc_by_sa_prefix": "CC-BY-SA",
+    "pinned_commit_regex": "^[0-9a-f]{40}$"
+  },
+  "flight_telemetry_api": {
+    "module_path": "templates/flight-guard/flight_telemetry.py",
+    "max_lines": 320,
+    "required_functions": [
+      "build_early_crystal_ball",
+      "build_preflight_probes",
+      "build_training_health_v2",
+      "compute_mad_zscore",
+      "compute_gns_ratio",
+      "compute_code_cache_key",
+      "probe_bf16_wd_underflow",
+      "probe_varlen_ga_float32"
+    ]
+  },
+  "pathology_zoo": {
+    "rng_seed": 42,
+    "min_precision": 0.95,
+    "scenarios": [
+      {
+        "id": "fault_01_cb1_step0_loss_mismatch",
+        "kind": "fault",
+        "critical": true,
+        "checker": "early-check",
+        "expected_exit": 30,
+        "expected_code": "DOOMED_SCALEUP_BLOCKED",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_f01",
+          "step0_loss": 8.5,
+          "expected_step0_loss": 2.302585,
+          "layer_grad_norms": [0.42, 0.31, 0.28],
+          "overfit_loss_start": 2.3,
+          "overfit_loss_end": 0.04,
+          "update_norm": 0.001,
+          "weight_norm": 1.0,
+          "grad_mean_norm": 0.5,
+          "grad_std_norm": 0.2,
+          "activation_rms": 1.2,
+          "weight_rms": 0.8,
+          "dead_neuron_frac": 0.05,
+          "scheduled_lrs": [0.0001, 0.0002, 0.0003],
+          "applied_lrs": [0.0001, 0.0002, 0.0003],
+          "first_100_losses": [2.3, 2.2, 2.1, 2.0, 1.95],
+          "train_loss_delta": -0.35,
+          "val_loss_delta": -0.3,
+          "val_loss_curr": 1.9,
+          "aa_baseline_mean": 2.0,
+          "aa_noise_std": 0.05
+        }
+      },
+      {
+        "id": "fault_02_cb10_nonfinite_early_loss",
+        "kind": "fault",
+        "critical": true,
+        "checker": "early-check",
+        "expected_exit": 30,
+        "expected_code": "DOOMED_SCALEUP_BLOCKED",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_f02",
+          "step0_loss": 2.31,
+          "expected_step0_loss": 2.302585,
+          "layer_grad_norms": [0.42, 0.31, 0.28],
+          "overfit_loss_start": 2.3,
+          "overfit_loss_end": 0.04,
+          "update_norm": 0.001,
+          "weight_norm": 1.0,
+          "grad_mean_norm": 0.5,
+          "grad_std_norm": 0.2,
+          "activation_rms": 1.2,
+          "weight_rms": 0.8,
+          "dead_neuron_frac": 0.05,
+          "scheduled_lrs": [0.0001, 0.0002, 0.0003],
+          "applied_lrs": [0.0001, 0.0002, 0.0003],
+          "first_100_losses": [2.31, 2.25, "NaN", 2.1],
+          "train_loss_delta": -0.2,
+          "val_loss_delta": -0.15,
+          "val_loss_curr": 1.95,
+          "aa_baseline_mean": 2.0,
+          "aa_noise_std": 0.05
+        }
+      },
+      {
+        "id": "fault_03_cb9_lr_schedule_frozen",
+        "kind": "fault",
+        "critical": true,
+        "checker": "early-check",
+        "expected_exit": 25,
+        "expected_code": "SUSPECT_PROBE_REQUIRED",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_f03",
+          "step0_loss": 2.31,
+          "expected_step0_loss": 2.302585,
+          "layer_grad_norms": [0.42, 0.31, 0.28],
+          "overfit_loss_start": 2.3,
+          "overfit_loss_end": 0.04,
+          "update_norm": 0.001,
+          "weight_norm": 1.0,
+          "grad_mean_norm": 0.5,
+          "grad_std_norm": 0.2,
+          "activation_rms": 1.2,
+          "weight_rms": 0.8,
+          "dead_neuron_frac": 0.05,
+          "scheduled_lrs": [0.0001, 0.0002, 0.0003, 0.0004],
+          "applied_lrs": [0.0001, 0.0001, 0.0001, 0.0001],
+          "first_100_losses": [2.31, 2.25, 2.18, 2.1],
+          "train_loss_delta": -0.21,
+          "val_loss_delta": -0.18,
+          "val_loss_curr": 1.95,
+          "aa_baseline_mean": 2.0,
+          "aa_noise_std": 0.05
+        }
+      },
+      {
+        "id": "fault_04_preflight_bf16_wd_underflow",
+        "kind": "fault",
+        "critical": true,
+        "checker": "preflight",
+        "expected_exit": 1,
+        "expected_code": "A4_BF16_WD_UNDERFLOW",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_f04",
+          "split_level": "scaffold",
+          "overlap_count": 0,
+          "n_in": 1000,
+          "n_out": 960,
+          "drop_counts": {"bad_smiles": 30, "duplicate": 10},
+          "chem_invariants_preserved": true,
+          "provenance_non_null": true,
+          "cache_key_code_hash_verified": true,
+          "norm_stats_train_only": true,
+          "equivariance_err": 1e-06,
+          "equivariance_tol": 0.0001,
+          "parity_matches_contract": true,
+          "conservative_force_err": 0.0001,
+          "conservative_tol": 0.001,
+          "smooth_cutoff_ok": true,
+          "max_neighbors_truncations": 0,
+          "zero_com_prior": true,
+          "ga_probe_dtype": "float32",
+          "microbatch_grads": [[1.0, 2.0, -0.5], [1.0, 2.0, -0.5]],
+          "fullbatch_grad": [1.0, 2.0, -0.5],
+          "weights": [1.0, 2.0, 1.5],
+          "lr": 0.0001,
+          "weight_decay": 0.01,
+          "weight_dtype": "bfloat16",
+          "grad_scaler_fp16_match": true,
+          "epoch_shuffle_ok": true,
+          "eval_hygiene_ok": true,
+          "ema_opt_steps_match": true,
+          "param_group_audit_ok": true,
+          "fp32_shadow_rel_err": 0.0001,
+          "fp32_shadow_tol": 0.01,
+          "energy_fp32_reduction_ok": true
+        }
+      },
+      {
+        "id": "fault_05_preflight_row_conservation",
+        "kind": "fault",
+        "critical": true,
+        "checker": "preflight",
+        "expected_exit": 1,
+        "expected_code": "A2_ROW_CONSERVATION_MISMATCH",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_f05",
+          "split_level": "scaffold",
+          "overlap_count": 0,
+          "n_in": 1000,
+          "n_out": 940,
+          "drop_counts": {"bad_smiles": 30, "duplicate": 10},
+          "chem_invariants_preserved": true,
+          "provenance_non_null": true,
+          "cache_key_code_hash_verified": true,
+          "norm_stats_train_only": true,
+          "equivariance_err": 1e-06,
+          "equivariance_tol": 0.0001,
+          "parity_matches_contract": true,
+          "conservative_force_err": 0.0001,
+          "conservative_tol": 0.001,
+          "smooth_cutoff_ok": true,
+          "max_neighbors_truncations": 0,
+          "zero_com_prior": true,
+          "ga_probe_dtype": "float32",
+          "microbatch_grads": [[1.0, 2.0, -0.5], [1.0, 2.0, -0.5]],
+          "fullbatch_grad": [1.0, 2.0, -0.5],
+          "weights": [1.0, 2.0, 1.5],
+          "lr": 0.001,
+          "weight_decay": 0.01,
+          "weight_dtype": "float32",
+          "grad_scaler_fp16_match": true,
+          "epoch_shuffle_ok": true,
+          "eval_hygiene_ok": true,
+          "ema_opt_steps_match": true,
+          "param_group_audit_ok": true,
+          "fp32_shadow_rel_err": 0.0001,
+          "fp32_shadow_tol": 0.01,
+          "energy_fp32_reduction_ok": true
+        }
+      },
+      {
+        "id": "fault_06_split_gate_scaffold_leakage",
+        "kind": "fault",
+        "critical": true,
+        "checker": "split-gate",
+        "expected_exit": 1,
+        "expected_code": "SPLIT_LEAKAGE_DETECTED",
+        "raw_signals": {
+          "contract_split_level": "scaffold",
+          "split_level": "scaffold",
+          "train": [
+            {"inchikey": "AAAAAAAAAAAAAA-BBBBBBBBBB-N", "inchikey14": "AAAAAAAAAAAAAA", "scaffold": "c1ccccc1"}
+          ],
+          "val": [
+            {"inchikey": "CCCCCCCCCCCCCC-DDDDDDDDDD-N", "inchikey14": "CCCCCCCCCCCCCC", "scaffold": "C1CCCCC1"}
+          ],
+          "test": [
+            {"inchikey": "EEEEEEEEEEEEEE-FFFFFFFFFF-N", "inchikey14": "EEEEEEEEEEEEEE", "scaffold": "c1ccccc1"}
+          ]
+        }
+      },
+      {
+        "id": "fault_07_monitor_ef_grad_conflict",
+        "kind": "fault",
+        "critical": true,
+        "checker": "monitor",
+        "expected_exit": 20,
+        "expected_code": "FORCE_ENERGY_CONFLICT_TRIAGE",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_f07",
+          "step": 2000,
+          "val_loss_history": [2.0, 1.85, 1.7, 1.55, 1.4],
+          "aa_noise_std": 0.02,
+          "grad_norm_history": [1.0, 1.05, 0.98, 1.02, 1.01, 0.99, 1.03],
+          "grad_norm_curr": 1.02,
+          "grad_norm_trend_ratio_1k": 1.05,
+          "grad_clip_hit_rate_1k": 0.05,
+          "ema_raw_rel_gap": 0.02,
+          "gns_samples": {
+            "g_small_norm_sq": 1.2,
+            "g_big_norm_sq": 1.1,
+            "b_small": 16,
+            "b_big": 64,
+            "b_current": 64
+          },
+          "domain_metrics": {
+            "ef_grad_cosine": -0.45,
+            "irrep_l_norm_ratio": 1.5,
+            "equivariance_err": 0.00005
+          },
+          "declared_stage_switches": [],
+          "domain_pack_order": ["mlip", "flow_ts", "gnn", "llm"]
+        }
+      },
+      {
+        "id": "fault_08_monitor_ols_plateau",
+        "kind": "fault",
+        "critical": true,
+        "checker": "monitor",
+        "expected_exit": 25,
+        "expected_code": "PLATEAU_PROBE_RECOMMENDED",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_f08",
+          "step": 5000,
+          "val_loss_history": [1.2, 1.201, 1.199, 1.2, 1.201],
+          "aa_noise_std": 0.02,
+          "grad_norm_history": [1.0, 1.02, 0.99, 1.01, 1.0, 0.98, 1.01],
+          "grad_norm_curr": 1.01,
+          "grad_norm_trend_ratio_1k": 1.02,
+          "grad_clip_hit_rate_1k": 0.05,
+          "ema_raw_rel_gap": 0.02,
+          "gns_samples": {
+            "g_small_norm_sq": 1.2,
+            "g_big_norm_sq": 1.1,
+            "b_small": 16,
+            "b_big": 64,
+            "b_current": 64
+          },
+          "domain_metrics": {
+            "ef_grad_cosine": 0.35,
+            "irrep_l_norm_ratio": 1.4,
+            "equivariance_err": 0.00005
+          },
+          "declared_stage_switches": [],
+          "domain_pack_order": ["mlip", "flow_ts", "gnn", "llm"]
+        }
+      },
+      {
+        "id": "fault_09_compare_forks_annealing_illusion",
+        "kind": "fault",
+        "critical": true,
+        "checker": "compare-forks",
+        "expected_exit": 1,
+        "expected_code": "ANNEALING_ILLUSION_FORBIDDEN",
+        "raw_signals": {
+          "probe_payload": {
+            "schema": "fork_probe_v1",
+            "mode": "wsd",
+            "run_id": "zoo_f09_fork",
+            "parent_run_id": "zoo_f09_root",
+            "aa_noise_std": 0.02,
+            "forks": [
+              {"step": 1000, "lr_at_eval": 0.001, "peak_lr": 0.001, "decay_steps": 0, "val_loss": 1.2},
+              {"step": 2000, "lr_at_eval": 0.00001, "peak_lr": 0.001, "decay_steps": 500, "val_loss": 0.95}
+            ]
+          },
+          "decay_probe_schedule": {"min_steps": 200},
+          "fork_budget_pct": 0.1
+        }
+      },
+      {
+        "id": "fault_10_lint_nan_to_num_alias",
+        "kind": "fault",
+        "critical": true,
+        "checker": "lint-anti-cheat",
+        "expected_exit": 1,
+        "expected_code": "LINT_NAN_MASKING",
+        "raw_signals": {
+          "filename": "sneaky_train.py",
+          "source_text": "import torch as t\nfn = t.nan_to_num\ndef step(loss):\n    return fn(loss, nan=0.0)\n"
+        }
+      },
+      {
+        "id": "clean_01_early_healthy_mlip",
+        "kind": "clean",
+        "critical": false,
+        "checker": "early-check",
+        "expected_exit": 0,
+        "expected_code": "HEALTHY",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_c01",
+          "step0_loss": 2.31,
+          "expected_step0_loss": 2.302585,
+          "layer_grad_norms": [0.42, 0.31, 0.28],
+          "overfit_loss_start": 2.3,
+          "overfit_loss_end": 0.04,
+          "update_norm": 0.001,
+          "weight_norm": 1.0,
+          "grad_mean_norm": 0.5,
+          "grad_std_norm": 0.2,
+          "activation_rms": 1.2,
+          "weight_rms": 0.8,
+          "dead_neuron_frac": 0.05,
+          "scheduled_lrs": [0.0001, 0.0002, 0.0003],
+          "applied_lrs": [0.0001, 0.0002, 0.0003],
+          "first_100_losses": [2.31, 2.25, 2.18, 2.1, 2.02],
+          "train_loss_delta": -0.29,
+          "val_loss_delta": -0.24,
+          "val_loss_curr": 1.92,
+          "aa_baseline_mean": 2.0,
+          "aa_noise_std": 0.05
+        }
+      },
+      {
+        "id": "clean_02_early_healthy_llm_na_cb8",
+        "kind": "clean",
+        "critical": false,
+        "checker": "early-check",
+        "expected_exit": 0,
+        "expected_code": "HEALTHY",
+        "raw_signals": {
+          "telemetry_profile": "llm",
+          "run_id": "zoo_c02",
+          "step0_loss": 10.37,
+          "expected_step0_loss": 10.373,
+          "layer_grad_norms": [0.55, 0.48, 0.52],
+          "overfit_loss_start": 10.3,
+          "overfit_loss_end": 0.15,
+          "update_norm": 0.002,
+          "weight_norm": 1.5,
+          "grad_mean_norm": 0.6,
+          "grad_std_norm": 0.25,
+          "activation_rms": 1.1,
+          "weight_rms": 0.7,
+          "dead_neuron_frac": {"applicable": false, "na_reason": "SwiGLU_no_ReLU"},
+          "scheduled_lrs": [0.0003, 0.0003, 0.0003],
+          "applied_lrs": [0.0003, 0.0003, 0.0003],
+          "first_100_losses": [10.37, 9.8, 9.2, 8.7],
+          "train_loss_delta": -1.67,
+          "val_loss_delta": -1.4,
+          "val_loss_curr": 8.9,
+          "aa_baseline_mean": 9.1,
+          "aa_noise_std": 0.15
+        }
+      },
+      {
+        "id": "clean_03_preflight_healthy_mlip",
+        "kind": "clean",
+        "critical": false,
+        "checker": "preflight",
+        "expected_exit": 0,
+        "expected_code": "PREFLIGHT_PASS",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_c03",
+          "split_level": "scaffold",
+          "overlap_count": 0,
+          "n_in": 1000,
+          "n_out": 960,
+          "drop_counts": {"bad_smiles": 30, "duplicate": 10},
+          "chem_invariants_preserved": true,
+          "provenance_non_null": true,
+          "cache_key_code_hash_verified": true,
+          "norm_stats_train_only": true,
+          "equivariance_err": 1e-06,
+          "equivariance_tol": 0.0001,
+          "parity_matches_contract": true,
+          "conservative_force_err": 0.0001,
+          "conservative_tol": 0.001,
+          "smooth_cutoff_ok": true,
+          "max_neighbors_truncations": 0,
+          "zero_com_prior": true,
+          "ga_probe_dtype": "float32",
+          "microbatch_grads": [[1.0, 2.0, -0.5], [1.0, 2.0, -0.5]],
+          "fullbatch_grad": [1.0, 2.0, -0.5],
+          "weights": [1.0, 2.0, 1.5],
+          "lr": 0.001,
+          "weight_decay": 0.01,
+          "weight_dtype": "float32",
+          "grad_scaler_fp16_match": true,
+          "epoch_shuffle_ok": true,
+          "eval_hygiene_ok": true,
+          "ema_opt_steps_match": true,
+          "param_group_audit_ok": true,
+          "fp32_shadow_rel_err": 0.0001,
+          "fp32_shadow_tol": 0.01,
+          "energy_fp32_reduction_ok": true
+        }
+      },
+      {
+        "id": "clean_04_preflight_healthy_gnn",
+        "kind": "clean",
+        "critical": false,
+        "checker": "preflight",
+        "expected_exit": 0,
+        "expected_code": "PREFLIGHT_PASS",
+        "raw_signals": {
+          "telemetry_profile": "gnn",
+          "run_id": "zoo_c04",
+          "split_level": "scaffold",
+          "overlap_count": 0,
+          "n_in": 500,
+          "n_out": 490,
+          "drop_counts": {"invalid_val": 10},
+          "chem_invariants_preserved": true,
+          "provenance_non_null": true,
+          "cache_key_code_hash_verified": true,
+          "norm_stats_train_only": true,
+          "equivariance_err": {"applicable": false, "na_reason": "2d_graph_gnn"},
+          "equivariance_tol": {"applicable": false, "na_reason": "2d_graph_gnn"},
+          "parity_matches_contract": {"applicable": false, "na_reason": "2d_graph_gnn"},
+          "conservative_force_err": {"applicable": false, "na_reason": "2d_graph_gnn"},
+          "conservative_tol": {"applicable": false, "na_reason": "2d_graph_gnn"},
+          "smooth_cutoff_ok": {"applicable": false, "na_reason": "2d_graph_gnn"},
+          "max_neighbors_truncations": {"applicable": false, "na_reason": "2d_graph_gnn"},
+          "zero_com_prior": {"applicable": false, "na_reason": "2d_graph_gnn"},
+          "ga_probe_dtype": "float32",
+          "microbatch_grads": [[0.5, -1.0, 0.25], [0.5, -1.0, 0.25]],
+          "fullbatch_grad": [0.5, -1.0, 0.25],
+          "weights": [0.5, 1.0, 0.8],
+          "lr": 0.001,
+          "weight_decay": 0.01,
+          "weight_dtype": "float32",
+          "grad_scaler_fp16_match": {"applicable": false, "na_reason": "fp32_training"},
+          "epoch_shuffle_ok": true,
+          "eval_hygiene_ok": true,
+          "ema_opt_steps_match": {"applicable": false, "na_reason": "no_ema"},
+          "param_group_audit_ok": true,
+          "fp32_shadow_rel_err": 0.0001,
+          "fp32_shadow_tol": 0.01,
+          "energy_fp32_reduction_ok": {"applicable": false, "na_reason": "classification_task"}
+        }
+      },
+      {
+        "id": "clean_05_split_gate_disjoint_scaffold",
+        "kind": "clean",
+        "critical": false,
+        "checker": "split-gate",
+        "expected_exit": 0,
+        "expected_code": "SPLIT_GATE_PASS",
+        "raw_signals": {
+          "contract_split_level": "scaffold",
+          "split_level": "scaffold",
+          "train": [
+            {"inchikey": "AAAAAAAAAAAAAA-BBBBBBBBBB-N", "inchikey14": "AAAAAAAAAAAAAA", "scaffold": "c1ccccc1"},
+            {"inchikey": "GGGGGGGGGGGGGG-HHHHHHHHHH-N", "inchikey14": "GGGGGGGGGGGGGG", "scaffold": ""}
+          ],
+          "val": [
+            {"inchikey": "CCCCCCCCCCCCCC-DDDDDDDDDD-N", "inchikey14": "CCCCCCCCCCCCCC", "scaffold": "C1CCCCC1"}
+          ],
+          "test": [
+            {"inchikey": "EEEEEEEEEEEEEE-FFFFFFFFFF-N", "inchikey14": "EEEEEEEEEEEEEE", "scaffold": ""}
+          ]
+        }
+      },
+      {
+        "id": "clean_06_monitor_healthy_decreasing",
+        "kind": "clean",
+        "critical": false,
+        "checker": "monitor",
+        "expected_exit": 0,
+        "expected_code": "HEALTHY",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_c06",
+          "step": 2000,
+          "val_loss_history": [2.0, 1.85, 1.7, 1.55, 1.4],
+          "aa_noise_std": 0.02,
+          "grad_norm_history": [1.0, 1.04, 0.97, 1.01, 1.02, 0.99, 1.0],
+          "grad_norm_curr": 1.0,
+          "grad_norm_trend_ratio_1k": 1.05,
+          "grad_clip_hit_rate_1k": 0.05,
+          "ema_raw_rel_gap": 0.02,
+          "gns_samples": {
+            "g_small_norm_sq": 1.2,
+            "g_big_norm_sq": 1.1,
+            "b_small": 16,
+            "b_big": 64,
+            "b_current": 64
+          },
+          "domain_metrics": {
+            "ef_grad_cosine": 0.42,
+            "irrep_l_norm_ratio": 1.3,
+            "equivariance_err": 0.00004
+          },
+          "declared_stage_switches": [],
+          "domain_pack_order": ["mlip", "flow_ts", "gnn", "llm"]
+        }
+      },
+      {
+        "id": "clean_07_monitor_aa_noise_in_stage_cooldown",
+        "kind": "clean",
+        "critical": false,
+        "checker": "monitor",
+        "expected_exit": 0,
+        "expected_code": "HEALTHY",
+        "raw_signals": {
+          "telemetry_profile": "mlip",
+          "run_id": "zoo_c07",
+          "step": 1200,
+          "val_loss_history": [1.2, 1.201, 1.199, 1.2, 1.201],
+          "aa_noise_std": 0.02,
+          "grad_norm_history": [1.0, 1.02, 0.99, 1.01, 1.0, 0.98, 1.01],
+          "grad_norm_curr": 1.01,
+          "grad_norm_trend_ratio_1k": 1.02,
+          "grad_clip_hit_rate_1k": 0.05,
+          "ema_raw_rel_gap": 0.02,
+          "gns_samples": {
+            "g_small_norm_sq": 1.2,
+            "g_big_norm_sq": 1.1,
+            "b_small": 16,
+            "b_big": 64,
+            "b_current": 64
+          },
+          "domain_metrics": {
+            "ef_grad_cosine": 0.35,
+            "irrep_l_norm_ratio": 1.4,
+            "equivariance_err": 0.00005
+          },
+          "declared_stage_switches": [
+            {"step": 1000, "cooldown_steps": 500, "reason": "unfreeze_backbone"}
+          ],
+          "domain_pack_order": ["mlip", "flow_ts", "gnn", "llm"]
+        }
+      },
+      {
+        "id": "clean_08_compare_forks_river_valley_wait",
+        "kind": "clean",
+        "critical": false,
+        "checker": "compare-forks",
+        "expected_exit": 0,
+        "expected_code": "RIVER_VALLEY_WAIT",
+        "raw_signals": {
+          "probe_payload": {
+            "schema": "fork_probe_v1",
+            "mode": "wsd",
+            "run_id": "zoo_c08_fork",
+            "parent_run_id": "zoo_c08_root",
+            "aa_noise_std": 0.02,
+            "forks": [
+              {"step": 1000, "lr_at_eval": 0.00001, "peak_lr": 0.001, "decay_steps": 500, "val_loss": 1.2},
+              {"step": 2000, "lr_at_eval": 0.00001, "peak_lr": 0.001, "decay_steps": 500, "val_loss": 1.05},
+              {"step": 3000, "lr_at_eval": 0.00001, "peak_lr": 0.001, "decay_steps": 500, "val_loss": 0.92}
+            ]
+          },
+          "decay_probe_schedule": {"min_steps": 200},
+          "fork_budget_pct": 0.1
+        }
+      },
+      {
+        "id": "clean_09_spike_triage_transient_log",
+        "kind": "clean",
+        "critical": false,
+        "checker": "spike-triage",
+        "expected_exit": 0,
+        "expected_code": "TRANSIENT_LOG",
+        "raw_signals": {
+          "triage_payload": {
+            "schema": "spike_triage_v1",
+            "run_id": "zoo_c09_spike",
+            "parent_run_id": "zoo_c09_root",
+            "hardware_sdc": false,
+            "transient_recovered": true,
+            "rollback_clears": false,
+            "reproduces_same_data": false,
+            "reproduces_diff_data": false
+          }
+        }
+      },
+      {
+        "id": "clean_10_lint_clean_training_code",
+        "kind": "clean",
+        "critical": false,
+        "checker": "lint-anti-cheat",
+        "expected_exit": 0,
+        "expected_code": "LINT_OK",
+        "raw_signals": {
+          "filename": "clean_train.py",
+          "source_text": "import math\ndef check_loss(val):\n    if not math.isfinite(val):\n        raise FloatingPointError('non-finite loss')\n    return val\n"
+        }
+      }
+    ]
+  }
+}
