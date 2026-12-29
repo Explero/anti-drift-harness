@@ -42,6 +42,18 @@ split|scaler|fit\(|mask|reduction|\.mean\(|\.sum\(|denom|fillna|default=|\.get\(
   5. **Zero-Leakage Splits & Failing Negative Fixtures**: Verify `0` overlap across `Train / Val / Test` on full InChIKey, 14-char connectivity block (blocking stereoisomer leakage), and Bemis-Murcko scaffolds; run `locked/tests/` negative lie fixtures and confirm they fail red.
 
 ### R3 — Deep Learning Model, Training & Evaluation Code (Hard Gate Unlocking `expkit launch --stage confirmatory`)
+- **Diff-Only R3 Audits Forbidden**. Inspect full production source against `01_*_Master_Plan.md` and the active `phases/` contract. Diffs and verbal summaries alone are insufficient.
+- **Mandatory Opening Plan-to-Code Parity Table**. Start every R3 report with this table. An unverified row or mismatch is a blocking `P0 FAIL`.
+
+| Spec Item | Master Plan / Phase Contract Requirement | Production Source (file:line) | Measured Runtime Value | Parity Verdict |
+| --- | --- | --- | --- | --- |
+| Backbone architecture and measured parameter count | | | | |
+| Timestep, noise and sampling schedule (explicit single-pass inference or LR schedule for non-generative predictors) | | | | |
+| Loss terms, masking and denominator | | | | |
+| Input features, physical units and scaler provenance | | | | |
+| Baseline and control arms parity | | | | |
+| Inference and post-processing steps | | | | |
+
 - **Mandatory Line-by-Line Tensor & Loop Audit** (`modules/mod_*.py`, `src/` models / losses / eval):
   1. **Live Submodule Wiring & Gradient Flow**: Every layer defined in `__init__` participates in `forward`, with zero dead branches, accidental overwrites, or stray `.detach()`.
   2. **Padding / Attention Mask Polarity & Normalization**: `key_padding_mask` / `attn_mask` propagates through every message-passing and attention layer; pooling divides by true valid atom/node counts (forbid `.mean(dim=1)` over zero-padded tensors; verify `True=keep` vs `True=mask` polarity).
@@ -82,3 +94,8 @@ Only after every item passes `PASS`, the coordinator runs `expkit record-audit` 
   --inspect <prepare_and_eval_or_src_or_manifest_file> \
   --run-check "<verification_command>"
 ```
+
+## 3. Training Pre-Flight & Mid-Flight Incident Audit
+
+- **R3 Addition — Silent Pre-Flight Contracts, Crystal-Ball & Split Gates (`check_training_health.py`, `check_eval_integrity.py`)**: Before launching confirmatory training, run `check_training_health.py --mode preflight` with `--preflight-probes-json` and locked `--contract` (verifying A1-A4 silent contracts, storage, throughput, numeric health, and resume parity; `V1_DOWNGRADE_FORBIDDEN` blocks v1 under v2 contracts), run `check_training_health.py --mode early-check` on step 0-100 CB1-CB12 signals, and run `check_eval_integrity.py --mode split-gate` and `--mode lint-anti-cheat`. Persist the emitted `preflight_baseline_v1` artifact carrying `health_schema` and `probes_sha256`.
+- **R4 Addition — Mid-Flight Incident Ledger, Fork Probes & Claim Promotion (`check_fork_probe.py`, `check_eval_integrity.py`)**: Inspect `tracks/TRACK_LEDGER.jsonl` for every `RUN_START`, `PROBE_RESULT`, `DEAD_END`, `INCIDENT`, and `INTERVENTION` row on the promoted `run_id`: confirm single active `CONFIRMATORY` `RUN_START`, rooted probe lineage within `fork_budget_pct <= 0.10` and `rollback_quota <= 2`, `--out-json` matching `check_fork_probe.py --mode {compare-forks,spike-triage}` verdicts (no annealing illusion, explicit `DEAD_END` closure), `recipe_sha256` continuity, zero `CONFIRMATORY` hot-patches (`SCIENTIFIC_CHANGE` requires `ABORT_AND_REFORK` + `invalidates_receipt`; `INFRA_EQUIVALENT` forbids patching), matched-control parity for any Class II `NUMERIC_STABILITY` patch (valid `equiv_evidence`, `<= 1` patch per `run_id`), and passing `check_eval_integrity.py --mode {claim-gate,holdout-audit}` receipts.

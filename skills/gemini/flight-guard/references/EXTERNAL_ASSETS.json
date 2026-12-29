@@ -1,0 +1,195 @@
+{
+  "schema_version": "external_assets_v1",
+  "assets": [
+    {
+      "id": "google-research-tuning-playbook",
+      "url": "https://github.com/google-research/tuning_playbook",
+      "pinned_commit": "7554a51f5d3002ba90308d39701b586f5a9b962e",
+      "license_spdx": "Apache-2.0",
+      "adoption_mode": "pattern_only",
+      "attribution": "Google Research Deep Learning Tuning Playbook (Apache-2.0).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Adapt scientific HPO protocol and incremental exploration discipline as contract checks only.",
+        "Never skip locked contract split or multi-seed claim verification."
+      ]
+    },
+    {
+      "id": "karpathy-recipe",
+      "url": "https://karpathy.github.io/2019/04/25/recipe/",
+      "pinned_commit": null,
+      "license_spdx": "NOASSERTION",
+      "adoption_mode": "link_only",
+      "attribution": "Andrej Karpathy, A Recipe for Training Neural Networks (blog post, 2019).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Link-only reference for step-0 loss sanity, overfit-one-batch, and early debugging checklists.",
+        "Do not reproduce verbatim blockquotes or code blocks."
+      ]
+    },
+    {
+      "id": "karpathy-autoresearch",
+      "url": "https://github.com/karpathy/autoresearch",
+      "pinned_commit": "228791fb499afffb54b46200aca536f79142f117",
+      "license_spdx": "MIT",
+      "adoption_mode": "pattern_only",
+      "attribution": "Andrej Karpathy, autoresearch (MIT).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Adopt fixed-budget short probe discipline for EXPLORATORY scouts only.",
+        "Never allow autonomous unreviewed hot-patching or self-editing of CONFIRMATORY runs or locked contracts."
+      ]
+    },
+    {
+      "id": "obra-superpowers-systematic-debugging",
+      "url": "https://github.com/obra/superpowers",
+      "pinned_commit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "license_spdx": "MIT",
+      "adoption_mode": "pattern_only",
+      "attribution": "Jesse Vincent (obra), superpowers systematic-debugging (MIT).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Adopt root-cause-first Iron Law: no mitigation-first LR drops or grad clipping without a fork-probe diagnosis.",
+        "Keep flight-guard router concise and delegate model math to domain code."
+      ]
+    },
+    {
+      "id": "stas00-the-art-of-debugging",
+      "url": "https://github.com/stas00/the-art-of-debugging",
+      "pinned_commit": null,
+      "license_spdx": "CC-BY-SA-4.0",
+      "adoption_mode": "link_only",
+      "attribution": "Stas Bekman, The Art of Debugging (CC-BY-SA-4.0).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "CC-BY-SA-4.0 requires link_only adoption with attribution and zero blockquotes or copied code fences.",
+        "Reject any nan_to_num or silent NaN-masking workaround."
+      ]
+    },
+    {
+      "id": "stas00-ml-engineering",
+      "url": "https://github.com/stas00/ml-engineering",
+      "pinned_commit": null,
+      "license_spdx": "CC-BY-SA-4.0",
+      "adoption_mode": "link_only",
+      "attribution": "Stas Bekman, Machine Learning Engineering Open Book (CC-BY-SA-4.0).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "CC-BY-SA-4.0 requires link_only adoption with attribution and zero blockquotes or copied code fences.",
+        "Reject shell sleep polling loops and naive loss / grad_accum_steps advice on variable-length batches."
+      ]
+    },
+    {
+      "id": "meta-pytorch-skills",
+      "url": "https://github.com/meta-pytorch/pytorch-skills",
+      "pinned_commit": null,
+      "license_spdx": "NOASSERTION",
+      "adoption_mode": "link_only",
+      "attribution": "Meta PyTorch Skills reference (repository unverified via git ls-remote; pinned_commit null).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Unverified repository SHA enforces link_only adoption with pinned_commit set to null.",
+        "Do not vendor code or quote snippets."
+      ]
+    },
+    {
+      "id": "orchestra-research-ai-research-skills",
+      "url": "https://github.com/Orchestra-Research/AI-research-SKILLs",
+      "pinned_commit": "773a52944ba4747a18bd4ae9ade53fff041adcbc",
+      "license_spdx": "MIT",
+      "adoption_mode": "pattern_only",
+      "attribution": "Orchestra Research AI-research-SKILLs (MIT).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Orchestration and autoresearch sub-skills are strictly EXCLUDED to avoid duplicating anti-drift-harness control planes.",
+        "Reference only narrow diagnostic patterns after anti-cheat lint screening."
+      ]
+    },
+    {
+      "id": "k-dense-scientific-agent-skills",
+      "url": "https://github.com/K-Dense-AI/claude-scientific-skills",
+      "pinned_commit": "cf1d86a151032053f89089b79f24642240b754cb",
+      "license_spdx": "MIT",
+      "adoption_mode": "api_only",
+      "attribution": "K-Dense AI claude-scientific-skills (MIT).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Bulk skill-pack ingestion is excluded; consult specific scientific library API wrappers only.",
+        "Random-split defaults (train_test_split / random_split) are explicitly overridden by split-gate contract levels."
+      ]
+    },
+    {
+      "id": "pytorch-flight-recorder",
+      "url": "https://github.com/pytorch/pytorch",
+      "pinned_commit": "0a44cd54d21d96eb6254438761566011fa25f062",
+      "license_spdx": "BSD-3-Clause",
+      "adoption_mode": "pattern_only",
+      "attribution": "PyTorch Distributed Flight Recorder (BSD-3-Clause).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Use ring-buffer collective hang trace concepts for distributed stall triage without adding torch runtime coupling to Layer-2 checkers."
+      ]
+    },
+    {
+      "id": "pytorch-torchtitan",
+      "url": "https://github.com/pytorch/torchtitan",
+      "pinned_commit": "bb240683b8199fa9856dbe422365bb6c8a9301de",
+      "license_spdx": "BSD-3-Clause",
+      "adoption_mode": "pattern_only",
+      "attribution": "PyTorch TorchTitan (BSD-3-Clause).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Adopt deterministic checkpoint parity and distributed training observability patterns only.",
+        "Never bypass Layer-2 locked contract or preflight gates."
+      ]
+    },
+    {
+      "id": "microsoft-mup",
+      "url": "https://github.com/microsoft/mup",
+      "pinned_commit": "19814971934ef91dd546f88e913fc963e096d11c",
+      "license_spdx": "MIT",
+      "adoption_mode": "pattern_only",
+      "attribution": "Microsoft Maximal Update Parametrization (mup, MIT).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Adopt coordinate-check activation/update-ratio scaling diagnostics as early crystal-ball signals only."
+      ]
+    },
+    {
+      "id": "maabuu-posebusters",
+      "url": "https://github.com/maabuu/posebusters",
+      "pinned_commit": "65efd8f9cb4ebf03e54b5da7dfcb47a8ed2a050a",
+      "license_spdx": "BSD-3-Clause",
+      "adoption_mode": "tool_dependency",
+      "attribution": "Martin Buttenschoen (maabuu), PoseBusters (BSD-3-Clause).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Invoke as an external physical plausibility canary tool in project workflows; zero RDKit/PoseBusters import in Layer-2 checkers."
+      ]
+    },
+    {
+      "id": "mdsim-ase-sella-xtb",
+      "url": "https://github.com/zadorlab/sella",
+      "pinned_commit": "c420f5e4a1610b9f296b0ff5b47cf39eb5937321",
+      "license_spdx": "LGPL-3.0-or-later",
+      "adoption_mode": "tool_dependency",
+      "attribution": "Sella transition-state optimizer (zadorlab, LGPL-3.0-or-later) alongside ASE and xTB external tools.",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "External CLI/library dependency for physics and TS verification only; never copy LGPL code into this repository."
+      ]
+    },
+    {
+      "id": "wandb-tensorboard-aim",
+      "url": "https://github.com/wandb/wandb",
+      "pinned_commit": null,
+      "license_spdx": "MIT",
+      "adoption_mode": "tool_dependency",
+      "attribution": "External experiment tracking dashboards (Weights & Biases, TensorBoard, Aim).",
+      "ban_list_checked": true,
+      "quarantine_rules": [
+        "Non-Goal to rebuild custom dashboards; use external trackers for visualization while flight-guard enforces machine gates."
+      ]
+    }
+  ]
+}

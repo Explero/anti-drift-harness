@@ -248,7 +248,7 @@ class TestV331KickoffAndInitSync(unittest.TestCase):
 
         master_text = (proj / "01_Demo_Master_Plan.md").read_text(encoding="utf-8-sig")
         _expect(
-            "Research Master Plan" not in master_text and "研究立项" not in master_text,
+            "Research Master Plan" not in master_text and "\u7814\u7a76\u7acb\u9879" not in master_text,
             f"Local-mode Master Plan must use domain-neutral title:\n{master_text}",
         )
         _expect("title: Demo Master Plan" in master_text, "Local-mode Master Plan missing domain-neutral title")
@@ -370,6 +370,13 @@ class TestV331KickoffAndInitSync(unittest.TestCase):
         _expect(uncommented >= 1, "Expected commented verify_runner.py example in scaffold to uncomment")
 
         card_path.write_text("\n".join(filled_lines) + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "--", "phases/Phase_0_Contract.md"], cwd=proj, check=True)
+        subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+             "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "commit", "-m", "Promote Phase 0"],
+            cwd=proj, check=True, capture_output=True,
+        )
         wa = _run_handoff(proj, "--write-auto", "--gpu01-info", "N/A-local-only")
         _expect(wa.returncode == 0, f"--write-auto failed after Phase 0 promotion:\n{_fmt_proc(wa)}")
 

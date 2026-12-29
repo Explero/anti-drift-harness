@@ -32,12 +32,23 @@ def must_succeed(proj: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return r
 
 
-def make_clean_project(tmp: Path) -> Path:
+def make_clean_project(tmp: Path, *init_args: str) -> Path:
     proj = tmp / "Proj"
-    r = run_cli(proj, "--init", "Demo", "--gpu01-info", "feat/a@76219ff dirty=no")
+    r = run_cli(proj, "--init", "Demo", "--gpu01-info", "feat/a@76219ff dirty=no", *init_args)
     if r.returncode != 0:
         raise RuntimeError(f"init failed: {r.stderr}")
     return proj
+
+
+def commit_and_refresh(proj: Path, filename: str) -> None:
+    subprocess.run(["git", "add", "--", filename], cwd=proj, check=True)
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+         "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "-m", "Add claim evidence"],
+        cwd=proj, check=True, capture_output=True,
+    )
+    must_succeed(proj, "--write-auto", "--gpu01-info", "feat/a@76219ff dirty=no")
 
 
 def assert_fails(proj: Path, flag: str, expected_code: str) -> None:
@@ -126,7 +137,7 @@ def main() -> int:
         p5 = make_clean_project(base / "c5")
         txt = (p5 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         (p5 / "00_SESSION_HANDOFF.md").write_text(
-            must_replace(txt, "## Claims\n- none", "## Claims\n- Run ok evidence=gpu01:a.log\n  我觉得可能是泄漏"),
+            must_replace(txt, "## Claims\n- none", "## Claims\n- Run ok evidence=gpu01:a.log\n  \u6211\u89c9\u5f97\u53ef\u80fd\u662f\u6cc4\u6f0f"),
             encoding="utf-8",
         )
         assert_fails(p5, "--lint", "POISONED_BATON_OPINION_IN_CLAIMS")
@@ -157,12 +168,12 @@ def main() -> int:
         assert_fails(p8, "--lint", "PLAN_CHECKLIST_DRIFT")
 
         # Case 9 (F1a): AGENTS.md edited AFTER handoff -> --boot MUST catch STALE_OR_TAMPERED_AUTO_BLOCK
-        p9 = make_clean_project(base / "c9")
+        p9 = make_clean_project(base / "c9", "--no-git")
         (p9 / "AGENTS.md").write_text("# Tampered after handoff!\n", encoding="utf-8")
         assert_fails(p9, "--boot", "STALE_OR_TAMPERED_AUTO_BLOCK")
 
         # Case 10 (F1b + F14): Git commit AFTER handoff -> --boot MUST catch stale HEAD, while clean handoff file itself doesn't trigger dirty!
-        p10 = make_clean_project(base / "c10")
+        p10 = make_clean_project(base / "c10", "--no-git")
         subprocess.run(["git", "init", "-b", "main"], cwd=p10, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "t@t"], cwd=p10, check=True)
         subprocess.run(["git", "config", "user.name", "t"], cwd=p10, check=True)
@@ -245,10 +256,10 @@ def main() -> int:
         )
         assert_fails(p16, "--lint", "UNTESTABLE_HYPOTHESIS")
 
-        # Case 17 (Red-Team MAJOR-5b): mixing '- none' OR legacy '- 无' with substantive bullet -> MUST FAIL
+        # Case 17 (Red-Team MAJOR-5b): mixing English or legacy 'none' with a claim must fail.
         p17 = make_clean_project(base / "c17")
         txt17 = (p17 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
-        for mixed_none in ("- none", "- 无"):
+        for mixed_none in ("- none", "- \u65e0"):
             (p17 / "00_SESSION_HANDOFF.md").write_text(
                 must_replace(
                     txt17,
@@ -264,6 +275,7 @@ def main() -> int:
         abs_agents = str((p18 / "AGENTS.md").resolve())
         spaced_file = p18 / "real file.log"
         spaced_file.write_text("ok\n", encoding="utf-8")
+        commit_and_refresh(p18, spaced_file.name)
         txt18 = (p18 / "00_SESSION_HANDOFF.md").read_text(encoding="utf-8")
         txt18_claims = must_replace(
             txt18,
@@ -420,6 +432,7 @@ def main() -> int:
         # Case 30 (Positive R2): quoted path + external line anchor, wrapped prose after local evidence, BOM & LF/CRLF preservation -> MUST PASS
         p30 = make_clean_project(base / "c30")
         (p30 / "real file.log").write_bytes(b"ok\nline2\n")
+        commit_and_refresh(p30, "real file.log")
         h30 = p30 / "00_SESSION_HANDOFF.md"
         t30 = must_replace(
             h30.read_bytes().decode("utf-8"),

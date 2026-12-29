@@ -12,10 +12,14 @@ import datetime as dt
 import hashlib
 import importlib.util
 import json
+import math
 import os
+import posixpath
 import re
+import stat
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path, PureWindowsPath
 
 HARD_MAX_LINES = 50
@@ -23,18 +27,24 @@ MASTER_PLAN_HARD_MAX_LINES = 80
 MASTER_PLAN_HARD_MAX_BYTES = 16384
 PHASE_CARD_HARD_MAX_LINES = 200
 PHASE_CARD_HARD_MAX_BYTES = 32768
+MAX_DRAFT_CARDS = 2
+DRAFT_CARD_HARD_MAX_LINES = 120
+DRAFT_CARD_HARD_MAX_BYTES = 24576
+MAX_ACTIVE_TRACKS = 2
 WORKTREE_WARN_THRESHOLD = 6
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
-SCHEMA_MARKER_RE = re.compile(r"\bplan[_-]?schema\b\s*[:：]", re.IGNORECASE)
+SCHEMA_MARKER_RE = re.compile(r"\bplan[_-]?schema\b\s*[:\uff1a]", re.IGNORECASE)
 MASTER_PLAN_NAME_RE = re.compile(r"01_.*_master_plan\.md", re.IGNORECASE)
 METADATA_RE = re.compile(
-    r"^[ \t]*(plan_schema|plan_version|status|parent_plan|verify_exit_code|verify_evidence)[ \t]*[:：]",
+    r"^[ \t]*(plan_schema|plan_version|status|parent_plan|verify_exit_code|verify_evidence"
+    r"|track|track_class|spine_invariant_impact|write_scope|remote_worktree|expires_after_step|max_delegations)"
+    r"[ \t]*[:\uff1a]",
     re.IGNORECASE,
 )
 HEADER_RE = re.compile(
     r"^# HANDOFF · ([^·]+) · mode=(NORMAL|STUCK) · plan=v(\d+\.\d+)"
     r"(?: · anchor=pass@(?P<anchor_sha>[0-9a-f]{4,40}))?"
-    r"(?: \(one-shot baton, <=(?P<cap_en>\d+) lines\)|（一次性接力棒，≤(?P<cap_zh>\d+) 行）)$"
+    r"(?: \(one-shot baton, <=(?P<cap_en>\d+) lines\)|\uff08\u4e00\u6b21\u6027\u63a5\u529b\u68d2\uff0c≤(?P<cap_zh>\d+) \u884c\uff09)$"
 )
 PROJECT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 WINDOWS_RESERVED_SLUGS = frozenset(
@@ -52,17 +62,25 @@ GPU01_INFO_RE = re.compile(
 OPINION_WORDS_RE = re.compile(
     r"(\bprobably\b|\blikely\b|\bseems\b|\bi think\b|\bi believe\b|\bpromising\b"
     r"|\bmaybe\b|\bmight\b|\bcould\b|\bappears\b|\blooks like\b|\bsuspect\b|\bpresumably\b"
-    r"|我觉得|可能是|大概|猜测|疑似|应该|估计|似乎|看起来|好像|也许|或许|推测|感觉)",
+    r"|\u6211\u89c9\u5f97|\u53ef\u80fd\u662f|\u5927\u6982|\u731c\u6d4b|\u7591\u4f3c|\u5e94\u8be5|\u4f30\u8ba1|\u4f3c\u4e4e|\u770b\u8d77\u6765|\u597d\u50cf|\u4e5f\u8bb8|\u6216\u8bb8|\u63a8\u6d4b|\u611f\u89c9)",
     flags=re.IGNORECASE,
 )
-PLACEHOLDER_TOKENS = frozenset({"none", "todo", "tbd", "null", "n/a", "na", "?", "-", "...", "无"})
+PLACEHOLDER_TOKENS = frozenset({"none", "todo", "tbd", "null", "n/a", "na", "?", "-", "...", "\u65e0"})
 EVIDENCE_ASSIGN_RE = re.compile(r"(?:^|\s)evidence=(.*)$", flags=re.IGNORECASE)
 QUOTED_EV_RE = re.compile(r'^([\'"])(.+?)\1(?::L?\d+(?:-L?\d+)?)?(?:\s|$)', flags=re.IGNORECASE)
-TEST_SPEC_CAPTURE_RE = re.compile(r"(?:(?<!\w)test|验证)[ \t]*[:：][ \t]*(\S+)", flags=re.IGNORECASE)
+TEST_SPEC_CAPTURE_RE = re.compile(r"(?:(?<!\w)test|\u9a8c\u8bc1)[ \t]*[:\uff1a][ \t]*(\S+)", flags=re.IGNORECASE)
 REMOTE_EVIDENCE_PREFIXES = ("remote:", "gpu01:", "cluster:", "run:", "commit:")
 LINE_ANCHOR_RE = re.compile(r":L?\d+(?:-L?\d+)?$", flags=re.IGNORECASE)
+EVIDENCE_STRIP_CHARS = ".,;:!?\u3002\uff1b\uff0c\uff01\uff1f\"'`()[]<>-—…"
+VERIFY_RECEIPT_NAME_RE = re.compile(r"^verify_receipt.*\.json$", re.IGNORECASE)
+NARRATIVE_SELF_EVIDENCE_RE = re.compile(r"^(?:progress|00_session_handoff|01_.*_master_plan)\.md$", re.IGNORECASE)
+PLANNING_DOC_STEM_RE = re.compile(
+    r"(?:(?:^|[^A-Za-z0-9])(?:(?i:plan|roadmap|blueprint)(?:$|[^A-Za-z0-9]|(?=[0-9]))|(?:[Pp]lan|[Rr]oadmap|[Bb]lueprint)(?=[A-Z]))"
+    r"|[a-z0-9](?:Plan|Roadmap|Blueprint)(?:$|[^A-Za-z0-9]|(?=[A-Z0-9]))"
+    r"|[a-z0-9](?:PLAN|ROADMAP|BLUEPRINT)(?:$|[^A-Za-z0-9]|(?=[0-9])))"
+)
 WIN_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
-NONE_BULLET_RE = re.compile(r"^-[ \t]*(?:none|无)[.。!！ \t]*$", flags=re.IGNORECASE)
+NONE_BULLET_RE = re.compile(r"^-[ \t]*(?:none|\u65e0)[.\u3002!\uff01 \t]*$", flags=re.IGNORECASE)
 H2_HEADING_RE = re.compile(r"^[ ]{0,3}##[ \t]+([^\r\n]+?)(?:[ \t]+#+)?[ \t]*\r?$", flags=re.MULTILINE)
 PLAN_H2_RE = re.compile(r"^ {0,3}##(?:[ \t]+|$)(.*)$")
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
@@ -77,6 +95,87 @@ AUTO_BODY_PREFIXES = (
     "Plan: ", "Last-[x]: ", "Now:  - [ ] ",
     "| repo | branch | HEAD | dirty |", "|---|---|---|---|", "| local (", "| gpu01 | ",
 )
+AUTO_NOW_2TRACK_RE = re.compile(r"^Now \[([a-z][a-z0-9_-]{0,23})\]: - \[ \] (.+)$")
+AUTO_GPU_2TRACK_RE = re.compile(r"^\| gpu01 \(([a-z][a-z0-9_-]{0,23})\) \| (.+?) \| - \| - \|$")
+TRACK_TOKEN_RE = re.compile(r"(?<!\w)track=(\S*)")
+TRACK_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
+EXPIRES_AFTER_STEP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+REMOTE_WORKTREE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+SCOUT_BUDGET_RE = re.compile(r"^[1-9][0-9]*$")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+PLAN_VER_OPT_RE = re.compile(r"^v?(\d+)\.(\d+)$")
+TRACK_CLASSES = frozenset({"CONFIRMATORY", "EXPLORATORY"})
+SPINE_DIRS = frozenset({".git", "locked", "phases", "tracks", "prepare_and_eval"})
+SPINE_BASENAMES = frozenset({
+    "00_session_handoff.md", "agents.md", "claude.md", "gemini.md",
+    "contract.json", "data.sha256", "split_manifest.json", "dataset_card.md", "track_ledger.jsonl",
+})
+INCIDENT_EVENT_TYPES = frozenset({
+    "TRACK_EVENT", "INCIDENT", "INTERVENTION", "RUN_START", "PROBE_RESULT", "DEAD_END",
+})
+INCIDENT_KEYS = frozenset({
+    "intervention_class", "run_id", "checkpoint_step", "action",
+    "recipe_sha256", "equiv_evidence", "resume_parity_evidence",
+})
+TRACK_EVENT_BANNED_EXTRA_KEYS = frozenset({
+    "probe_evidence", "dead_end_evidence", "compute_frac", "preflight_evidence",
+})
+BANNED_ON_NEW_EVENT_TYPES = frozenset({"intervention_class", "action"})
+RUN_START_ALLOWLIST = frozenset({
+    "event_type", "run_id", "classification", "recipe_sha256", "what",
+    "reason", "timing", "spine_invariant_impact", "preflight_evidence",
+})
+PROBE_RESULT_ALLOWLIST = frozenset({
+    "event_type", "parent_run_id", "run_id", "classification", "what",
+    "reason", "timing", "spine_invariant_impact", "probe_type",
+    "checkpoint_step", "verdict", "compute_frac", "probe_evidence",
+})
+DEAD_END_ALLOWLIST = frozenset({
+    "event_type", "run_id", "classification", "what", "reason", "timing",
+    "spine_invariant_impact", "checkpoint_step", "dead_end_evidence",
+    "killed_by", "revive_if",
+})
+DEAD_END_REQUIRED_KEYS = frozenset({
+    "event_type", "run_id", "classification", "what", "reason", "timing",
+    "spine_invariant_impact", "checkpoint_step", "killed_by", "revive_if",
+})
+PROBE_TYPES = frozenset({
+    "WSD_FORK_DECAY", "PAIRED_FORK_ABLATION", "SPIKE_TRIAGE", "CRYSTAL_BALL",
+    "LR_BETA2_SWEEP", "GNS_CHECK", "PHYSICAL_CANARY",
+})
+PRODUCER_BACKED_PROBE_TYPES = frozenset({
+    "WSD_FORK_DECAY", "PAIRED_FORK_ABLATION", "SPIKE_TRIAGE", "CRYSTAL_BALL",
+})
+SPIKE_TRIAGE_VERDICTS = frozenset({
+    "HARDWARE_SDC_QUARANTINE", "TRANSIENT_LOG", "STATE_BATCH_RESONANCE_SKIP",
+    "ROLLBACK_QUOTA_ESCALATED", "DATA_CORRUPTION_R2",
+    "OPTIMIZER_INSTABILITY_SCOUT", "AMBIGUOUS_ESCALATE",
+})
+PRODUCER_BACKED_VERDICTS = {
+    "WSD_FORK_DECAY": frozenset({
+        "TRUE_PLATEAU_INTERVENE", "RIVER_VALLEY_WAIT",
+        "ANNEALING_ILLUSION_FORBIDDEN", "FORK_BUDGET_EXCEEDED", "R4_KILL_ESCALATION",
+    }),
+    "PAIRED_FORK_ABLATION": frozenset({
+        "FORK_WIN", "FORK_NO_GAIN", "ABLATION_INCONCLUSIVE",
+        "ANNEALING_ILLUSION_FORBIDDEN", "FORK_BUDGET_EXCEEDED", "R4_KILL_ESCALATION",
+    }),
+    "SPIKE_TRIAGE": SPIKE_TRIAGE_VERDICTS,
+    "CRYSTAL_BALL": frozenset({"HEALTHY", "SUSPECT_PROBE_REQUIRED", "DOOMED_SCALEUP_BLOCKED"}),
+}
+ENUM_ONLY_PROBE_VERDICTS = {
+    "LR_BETA2_SWEEP": frozenset({"SWEEP_PASS", "SWEEP_REDUCE_LR", "SWEEP_LOWER_BETA2", "SWEEP_UNSTABLE"}),
+    "GNS_CHECK": frozenset({"GNS_OK", "GNS_RAMP_BATCH", "GNS_SATURATED"}),
+    "PHYSICAL_CANARY": frozenset({"CANARY_PASS", "CANARY_DRIFT", "CANARY_COLLAPSE"}),
+}
+CONTRACT_V2_REQUIRED_KEYS = (
+    "split_level", "symmetry_group", "chiral_target", "telemetry_profile",
+    "test_manifest_sha256", "decay_probe_schedule", "declared_slices",
+    "trivial_baselines", "kill_criteria", "declared_stage_switches",
+    "domain_pack_order", "spike_policy", "fork_budget_pct",
+)
+INTERVENTION_CLASSES = frozenset({"INFRA_EQUIVALENT", "NUMERIC_STABILITY", "SCIENTIFIC_CHANGE"})
+INTERVENTION_ACTIONS = frozenset({"LOG_ONLY", "RESUME_SAME_ARM", "PATCH_WITH_EQUIV_CHECK", "ABORT_AND_REFORK"})
 LIVE_CARD_STATUSES = {"ACTIVE", "DRAFT", "BLOCKED"}
 CLOSED_CARD_STATUSES = {"COMPLETED", "SUPERSEDED", "ARCHIVED"}
 CARD_TOKEN_RE = re.compile(r"(?<!\w)card=(\S*)")
@@ -88,12 +187,17 @@ LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+\.)[ \t]+")
 CONTAINER_PREFIX_RE = re.compile(r"^(?:>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+)")
 CARD_H1_H2_RE = re.compile(r"^#{1,2}(?:[ \t]|$)")
 PLACEHOLDER_RE = re.compile(
-    r"^(?:(?:todo|tbd|none|n/a|na|manual check)\b|无|待定|待填|待拍板|人工确认|<[^>]+>|\?|\.\.\.)",
+    r"^(?:(?:todo|tbd|none|n/a|na|manual check)\b|\u65e0|\u5f85\u5b9a|\u5f85\u586b|\u5f85\u62cd\u677f|\u4eba\u5de5\u786e\u8ba4|<[^>]+>|\?|\.\.\.)",
     re.IGNORECASE,
 )
 VERIFY_NO_OP_RE = re.compile(r"(?:true|:|pass|exit[ \t]+0|echo(?:[ \t]+.*)?)(?:[ \t]+#.*)?", re.IGNORECASE)
 VERIFY_BYPASS_RE = re.compile(r"(?:\|\||[;|])[ \t]*true\b|\|\|[ \t]*:(?=$|[\s;|&])", re.IGNORECASE)
 GOVERNANCE_NAME_RE = re.compile(r"(?:agents|claude|gemini|00_session_handoff|01_.*_master_plan)\.md", re.IGNORECASE)
+GIT_STRIP_ENV = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+})
+GIT_IDENTITY_ENV = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"})
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -131,8 +235,7 @@ def _resolve_init_project_dir(
 def _locate_strict_auto_span(text: str) -> tuple[list[str], int, int]:
     """Return (raw_lines_with_ends, close_idx, close_end_char) or raise ValueError on any corruption."""
     raw_lines = text.splitlines(keepends=True)
-    expected_close_idx = 2 + len(AUTO_BODY_PREFIXES)
-    if len(raw_lines) <= expected_close_idx:
+    if len(raw_lines) < 10:
         raise ValueError("CORRUPTED_AUTO_BLOCK: file too short to contain header and fixed AUTO block")
     if not HEADER_RE.match(raw_lines[0].rstrip("\r\n")):
         raise ValueError("CORRUPTED_AUTO_BLOCK: line 1 does not match script-generated HANDOFF header")
@@ -141,29 +244,72 @@ def _locate_strict_auto_span(text: str) -> tuple[list[str], int, int]:
     if len(AUTO_MARKER_RE.findall(text)) != 2:
         raise ValueError("CORRUPTED_AUTO_BLOCK: expected exactly one AUTO open marker and one close marker")
     close_indices = [idx for idx, ln in enumerate(raw_lines) if ln.rstrip("\r\n") == AUTO_CLOSE_LINE]
-    if close_indices != [expected_close_idx]:
+    expected_1track = 2 + len(AUTO_BODY_PREFIXES)  # 9 (10 lines)
+    expected_2track = expected_1track + 2          # 11 (12 lines)
+    if len(close_indices) != 1 or close_indices[0] not in (expected_1track, expected_2track):
         raise ValueError(
-            f"CORRUPTED_AUTO_BLOCK: expected single exact <!-- /AUTO --> on line {expected_close_idx + 1}, "
-            f"got lines {[i + 1 for i in close_indices]}"
+            f"CORRUPTED_AUTO_BLOCK: expected single exact <!-- /AUTO --> on line {expected_1track + 1} "
+            f"or {expected_2track + 1}, got lines {[i + 1 for i in close_indices]}"
         )
     close_idx = close_indices[0]
-    for offset, expected_prefix in enumerate(AUTO_BODY_PREFIXES):
-        body_ln = raw_lines[2 + offset].rstrip("\r\n")
-        if "<!--" in body_ln or "-->" in body_ln or not body_ln.startswith(expected_prefix):
+    body_lines = [raw_lines[i].rstrip("\r\n") for i in range(2, close_idx)]
+    for offset, body_ln in enumerate(body_lines):
+        if "<!--" in body_ln or "-->" in body_ln:
+            raise ValueError(f"CORRUPTED_AUTO_BLOCK: HTML comment marker inside AUTO line {3 + offset}")
+
+    if close_idx == expected_1track:
+        for offset, expected_prefix in enumerate(AUTO_BODY_PREFIXES):
+            body_ln = body_lines[offset]
+            if not body_ln.startswith(expected_prefix):
+                raise ValueError(
+                    f"CORRUPTED_AUTO_BLOCK: line {3 + offset} inside AUTO block violates schema "
+                    f"(expected prefix {expected_prefix!r}): {body_ln[:80]}"
+                )
+    else:
+        fixed_prefixes = (
+            (0, "Plan: "),
+            (1, "Last-[x]: "),
+            (4, "| repo | branch | HEAD | dirty |"),
+            (5, "|---|---|---|---|"),
+            (6, "| local ("),
+        )
+        for offset, expected_prefix in fixed_prefixes:
+            if not body_lines[offset].startswith(expected_prefix):
+                raise ValueError(
+                    f"CORRUPTED_AUTO_BLOCK: line {3 + offset} inside 2-track AUTO block violates schema "
+                    f"(expected prefix {expected_prefix!r}): {body_lines[offset][:80]}"
+                )
+        now_m1 = AUTO_NOW_2TRACK_RE.fullmatch(body_lines[2])
+        now_m2 = AUTO_NOW_2TRACK_RE.fullmatch(body_lines[3])
+        gpu_m1 = AUTO_GPU_2TRACK_RE.fullmatch(body_lines[7])
+        gpu_m2 = AUTO_GPU_2TRACK_RE.fullmatch(body_lines[8])
+        if not (now_m1 and now_m2 and gpu_m1 and gpu_m2):
+            raise ValueError("CORRUPTED_AUTO_BLOCK: invalid 2-track Now or gpu01 rows inside AUTO block")
+        now_tracks = (now_m1.group(1), now_m2.group(1))
+        gpu_tracks = (gpu_m1.group(1), gpu_m2.group(1))
+        if now_tracks[0] == now_tracks[1] or now_tracks != gpu_tracks:
             raise ValueError(
-                f"CORRUPTED_AUTO_BLOCK: line {3 + offset} inside AUTO block violates schema "
-                f"(expected prefix {expected_prefix!r}): {body_ln[:80]}"
+                f"CORRUPTED_AUTO_BLOCK: 2-track AUTO track IDs mismatch or duplicate: "
+                f"now={now_tracks} gpu01={gpu_tracks}"
             )
     close_end_char = sum(len(ln) for ln in raw_lines[:close_idx]) + len(AUTO_CLOSE_LINE)
     return raw_lines, close_idx, close_end_char
 
 
+def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in GIT_STRIP_ENV and (key not in GIT_IDENTITY_ENV or value.strip())
+    }
+    return subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "--no-replace-objects", *args],
+        cwd=cwd, env=env, capture_output=True, check=False,
+    )
+
+
 def _git_bytes(cwd: Path, *args: str) -> tuple[int, bytes]:
     try:
-        proc = subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", "--no-replace-objects", *args],
-            cwd=cwd, capture_output=True, check=False,
-        )
+        proc = _run_git(cwd, *args)
     except FileNotFoundError:
         return 127, b""
     return proc.returncode, proc.stdout
@@ -280,7 +426,7 @@ class PlanMarkdown:
 
 def _substantive(text: str) -> bool:
     text = LIST_PREFIX_RE.sub("", text.strip()).strip()
-    text = text.rstrip(".,;:!?。；，！？").rstrip()
+    text = text.rstrip(".,;:!?\u3002\uff1b\uff0c\uff01\uff1f").rstrip()
     return bool(re.search(r"\w", text) and not PLACEHOLDER_RE.match(text))
 
 
@@ -354,27 +500,142 @@ def _check_live_card(
     return errors
 
 
-def _phase_files(root: Path) -> list[Path]:
+def _scan_phases_dir(root: Path) -> tuple[list[Path], list[Path], list[str]]:
+    """Scan phases/ & phases/drafts/ without following links; return (cards, drafts, scan_errors)."""
     phases = root / "phases"
-    return sorted(
-        path for path in phases.rglob("*")
-        if path.is_file() and path.suffix.lower() == ".md"
-        and not (path.parent == phases and path.name.casefold() == "readme.md")
-    )
+    card_paths: list[Path] = []
+    draft_paths: list[Path] = []
+    scan_errors: list[str] = []
+    lifecycle = "PHASE_CARD_LIFECYCLE_ERROR:"
+    if not os.path.lexists(phases):
+        return card_paths, draft_paths, scan_errors
+    if _is_link_or_reparse(phases):
+        scan_errors.append(f"{lifecycle} phases/ must not be a symlink, junction, or reparse point")
+        return card_paths, draft_paths, scan_errors
+    try:
+        phases_resolved = phases.resolve()
+    except (OSError, RuntimeError):
+        scan_errors.append(f"{lifecycle} cannot resolve phases/")
+        return card_paths, draft_paths, scan_errors
+    if not phases.is_dir() or not _has_safe_uncollapsed_path(root, phases, phases_resolved):
+        scan_errors.append(f"{lifecycle} phases/ is unsafe or not a directory")
+        return card_paths, draft_paths, scan_errors
+
+    def _walk(directory: Path, rel_parts: tuple[str, ...]) -> None:
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError as exc:
+            scan_errors.append(f"{lifecycle} cannot scan {directory.name}: {exc}")
+            return
+        in_drafts = len(rel_parts) >= 2 and rel_parts[1].casefold() == "drafts"
+        for entry in entries:
+            p = Path(entry.path)
+            entry_parts = (*rel_parts, entry.name)
+            rel_posix = "/".join(entry_parts)
+            is_link = _is_link_or_reparse(p)
+            if is_link:
+                scan_errors.append(f"{lifecycle} {rel_posix} must not be a symlink, junction, or broken link")
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                scan_errors.append(f"{lifecycle} broken or unreadable entry {rel_posix}")
+                continue
+            if is_dir:
+                if in_drafts:
+                    scan_errors.append(f"{lifecycle} nested subdirectory {rel_posix} is forbidden inside phases/drafts/")
+                _walk(p, entry_parts)
+                continue
+            if p.suffix.lower() != ".md":
+                continue
+            if len(entry_parts) == 2 and entry.name.casefold() == "readme.md":
+                continue
+            if in_drafts:
+                try:
+                    st = os.lstat(p)
+                    p_res = p.resolve()
+                except (OSError, RuntimeError):
+                    scan_errors.append(f"{lifecycle} broken or unreadable draft {rel_posix}")
+                    continue
+                if (
+                    len(entry_parts) != 3
+                    or entry_parts[1] != "drafts"
+                    or not stat.S_ISREG(st.st_mode)
+                    or st.st_nlink != 1
+                    or p_res != p
+                    or not _has_safe_uncollapsed_path(root, p, p_res)
+                ):
+                    scan_errors.append(f"{lifecycle} {rel_posix} violates draft path or hardlink invariants")
+                else:
+                    draft_paths.append(p)
+            else:
+                card_paths.append(p)
+
+    _walk(phases, ("phases",))
+    return sorted(card_paths), sorted(draft_paths), scan_errors
+
+
+def _phase_files(root: Path) -> list[Path]:
+    cards, _, _ = _scan_phases_dir(root)
+    return cards
 
 
 def _raise_walk_error(error: OSError) -> None:
     raise error
 
 
+def _is_circular_doc_name(name: str) -> bool:
+    norm = name.rstrip(". ")
+    return bool(NARRATIVE_SELF_EVIDENCE_RE.fullmatch(norm)) or (
+        norm.lower().endswith(".md") and bool(PLANNING_DOC_STEM_RE.search(norm[:-3]))
+    )
+
+
+def _is_circular_remote_target(raw_target: str, *, allow_archived_phase: bool, block_governance: bool) -> bool:
+    clean = raw_target.strip(EVIDENCE_STRIP_CHARS)
+    for _ in range(2):
+        clean = LINE_ANCHOR_RE.sub("", clean).strip(EVIDENCE_STRIP_CHARS)
+    norm = posixpath.normpath(clean.replace("\\", "/"))
+    segs = [segment for segment in norm.split("/") if segment and segment != "."]
+    if not segs:
+        return True
+    base = segs[-1].rstrip(". ")
+    if base.casefold() == "track_ledger.jsonl":
+        return True
+    if _is_circular_doc_name(base) or (block_governance and GOVERNANCE_NAME_RE.fullmatch(base)):
+        return True
+    for index, segment in enumerate(segs):
+        if segment.casefold() == "tracks":
+            return True
+        if segment.casefold() == "phases" and base.lower().endswith(".md"):
+            rest = segs[index + 1:]
+            if not allow_archived_phase or len(rest) != 2 or rest[0].casefold() not in {"completed", "archived"}:
+                return True
+    return False
+
+
+def _has_phase_component(root: Path, path: Path) -> bool:
+    return path.is_relative_to(root) and any(part.casefold() == "phases" for part in path.relative_to(root).parts)
+
+
+def _has_tracks_component(root: Path, path: Path) -> bool:
+    return path.is_relative_to(root) and any(part.casefold() == "tracks" for part in path.relative_to(root).parts)
+
+
 def _links_to_nested_governance(root: Path, resolved: Path) -> bool:
-    phases = root / "phases"
     for directory, subdirs, files in os.walk(root, onerror=_raise_walk_error):
         subdirs[:] = [name for name in subdirs if name.casefold() != ".git"]
         parent = Path(directory)
-        in_phases = parent.is_relative_to(phases)
+        in_phases = _has_phase_component(root, parent)
+        in_tracks = _has_tracks_component(root, parent)
         for name in files:
-            if (in_phases or GOVERNANCE_NAME_RE.fullmatch(name)) and resolved.samefile(parent / name):
+            if (
+                in_phases
+                or in_tracks
+                or name.casefold() == "track_ledger.jsonl"
+                or GOVERNANCE_NAME_RE.fullmatch(name)
+                or _is_circular_doc_name(name)
+            ) and resolved.samefile(parent / name):
                 return True
     return False
 
@@ -408,6 +669,44 @@ def _is_link_or_reparse(path: Path) -> bool:
         return bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)
     except OSError:
         return False
+
+
+def _has_safe_uncollapsed_path(root: Path, candidate: Path, resolved: Path) -> bool:
+    if _is_link_or_reparse(candidate) or _is_link_or_reparse(resolved) or not resolved.is_relative_to(root):
+        return False
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        return False
+    if ".." in relative.parts:
+        return False
+    for path in (relative, resolved.relative_to(root)):
+        current = root
+        for part in path.parts:
+            current = current / part
+            if _is_link_or_reparse(current):
+                return False
+    return True
+
+
+def _is_verified_archived_card(root: Path, cand_path: Path, resolved: Path, stat: os.stat_result) -> bool:
+    if stat.st_nlink != 1 or not resolved.is_relative_to(root):
+        return False
+    rel = resolved.relative_to(root).parts
+    if (
+        len(rel) != 3 or rel[0].casefold() != "phases" or rel[1].casefold() not in {"completed", "archived"}
+        or not rel[2].rstrip(". ").lower().endswith(".md")
+        or NARRATIVE_SELF_EVIDENCE_RE.fullmatch(resolved.name.rstrip(". "))
+        or not _has_safe_uncollapsed_path(root, cand_path, resolved)
+    ):
+        return False
+    card = PlanMarkdown(resolved)
+    evidence = card.field("verify_evidence", r"\S(?:.*?\S)?")
+    return (
+        (card.field("status", r"[A-Za-z_]+") or "").upper() in {"COMPLETED", "ARCHIVED"}
+        and not card.duplicates() and card.field("verify_exit_code", "0") == "0"
+        and bool(evidence and _valid_receipt_evidence(root, resolved, evidence))
+    )
 
 
 def _sha256_variants(raw: bytes) -> set[str]:
@@ -459,10 +758,10 @@ def _verify_receipt_contract_sha(csha: str, git_head: object, root: Path | None)
 def _validate_verify_receipt_json(
     candidate: Path, resolved: Path, stat: os.stat_result, *, root: Path | None = None
 ) -> bool | None:
-    """Validate VERIFY_RECEIPT.json or schema=verify_receipt_v1 files; return None if not a receipt."""
-    is_named = (
-        candidate.name.casefold() == "verify_receipt.json"
-        or resolved.name.casefold() == "verify_receipt.json"
+    """Validate named or schema-tagged receipts. Return None for other files."""
+    is_named = bool(
+        VERIFY_RECEIPT_NAME_RE.fullmatch(candidate.name.rstrip(". "))
+        or VERIFY_RECEIPT_NAME_RE.fullmatch(resolved.name.rstrip(". "))
     )
     is_json = candidate.suffix.lower() == ".json" or resolved.suffix.lower() == ".json"
     try:
@@ -490,17 +789,10 @@ def _validate_verify_receipt_json(
         return False if (is_named or "verify_receipt_v1" in raw) else None
     if not isinstance(data, dict) or (not is_named and data.get("schema") != "verify_receipt_v1"):
         return False if is_named else None
-    if _is_link_or_reparse(candidate) or _is_link_or_reparse(resolved) or stat.st_nlink > 1:
+    if _is_link_or_reparse(candidate) or _is_link_or_reparse(resolved) or stat.st_nlink != 1:
         return False
-    if root is not None:
-        try:
-            cur = root
-            for part in candidate.relative_to(root).parts:
-                cur = cur / part
-                if _is_link_or_reparse(cur):
-                    return False
-        except ValueError:
-            return False
+    if root is not None and not _has_safe_uncollapsed_path(root, candidate, resolved):
+        return False
     if not REQUIRED_VERIFY_RECEIPT_KEYS.issubset(data.keys()):
         return False
     exit_code, red_ec, receipt_sha = data.get("exit_code"), data.get("red_exit_code"), data.get("receipt_sha256")
@@ -539,7 +831,10 @@ def _valid_receipt_evidence(root: Path, card_path: Path, evidence: str) -> bool:
     remote = re.fullmatch(r"(?:remote|gpu01|cluster):([^\s:]+)(?::L?\d+(?:-L?\d+)?)?", evidence)
     if remote:
         target = remote[1].strip("\"'`")
-        return _substantive(target) and target.casefold() not in PLACEHOLDER_TOKENS
+        return (
+            _substantive(target) and target.casefold() not in PLACEHOLDER_TOKENS
+            and not _is_circular_remote_target(remote[1], allow_archived_phase=False, block_governance=True)
+        )
     if re.fullmatch(r"commit:[0-9a-fA-F]{7,40}", evidence):
         return True
     path = PureWindowsPath(evidence)
@@ -550,7 +845,16 @@ def _valid_receipt_evidence(root: Path, card_path: Path, evidence: str) -> bool:
     candidate = root.joinpath(*path.parts)
     try:
         resolved = candidate.resolve()
-        if GOVERNANCE_NAME_RE.fullmatch(candidate.name) or GOVERNANCE_NAME_RE.fullmatch(resolved.name):
+        if _is_link_or_reparse(candidate) or (resolved.is_relative_to(root) and not _has_safe_uncollapsed_path(root, candidate, resolved)):
+            return False
+        if any(
+            GOVERNANCE_NAME_RE.fullmatch(path.name)
+            or _is_circular_doc_name(path.name)
+            or path.name.casefold() == "track_ledger.jsonl"
+            or _has_phase_component(root, path)
+            or _has_tracks_component(root, path)
+            for path in (candidate, resolved)
+        ):
             return False
         if not resolved.is_relative_to(root) or not resolved.is_file() or resolved.samefile(card_path):
             return False
@@ -566,6 +870,124 @@ def _valid_receipt_evidence(root: Path, card_path: Path, evidence: str) -> bool:
         return stat.st_nlink == 1 or not _links_to_nested_governance(root, resolved)
     except (OSError, RuntimeError, ValueError):
         return False
+
+
+def _reject_nonfinite_json(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant rejected: {token}")
+
+
+def _no_dup_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _lf_sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _load_locked_contract(path: Path) -> dict[str, object]:
+    """Validate a locked v2 contract.json bound to the baseline/* Git tag."""
+    if not os.path.lexists(path):
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: missing {path}")
+    if _is_link_or_reparse(path):
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: link/reparse rejected: {path}")
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: non-regular or hardlinked file: {path}")
+    raw_bytes = path.read_bytes()
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: UTF-8 BOM rejected")
+    data = json.loads(
+        raw_bytes.decode("utf-8"),
+        object_pairs_hook=_no_dup_json_keys,
+        parse_constant=_reject_nonfinite_json,
+    )
+    if not isinstance(data, dict):
+        raise TypeError("CONTRACT_UNLOCKED_OR_DRIFTED: contract must be a JSON object")
+    rc_top, top = _git(path.parent, "rev-parse", "--show-toplevel")
+    if rc_top != 0 or not top:
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: contract is not inside a Git repository")
+    git_root = Path(top)
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.realpath(git_root / "contract.json")):
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: contract path must equal <git_root>/contract.json")
+    if data.get("locked") is not True:
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: contract locked must be true")
+    for key in CONTRACT_V2_REQUIRED_KEYS:
+        if key not in data or data[key] is None:
+            raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: required v2 key '{key}' is missing or null")
+    rc_tag, tag = _git(git_root, "describe", "--tags", "--abbrev=0", "--match", "baseline/*", "HEAD")
+    if rc_tag != 0 or not tag:
+        raise ValueError("CONTRACT_UNLOCKED_OR_DRIFTED: missing baseline/* tag on HEAD lineage")
+    rc_blob, blob = _git_bytes(git_root, "show", f"{tag}:contract.json")
+    if rc_blob != 0:
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: tag '{tag}' missing contract.json")
+    if _lf_sha256_bytes(raw_bytes) != _lf_sha256_bytes(blob):
+        raise ValueError(f"CONTRACT_UNLOCKED_OR_DRIFTED: contract.json drifted from tag '{tag}'")
+    return data
+
+
+def _valid_probe_evidence(root: Path, ledger_path: Path, evidence: str) -> Path | None:
+    if not _is_nonempty_stripped_str(evidence):
+        return None
+    if re.match(r"^(?:remote|gpu01|cluster|commit|run):", evidence, flags=re.IGNORECASE):
+        return None
+    p = PureWindowsPath(evidence)
+    if p.anchor or ":" in evidence or evidence.startswith("~"):
+        return None
+    if any(part.endswith((".", " ")) or WINDOWS_DEVICE_RE.match(part) for part in p.parts):
+        return None
+    candidate = root.joinpath(*p.parts)
+    try:
+        resolved = candidate.resolve()
+        if _is_link_or_reparse(candidate) or not _has_safe_uncollapsed_path(root, candidate, resolved):
+            return None
+        if any(
+            GOVERNANCE_NAME_RE.fullmatch(x.name)
+            or _is_circular_doc_name(x.name)
+            or x.name.casefold() == "track_ledger.jsonl"
+            or _has_phase_component(root, x)
+            or _has_tracks_component(root, x)
+            for x in (candidate, resolved)
+        ):
+            return None
+        if not resolved.is_relative_to(root) or not resolved.is_file() or resolved.samefile(ledger_path):
+            return None
+        st = os.lstat(candidate)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size == 0:
+            return None
+        return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _load_strict_probe_json(path: Path) -> dict[str, object] | None:
+    try:
+        raw = path.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            return None
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_dup_json_keys,
+            parse_constant=_reject_nonfinite_json,
+        )
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _resolve_probe_root(run_id: str, probe_parent: dict[str, str]) -> str | None:
+    cur = run_id
+    seen: set[str] = set()
+    while cur in probe_parent:
+        if cur in seen:
+            return None
+        seen.add(cur)
+        cur = probe_parent[cur]
+    return cur
 
 
 def _schema_marker_count(markdown: PlanMarkdown) -> int:
@@ -607,10 +1029,67 @@ def _inspect_schema_marker(
     return explicit, git_root
 
 
+def _parse_and_validate_write_scope(raw: str) -> tuple[list[tuple[str, ...]] | None, str | None]:
+    items: list[tuple[str, ...]] = []
+    for part in raw.split(","):
+        tok = part.strip(" \t").removesuffix("/")
+        if (
+            not tok
+            or tok.endswith("/")
+            or tok.startswith("/")
+            or "\\" in tok
+            or "~" in tok
+            or ":" in tok
+            or "*" in tok
+            or "?" in tok
+            or "[" in tok
+            or "]" in tok
+            or "//" in tok
+            or "\x00" in tok
+        ):
+            return None, f"invalid write_scope entry '{part.strip()}'"
+        segs = tok.split("/")
+        for seg in segs:
+            if not seg or seg in (".", "..") or seg.endswith((".", " ")) or WINDOWS_DEVICE_RE.match(seg):
+                return None, f"invalid write_scope segment '{seg}' in '{tok}'"
+        cf_tuple = tuple(seg.casefold() for seg in segs)
+        for seg_cf in cf_tuple:
+            if seg_cf in SPINE_DIRS or seg_cf in SPINE_BASENAMES or MASTER_PLAN_NAME_RE.fullmatch(seg_cf):
+                return None, f"write_scope touches protected spine path '{tok}'"
+        items.append(cf_tuple)
+    if not items:
+        return None, "write_scope must not be empty"
+    return items, None
+
+
+def _scopes_overlap(scopes_a: list[tuple[str, ...]], scopes_b: list[tuple[str, ...]]) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    for pa in scopes_a:
+        for pb in scopes_b:
+            if pa[: len(pb)] == pb or pb[: len(pa)] == pa:
+                return pa, pb
+    return None
+
+
+def _parse_and_validate_remote_worktree(raw: str) -> tuple[str | None, str | None]:
+    if not raw or REMOTE_WORKTREE_RE.fullmatch(raw) is None:
+        return None, f"invalid remote_worktree '{raw}'"
+    if raw.endswith("/") or ".." in raw or "//" in raw:
+        return None, f"invalid remote_worktree '{raw}'"
+    cf = raw.casefold()
+    segs = cf.split("/")
+    if any(seg == ".lock" or seg.endswith(".lock") for seg in segs):
+        return None, f"remote_worktree must not contain '.lock': '{raw}'"
+    if cf.startswith(("refs/heads/", "release/")) or cf in {"head", "main", "master", "dev/workspace"}:
+        return None, f"remote_worktree targets forbidden ref '{raw}'"
+    return cf, None
+
+
 def _parse_card_bindings(
-    steps: list[tuple[str, str]], strict: bool, errors: list[str],
-) -> dict[str, str]:
-    bindings = {}
+    steps: list[tuple[str, str]], strict: bool, errors: list[str], *, is_legacy: bool = False,
+) -> tuple[dict[str, str], dict[str, str], bool]:
+    bindings: dict[str, str] = {}
+    track_bindings: dict[str, str] = {}
+    has_track_issue = False
     has_follow_up = False
     for state, body in reversed(steps):
         tokens = CARD_TOKEN_RE.findall(body)
@@ -622,19 +1101,564 @@ def _parse_card_bindings(
                 bindings[body] = match[1]
         elif strict and state in (" ", "x", "X"):
             errors.append(f"MISSING_STEP_CARD_BINDING: {body}")
+
+        t_tokens = TRACK_TOKEN_RE.findall(body)
+        if t_tokens:
+            has_track_issue = True
+            if is_legacy:
+                errors.append(f"PHASE_CARD_LIFECYCLE_ERROR: track= is forbidden in legacy mode: '{body}'")
+            elif len(t_tokens) > 1 or TRACK_ID_RE.fullmatch(t_tokens[0]) is None:
+                errors.append(f"INVALID_TRACK_ID: invalid or duplicate track= token in '{body}'")
+            else:
+                track_bindings[body] = t_tokens[0]
+                if state == " " and not tokens:
+                    errors.append(f"MISSING_STEP_CARD_BINDING: tagged open step requires card= binding: '{body}'")
+
         if strict and state == "~" and not has_follow_up:
-            note = re.sub(r"(?<!\w)(?:@v|carry:v|card=|deps=)\S+", "", body)
+            note = re.sub(r"(?<!\w)(?:@v|carry:v|card=|deps=|track=)\S+", "", body)
             note = note.strip().split(maxsplit=1)
             if len(note) < 2 or not _substantive(note[1]):
                 errors.append(f"INVALID_SUPERSEDED_STEP: add a replacement step or a reason for '{body}'")
         has_follow_up |= state == " "
-    return bindings
+    return bindings, track_bindings, has_track_issue
+
+
+def _check_draft_cards(
+    root: Path,
+    draft_paths: list[Path],
+    scan_errors: list[str],
+    plan: dict,
+    steps: list[tuple[str, str]],
+    bindings: dict[str, str],
+    indexed: dict[str, tuple[Path, str, bool]],
+    done_names: set[str],
+) -> None:
+    errors = plan["drift_errors"]
+    lifecycle = "PHASE_CARD_LIFECYCLE_ERROR:"
+    errors.extend(scan_errors)
+    if len(draft_paths) > MAX_DRAFT_CARDS:
+        errors.append(f"DRAFT_CARD_LIMIT_EXCEEDED: found {len(draft_paths)} drafts (max {MAX_DRAFT_CARDS})")
+    draft_seen: set[str] = set()
+    archived_names = {name for name, (_, _, arch) in indexed.items() if arch}
+    for path in draft_paths:
+        rel = path.relative_to(root).as_posix()
+        try:
+            md = PlanMarkdown(path)
+        except OSError as exc:
+            errors.append(f"{lifecycle} cannot read draft {rel}: {exc}")
+            continue
+        ok = True
+        status = (md.field("status", r"[A-Za-z_]+") or "").upper()
+        if status != "DRAFT":
+            errors.append(f"{lifecycle} draft {rel} must declare status: DRAFT")
+            ok = False
+        dups = md.duplicates()
+        if dups:
+            errors.append(f"{lifecycle} draft {rel} has duplicate metadata: {', '.join(dups)}")
+            ok = False
+        name_cf = path.name.casefold()
+        if name_cf in draft_seen or name_cf in indexed or name_cf in done_names:
+            errors.append(f"{lifecycle} draft {rel} collides with existing card basename")
+            ok = False
+        draft_seen.add(name_cf)
+        if len(md.visible) > DRAFT_CARD_HARD_MAX_LINES or md.byte_count > DRAFT_CARD_HARD_MAX_BYTES:
+            errors.append(
+                f"PHASE_CARD_TOO_LONG: draft {rel} exceeds {DRAFT_CARD_HARD_MAX_LINES} lines or {DRAFT_CARD_HARD_MAX_BYTES} bytes"
+            )
+            ok = False
+        if "expires_after_step" in md.metadata:
+            exp_step = md.field("expires_after_step", r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+            if exp_step is None or EXPIRES_AFTER_STEP_RE.fullmatch(exp_step) is None:
+                errors.append(f"{lifecycle} draft {rel} has invalid expires_after_step")
+                ok = False
+            else:
+                matches = [(st, b) for st, b in steps if b.split() and b.split()[0] == exp_step]
+                if not matches:
+                    errors.append(f"{lifecycle} draft {rel} expires_after_step '{exp_step}' matches zero checklist steps")
+                    ok = False
+                else:
+                    def _step_done(st: str, body: str) -> bool:
+                        if st == "~":
+                            return True
+                        if st in ("x", "X"):
+                            bound = bindings.get(body)
+                            return True if bound is None else bound.casefold() in archived_names
+                        return False
+
+                    if all(_step_done(st, b) for st, b in matches):
+                        errors.append(f"EXPIRED_DRAFT_ERROR: draft {rel} expired after step '{exp_step}'")
+                        ok = False
+        if ok:
+            plan["notices"].append(
+                f"STAGED_DRAFT_NOTICE: {rel} (read-only staging; do not ingest into cold-boot)"
+            )
+
+
+def _is_nonempty_stripped_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val) and val == val.strip()
+
+
+def _parse_ver_tuple(val: str) -> tuple[int, int] | None:
+    m = PLAN_VER_OPT_RE.fullmatch(val)
+    if m is None:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _check_track_ledger(root: Path, plan: dict) -> None:
+    errors = plan["drift_errors"]
+    tracks_dir = root / "tracks"
+    ledger_path = tracks_dir / "TRACK_LEDGER.jsonl"
+    if not os.path.lexists(tracks_dir) and not os.path.lexists(ledger_path):
+        return
+    if _is_link_or_reparse(tracks_dir):
+        errors.append("INVALID_TRACK_LEDGER: tracks/ must not be a symlink, junction, or reparse point")
+        return
+    if not os.path.lexists(tracks_dir):
+        return
+    try:
+        tracks_res = tracks_dir.resolve()
+    except (OSError, RuntimeError):
+        errors.append("INVALID_TRACK_LEDGER: cannot resolve tracks/")
+        return
+    if not tracks_dir.is_dir() or not _has_safe_uncollapsed_path(root, tracks_dir, tracks_res):
+        errors.append("INVALID_TRACK_LEDGER: tracks/ is unsafe or not a directory")
+        return
+    if not os.path.lexists(ledger_path):
+        return
+    if _is_link_or_reparse(ledger_path):
+        errors.append("INVALID_TRACK_LEDGER: tracks/TRACK_LEDGER.jsonl must not be a symlink or reparse point")
+        return
+    try:
+        st = os.lstat(ledger_path)
+        ledger_res = ledger_path.resolve()
+    except (OSError, RuntimeError):
+        errors.append("INVALID_TRACK_LEDGER: cannot stat tracks/TRACK_LEDGER.jsonl")
+        return
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_nlink != 1
+        or not _has_safe_uncollapsed_path(root, ledger_path, ledger_res)
+    ):
+        errors.append("INVALID_TRACK_LEDGER: tracks/TRACK_LEDGER.jsonl must be a regular unlinked file")
+        return
+
+    try:
+        raw_text = ledger_res.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"INVALID_TRACK_LEDGER: unreadable or invalid UTF-8: {exc}")
+        return
+
+    def _no_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate key {k!r}")
+            out[k] = v
+        return out
+
+    cur_ver_tuple = _parse_ver_tuple(plan["plan_version"]) if plan["plan_version"] else None
+    run_states: dict[str, dict[str, object]] = {}
+    run_starts: dict[str, str] = {}
+    run_classes: dict[str, str] = {}
+    probe_parent: dict[str, str] = {}
+    active_confirmatory_runs: set[str] = set()
+    lineage_fracs: dict[str, list[float]] = {}
+    lineage_rollbacks: dict[str, int] = {}
+    cached_contract: tuple[bool, dict[str, object] | None, str] = (False, None, "")
+
+    def _get_locked_contract() -> tuple[dict[str, object] | None, str]:
+        nonlocal cached_contract
+        if not cached_contract[0]:
+            try:
+                cached_contract = (True, _load_locked_contract(root / "contract.json"), "")
+            except (OSError, ValueError, TypeError) as exc:
+                cached_contract = (True, None, str(exc))
+        return cached_contract[1], cached_contract[2]
+
+    for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        try:
+            row = json.loads(raw_line, object_pairs_hook=_no_dups)
+        except ValueError as exc:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no}: {exc}")
+            continue
+        if not isinstance(row, dict):
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} must be a JSON object")
+            continue
+
+        for req_key in ("what", "reason", "timing", "spine_invariant_impact"):
+            if not _is_nonempty_stripped_str(row.get(req_key)):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} '{req_key}' must be non-empty stripped string")
+        cls = row.get("classification")
+        if not isinstance(cls, str) or cls not in TRACK_CLASSES:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid classification")
+            continue
+        impact = row.get("spine_invariant_impact")
+        if cls == "EXPLORATORY" and impact != "NONE":
+            errors.append(f"EXPLORATORY_SPINE_IMPACT_FORBIDDEN: line {line_no} EXPLORATORY must have NONE impact")
+
+        has_valid_ver = False
+        if "plan_version" in row and row["plan_version"] is not None:
+            pv = row["plan_version"]
+            pv_t = _parse_ver_tuple(pv) if isinstance(pv, str) else None
+            if pv_t is None or cur_ver_tuple is None or pv_t > cur_ver_tuple:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid or future plan_version {pv!r}")
+            else:
+                has_valid_ver = True
+        if cls == "CONFIRMATORY" and impact != "NONE" and not has_valid_ver:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} CONFIRMATORY non-NONE impact requires valid plan_version")
+
+        inv_rec = row.get("invalidates_receipt")
+        inv_valid = False
+        if "invalidates_receipt" in row and inv_rec is not None:
+            if _is_nonempty_stripped_str(inv_rec) or (
+                isinstance(inv_rec, list) and inv_rec and all(_is_nonempty_stripped_str(x) for x in inv_rec)
+            ):
+                inv_valid = True
+            else:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid invalidates_receipt")
+
+        if "event_type" in row:
+            et = row["event_type"]
+            if not isinstance(et, str) or et not in INCIDENT_EVENT_TYPES:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid event_type")
+                continue
+            event_type = et
+        else:
+            event_type = "TRACK_EVENT"
+
+        if event_type == "TRACK_EVENT":
+            stray = sorted(INCIDENT_KEYS.union(TRACK_EVENT_BANNED_EXTRA_KEYS).intersection(row.keys()))
+            if stray:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} TRACK_EVENT forbids incident keys {stray}")
+            continue
+
+        if event_type == "RUN_START":
+            banned = sorted(BANNED_ON_NEW_EVENT_TYPES.intersection(row.keys()))
+            if banned or set(row.keys()) != RUN_START_ALLOWLIST:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} RUN_START keys mismatch")
+                continue
+            run_id = row.get("run_id")
+            recipe_sha = row.get("recipe_sha256")
+            ev_raw = row.get("preflight_evidence")
+            if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid run_id")
+                continue
+            if not isinstance(recipe_sha, str) or SHA256_HEX_RE.fullmatch(recipe_sha) is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid recipe_sha256")
+                continue
+            if impact != "NONE":
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} RUN_START requires NONE impact")
+                continue
+            if run_id in run_classes and run_classes[run_id] != cls:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                continue
+            existing_state = run_states.get(run_id)
+            if existing_state is not None:
+                if existing_state["classification"] != cls:
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                    continue
+                if existing_state["active_recipe_sha"] != recipe_sha:
+                    errors.append(
+                        f"INVALID_TRACK_LEDGER: line {line_no} RUN_START '{run_id}' conflicts with existing recipe_sha256"
+                    )
+                    continue
+            if run_id in run_starts:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} duplicate RUN_START '{run_id}'")
+                continue
+            ev_path = _valid_probe_evidence(root, ledger_path, str(ev_raw)) if isinstance(ev_raw, str) else None
+            if ev_path is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid preflight_evidence")
+                continue
+            base_obj = _load_strict_probe_json(ev_path)
+            if (
+                base_obj is None
+                or base_obj.get("schema") != "preflight_baseline_v1"
+                or base_obj.get("run_id") != run_id
+                or base_obj.get("recipe_sha256") != recipe_sha
+            ):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} preflight_evidence mismatch")
+                continue
+            contract, cerr = _get_locked_contract()
+            if contract is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} {cerr}")
+                continue
+            if contract.get("telemetry_profile") is not None:
+                psha = base_obj.get("probes_sha256")
+                if (
+                    base_obj.get("health_schema") != "training_health_v2"
+                    or not isinstance(psha, str)
+                    or SHA256_HEX_RE.fullmatch(psha) is None
+                ):
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} v1 baseline forbidden under v2 contract")
+                    continue
+            if cls == "CONFIRMATORY" and active_confirmatory_runs:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} multiple active CONFIRMATORY RUN_START entries")
+                continue
+            run_starts[run_id] = cls
+            run_classes[run_id] = cls
+            if existing_state is None:
+                run_states[run_id] = {
+                    "classification": cls,
+                    "active_recipe_sha": recipe_sha,
+                    "patch_count": 0,
+                    "aborted": False,
+                }
+            if cls == "CONFIRMATORY":
+                active_confirmatory_runs.add(run_id)
+            continue
+
+        if event_type == "PROBE_RESULT":
+            banned = sorted(BANNED_ON_NEW_EVENT_TYPES.intersection(row.keys()))
+            if banned or set(row.keys()) != PROBE_RESULT_ALLOWLIST:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT keys mismatch")
+                continue
+            run_id = row.get("run_id")
+            parent_id = row.get("parent_run_id")
+            probe_type = row.get("probe_type")
+            ckpt_step = row.get("checkpoint_step")
+            verdict = row.get("verdict")
+            cfrac = row.get("compute_frac")
+            ev_raw = row.get("probe_evidence")
+            if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid run_id")
+                continue
+            if not isinstance(parent_id, str) or RUN_ID_RE.fullmatch(parent_id) is None or parent_id == run_id:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid parent_run_id")
+                continue
+            if impact != "NONE":
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT requires NONE impact")
+                continue
+            if not isinstance(probe_type, str) or probe_type not in PROBE_TYPES:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid probe_type")
+                continue
+            if type(ckpt_step) is not int or ckpt_step < 0:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} checkpoint_step must be int >= 0")
+                continue
+            if not isinstance(verdict, str) or not verdict:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid verdict")
+                continue
+            if type(cfrac) not in (int, float) or not math.isfinite(float(cfrac)) or not (0.0 < float(cfrac) <= 1.0):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid compute_frac")
+                continue
+            contract, cerr = _get_locked_contract()
+            if contract is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} {cerr}")
+                continue
+            fb = contract.get("fork_budget_pct")
+            sp = contract.get("spike_policy")
+            rq = sp.get("rollback_quota") if isinstance(sp, dict) else None
+            if (
+                type(fb) not in (int, float)
+                or not math.isfinite(float(fb))
+                or not (0.0 < float(fb) <= 0.10)
+                or type(rq) is not int
+                or not (0 <= rq <= 2)
+            ):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} contract PI ceilings out of bounds")
+                continue
+            root_id = _resolve_probe_root(parent_id, probe_parent)
+            if root_id is None or root_id not in run_starts:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} ghost or cyclic parent_run_id '{parent_id}'")
+                continue
+            if run_starts[root_id] != cls:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT classification mismatch vs root")
+                continue
+            if run_id in run_classes and run_classes[run_id] != cls:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                continue
+            if run_id in run_starts:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT run_id '{run_id}' collides with RUN_START")
+                continue
+            if run_id in probe_parent:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} duplicate PROBE_RESULT run_id '{run_id}'")
+                continue
+            anc_cur = parent_id
+            anc_seen: set[str] = set()
+            creates_cycle = False
+            while True:
+                if anc_cur == run_id:
+                    creates_cycle = True
+                    break
+                if anc_cur not in probe_parent or anc_cur in anc_seen:
+                    break
+                anc_seen.add(anc_cur)
+                anc_cur = probe_parent[anc_cur]
+            if creates_cycle:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} PROBE_RESULT run_id '{run_id}' creates lineage cycle")
+                continue
+            ev_path = _valid_probe_evidence(root, ledger_path, str(ev_raw)) if isinstance(ev_raw, str) else None
+            if ev_path is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid probe_evidence")
+                continue
+            if probe_type in PRODUCER_BACKED_PROBE_TYPES:
+                if verdict not in PRODUCER_BACKED_VERDICTS[probe_type]:
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid verdict '{verdict}' for {probe_type}")
+                    continue
+                rep = _load_strict_probe_json(ev_path)
+                if (
+                    rep is None
+                    or rep.get("run_id") != run_id
+                    or rep.get("verdict") != verdict
+                    or type(rep.get("exit_code")) is not int
+                ):
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} probe_evidence report mismatch")
+                    continue
+            else:
+                if verdict not in ENUM_ONLY_PROBE_VERDICTS[probe_type]:
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid enum verdict '{verdict}' for {probe_type}")
+                    continue
+            fracs = lineage_fracs.setdefault(root_id, [])
+            fracs.append(float(cfrac))
+            if math.fsum(fracs) > float(fb) + 1e-9:
+                errors.append(f"FORK_BUDGET_EXCEEDED: line {line_no} lineage '{root_id}' exceeded fork_budget_pct")
+                continue
+            if probe_type == "SPIKE_TRIAGE" and verdict == "STATE_BATCH_RESONANCE_SKIP":
+                cnt = lineage_rollbacks.get(root_id, 0) + 1
+                lineage_rollbacks[root_id] = cnt
+                if cnt > rq:
+                    errors.append(f"ROLLBACK_QUOTA_EXCEEDED: line {line_no} lineage '{root_id}' exceeded rollback_quota")
+                    continue
+            probe_parent[run_id] = parent_id
+            run_classes[run_id] = cls
+            continue
+
+        if event_type == "DEAD_END":
+            banned = sorted(BANNED_ON_NEW_EVENT_TYPES.intersection(row.keys()))
+            keys = set(row.keys())
+            if banned or not DEAD_END_REQUIRED_KEYS.issubset(keys) or not keys.issubset(DEAD_END_ALLOWLIST):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} DEAD_END keys mismatch")
+                continue
+            run_id = row.get("run_id")
+            ckpt_step = row.get("checkpoint_step")
+            if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid run_id")
+                continue
+            if impact != "NONE":
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} DEAD_END requires NONE impact")
+                continue
+            if type(ckpt_step) is not int or ckpt_step < 0:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} checkpoint_step must be int >= 0")
+                continue
+            if not _is_nonempty_stripped_str(row.get("killed_by")) or not _is_nonempty_stripped_str(row.get("revive_if")):
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} DEAD_END killed_by/revive_if invalid")
+                continue
+            if "dead_end_evidence" in row and row["dead_end_evidence"] is not None:
+                dev = row["dead_end_evidence"]
+                if not isinstance(dev, str) or _valid_probe_evidence(root, ledger_path, dev) is None:
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid dead_end_evidence")
+                    continue
+            if run_id in run_classes and run_classes[run_id] != cls:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                continue
+            run_classes[run_id] = cls
+            active_confirmatory_runs.discard(run_id)
+            continue
+
+        iclass = row.get("intervention_class")
+        run_id = row.get("run_id")
+        ckpt_step = row.get("checkpoint_step")
+        action = row.get("action")
+        recipe_sha = row.get("recipe_sha256")
+        if not isinstance(iclass, str) or iclass not in INTERVENTION_CLASSES:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid intervention_class")
+            continue
+        if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid run_id")
+            continue
+        if type(ckpt_step) is not int or ckpt_step < 0:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} checkpoint_step must be int >= 0")
+            continue
+        if not isinstance(action, str) or action not in INTERVENTION_ACTIONS:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid action")
+            continue
+        if not isinstance(recipe_sha, str) or SHA256_HEX_RE.fullmatch(recipe_sha) is None:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid recipe_sha256")
+            continue
+        if event_type == "INTERVENTION" and action == "LOG_ONLY":
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} INTERVENTION cannot have action LOG_ONLY")
+            continue
+
+        equiv_ok = False
+        ev_ok = True
+        for ev_key in ("equiv_evidence", "resume_parity_evidence"):
+            if ev_key in row and row[ev_key] is not None:
+                ev_val = row[ev_key]
+                if not _is_nonempty_stripped_str(ev_val) or not _valid_receipt_evidence(root, ledger_path, str(ev_val)):
+                    errors.append(f"INVALID_TRACK_LEDGER: line {line_no} invalid {ev_key}")
+                    ev_ok = False
+                elif ev_key == "equiv_evidence":
+                    equiv_ok = True
+
+        if run_id in run_classes and run_classes[run_id] != cls:
+            errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+            continue
+
+        hotpatch_code = "CONFIRMATORY_HOTPATCH_FORBIDDEN" if cls == "CONFIRMATORY" else "INVALID_TRACK_LEDGER"
+        rstate = run_states.get(run_id)
+        if rstate is None:
+            rstate = {
+                "classification": cls,
+                "active_recipe_sha": recipe_sha,
+                "patch_count": 0,
+                "aborted": False,
+            }
+            run_states[run_id] = rstate
+            run_classes[run_id] = cls
+        else:
+            if rstate["classification"] != cls:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} run_id '{run_id}' flipped classification")
+                continue
+            if rstate["aborted"] and action in {"RESUME_SAME_ARM", "PATCH_WITH_EQUIV_CHECK"}:
+                errors.append(f"{hotpatch_code}: line {line_no} run_id '{run_id}' resumed/patched after ABORT_AND_REFORK")
+                continue
+            if action == "RESUME_SAME_ARM" and recipe_sha != rstate["active_recipe_sha"]:
+                errors.append(f"{hotpatch_code}: line {line_no} run_id '{run_id}' recipe_sha256 drifted on RESUME_SAME_ARM")
+                continue
+
+        if iclass == "INFRA_EQUIVALENT":
+            if impact != "NONE":
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} INFRA_EQUIVALENT requires NONE impact")
+            if action == "PATCH_WITH_EQUIV_CHECK":
+                errors.append(f"{hotpatch_code}: line {line_no} INFRA_EQUIVALENT forbids PATCH_WITH_EQUIV_CHECK")
+        elif iclass == "NUMERIC_STABILITY":
+            if cls == "CONFIRMATORY" and action == "RESUME_SAME_ARM":
+                errors.append(f"CONFIRMATORY_HOTPATCH_FORBIDDEN: line {line_no} CONFIRMATORY NUMERIC_STABILITY forbids RESUME_SAME_ARM")
+            elif action == "PATCH_WITH_EQUIV_CHECK":
+                if cls == "CONFIRMATORY":
+                    if not equiv_ok:
+                        errors.append(f"CONFIRMATORY_HOTPATCH_FORBIDDEN: line {line_no} NUMERIC_STABILITY patch requires valid equiv_evidence")
+                    elif not ev_ok:
+                        continue
+                    elif impact != "NONE" and not has_valid_ver:
+                        errors.append(f"INVALID_TRACK_LEDGER: line {line_no} non-NONE patch impact requires valid plan_version")
+                    elif int(rstate["patch_count"]) >= 1:
+                        errors.append(f"CONFIRMATORY_HOTPATCH_FORBIDDEN: line {line_no} exceeds max 1 patch per run_id")
+                    else:
+                        rstate["patch_count"] = int(rstate["patch_count"]) + 1
+                        rstate["active_recipe_sha"] = recipe_sha
+                elif ev_ok:
+                    rstate["active_recipe_sha"] = recipe_sha
+        elif iclass == "SCIENTIFIC_CHANGE":
+            if cls == "CONFIRMATORY" and action in {"RESUME_SAME_ARM", "PATCH_WITH_EQUIV_CHECK"}:
+                errors.append(f"CONFIRMATORY_HOTPATCH_FORBIDDEN: line {line_no} CONFIRMATORY SCIENTIFIC_CHANGE forbids {action}")
+            elif cls == "CONFIRMATORY" and action == "ABORT_AND_REFORK" and not inv_valid:
+                errors.append(f"INVALID_TRACK_LEDGER: line {line_no} SCIENTIFIC_CHANGE ABORT_AND_REFORK requires invalidates_receipt")
+            elif cls == "EXPLORATORY" and action == "PATCH_WITH_EQUIV_CHECK" and ev_ok:
+                rstate["active_recipe_sha"] = recipe_sha
+
+        if action == "ABORT_AND_REFORK":
+            rstate["aborted"] = True
+            if cls == "CONFIRMATORY":
+                active_confirmatory_runs.discard(run_id)
 
 
 def _check_two_layer_plan(
     root: Path, master: Path, markdown: PlanMarkdown, plan: dict, steps: list[tuple[str, str]],
     cards: dict[Path, PlanMarkdown], git_root: Path | None,
-) -> None:
+) -> tuple[dict[str, str], dict[str, tuple[Path, str, bool]], set[str]]:
     errors = plan["drift_errors"]
     strict = plan["mode"] == "schema2"
     if len(markdown.visible) > MASTER_PLAN_HARD_MAX_LINES or markdown.byte_count > MASTER_PLAN_HARD_MAX_BYTES:
@@ -652,19 +1676,23 @@ def _check_two_layer_plan(
         if not anchors:
             errors.append("MASTER_PLAN_MISSING_ANCHORS: add an H2 with three hard anchors before the checklist")
 
-    bindings = _parse_card_bindings(steps, strict, errors)
-    _check_card_lifecycle(root, master, plan, cards, bindings, git_root)
+    bindings, track_bindings, has_track_issue = _parse_card_bindings(steps, strict, errors, is_legacy=False)
+    indexed, done_names = _check_card_lifecycle(
+        root, master, plan, cards, bindings, track_bindings, has_track_issue, git_root
+    )
+    return bindings, indexed, done_names
 
 
 def _check_card_lifecycle(
     root: Path, master: Path, plan: dict, cards: dict[Path, PlanMarkdown],
-    bindings: dict[str, str], git_root: Path | None,
-) -> None:
+    bindings: dict[str, str], track_bindings: dict[str, str], has_track_issue: bool,
+    git_root: Path | None,
+) -> tuple[dict[str, tuple[Path, str, bool]], set[str]]:
     errors = plan["drift_errors"]
     lifecycle = "PHASE_CARD_LIFECYCLE_ERROR:"
     receipt = "UNVERIFIED_COMPLETED_PHASE_CARD:"
     indexed: dict[str, tuple[Path, str, bool]] = {}
-    live_cards = []
+    live_cards: list[tuple[Path, str]] = []
     for path, markdown in cards.items():
         rel = path.relative_to(root)
         live = len(rel.parts) == 2
@@ -687,38 +1715,210 @@ def _check_card_lifecycle(
     open_names = {bindings[step].casefold() for step in opens if step in bindings}
     done_names = {bindings[step].casefold() for step in plan["done"] if step in bindings}
     live_names = {path.name.casefold() for path, _ in live_cards}
-    first_card = bindings.get(opens[0]) if opens else None
-    if len(live_cards) > 1 or (live_cards and (not opens or plan["status_done"])):
-        errors.append(f"{lifecycle} expected at most one live card, and none when the plan is closed")
-    if open_names & {name for name, (_, _, archived) in indexed.items() if archived}:
-        errors.append(f"{lifecycle} open steps reference archived cards")
-    for name in sorted((done_names & open_names) - live_names):
-        errors.append(f"{lifecycle} partially completed phase {name} requires a live card")
-    if (
-        first_card and not live_cards and not plan["status_done"]
-        and first_card.casefold() not in indexed and first_card.casefold() not in done_names
-    ):
-        plan["notices"].append(f"NEXT_PHASE_CARD_REQUIRED: inspect prior receipts, then author phases/{first_card}")
-
     superseded = {bindings[step].casefold() for step in plan["superseded"] if step in bindings}
-    for path, status in live_cards:
-        name = path.name.casefold()
-        rel = path.relative_to(root).as_posix()
-        if first_card and name != first_card.casefold():
-            errors.append(f"{lifecycle} {rel} does not match first open card {first_card}")
-        if status == "DRAFT" and name in done_names:
-            errors.append(f"{lifecycle} completed steps reference DRAFT card {rel}")
-        if name in superseded - open_names:
-            errors.append(f"{lifecycle} superseded card {rel} must be archived")
-        errors.extend(_check_live_card(rel, cards[path], status, master.name, plan["version_field"]))
-        plan["notices"].append(f"active_card={rel} ({status})")
-        if plan["mode"] == "auto2" and name not in open_names:
-            plan["notices"].append(f"auto2_notice: active card {rel} not bound via card=")
-        if git_root is not None:
-            git_path = path.relative_to(git_root).as_posix()
-            if _git(git_root, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", git_path)[0] == 1:
-                plan["untracked_card"] = git_path
-                plan["notices"].append(f"UNTRACKED_PHASE_CARD_WARNING: commit {rel} alongside the Master Plan")
+
+    tagged_opens = [s for s in opens if s in track_bindings]
+    untagged_opens = [s for s in opens if s not in track_bindings]
+    open_tracks = list(dict.fromkeys(track_bindings[s] for s in tagged_opens))
+    _ = has_track_issue
+    multi_track = bool(open_tracks) or any(TRACK_TOKEN_RE.search(s) for s in opens)
+    plan["open_tracks"] = open_tracks
+
+    if not multi_track:
+        first_card = bindings.get(opens[0]) if opens else None
+        if len(live_cards) > 1 or (live_cards and (not opens or plan["status_done"])):
+            errors.append(f"{lifecycle} expected at most one live card, and none when the plan is closed")
+        if open_names & {name for name, (_, _, archived) in indexed.items() if archived}:
+            errors.append(f"{lifecycle} open steps reference archived cards")
+        for name in sorted((done_names & open_names) - live_names):
+            errors.append(f"{lifecycle} partially completed phase {name} requires a live card")
+        if (
+            first_card and not live_cards and not plan["status_done"]
+            and first_card.casefold() not in indexed and first_card.casefold() not in done_names
+        ):
+            plan["notices"].append(f"NEXT_PHASE_CARD_REQUIRED: inspect prior receipts, then author phases/{first_card}")
+
+        for path, status in live_cards:
+            name = path.name.casefold()
+            rel = path.relative_to(root).as_posix()
+            if "track" in cards[path].metadata:
+                errors.append(f"{lifecycle} {rel} declares track: but no open step is tagged with track=<id>")
+            if first_card and name != first_card.casefold():
+                errors.append(f"{lifecycle} {rel} does not match first open card {first_card}")
+            if status == "DRAFT" and name in done_names:
+                errors.append(f"{lifecycle} completed steps reference DRAFT card {rel}")
+            if name in superseded - open_names:
+                errors.append(f"{lifecycle} superseded card {rel} must be archived")
+            errors.extend(_check_live_card(rel, cards[path], status, master.name, plan["version_field"]))
+            plan["notices"].append(f"active_card={rel} ({status})")
+            if plan["mode"] == "auto2" and name not in open_names:
+                plan["notices"].append(f"auto2_notice: active card {rel} not bound via card=")
+            if git_root is not None:
+                git_path = path.relative_to(git_root).as_posix()
+                if _git(git_root, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", git_path)[0] == 1:
+                    plan["untracked_cards"].append(git_path)
+                    plan["untracked_card"] = plan["untracked_cards"][0]
+                    plan["notices"].append(f"UNTRACKED_PHASE_CARD_WARNING: commit {rel} alongside the Master Plan")
+    else:
+        if tagged_opens and untagged_opens:
+            errors.append(f"{lifecycle} cannot mix track=-tagged and untagged open steps")
+        if len(open_tracks) > MAX_ACTIVE_TRACKS:
+            errors.append(f"{lifecycle} at most {MAX_ACTIVE_TRACKS} active tracks allowed (got {len(open_tracks)})")
+
+        first_step_by_track: dict[str, str] = {}
+        first_card_by_track: dict[str, str] = {}
+        cards_by_track: dict[str, set[str]] = {}
+        for s in tagged_opens:
+            tid = track_bindings[s]
+            if tid not in first_step_by_track:
+                first_step_by_track[tid] = s
+                if s in bindings:
+                    first_card_by_track[tid] = bindings[s]
+            if s in bindings:
+                cards_by_track.setdefault(tid, set()).add(bindings[s].casefold())
+
+        seen_card_owner: dict[str, str] = {}
+        for tid, cset in cards_by_track.items():
+            for cname in sorted(cset):
+                owner = seen_card_owner.get(cname)
+                if owner is not None and owner != tid:
+                    errors.append(f"{lifecycle} tracks '{owner}' and '{tid}' cannot share card '{cname}'")
+                seen_card_owner[cname] = tid
+
+        if len(live_cards) > MAX_ACTIVE_TRACKS or (live_cards and (not opens or plan["status_done"])):
+            errors.append(f"{lifecycle} expected at most {MAX_ACTIVE_TRACKS} live cards, and none when the plan is closed")
+        if open_names & {name for name, (_, _, archived) in indexed.items() if archived}:
+            errors.append(f"{lifecycle} open steps reference archived cards")
+        for name in sorted((done_names & open_names) - live_names):
+            errors.append(f"{lifecycle} partially completed phase {name} requires a live card")
+
+        live_by_track: dict[str, tuple[Path, str, PlanMarkdown]] = {}
+        for path, status in live_cards:
+            name = path.name.casefold()
+            rel = path.relative_to(root).as_posix()
+            md = cards[path]
+            if status == "DRAFT" and name in done_names:
+                errors.append(f"{lifecycle} completed steps reference DRAFT card {rel}")
+            if name in superseded - open_names:
+                errors.append(f"{lifecycle} superseded card {rel} must be archived")
+            errors.extend(_check_live_card(rel, md, status, master.name, plan["version_field"]))
+            plan["notices"].append(f"active_card={rel} ({status})")
+
+            if "track" not in md.metadata:
+                errors.append(f"{lifecycle} multi-track live card {rel} must declare 'track: <id>'")
+            else:
+                tid = md.field("track", r"[a-z][a-z0-9_-]{0,23}")
+                if tid is None or TRACK_ID_RE.fullmatch(tid) is None:
+                    errors.append(f"INVALID_TRACK_ID: {rel} has invalid track metadata")
+                elif tid not in open_tracks:
+                    errors.append(f"{lifecycle} {rel} track '{tid}' has no open steps")
+                elif tid in live_by_track:
+                    errors.append(f"{lifecycle} duplicate live card for track '{tid}': {rel}")
+                else:
+                    expected_card = first_card_by_track.get(tid)
+                    if expected_card and name != expected_card.casefold():
+                        errors.append(f"{lifecycle} {rel} does not match first open card {expected_card} for track '{tid}'")
+                    live_by_track[tid] = (path, status, md)
+
+            if git_root is not None:
+                git_path = path.relative_to(git_root).as_posix()
+                if _git(git_root, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", git_path)[0] == 1:
+                    plan["untracked_cards"].append(git_path)
+                    plan["untracked_card"] = plan["untracked_cards"][0]
+                    plan["notices"].append(f"UNTRACKED_PHASE_CARD_WARNING: commit {rel} alongside the Master Plan")
+
+        ordered_live_tracks = [tid for tid in open_tracks if tid in live_by_track]
+        plan["active_tracks"] = ordered_live_tracks
+
+        if not plan["status_done"]:
+            for tid in open_tracks:
+                if tid not in live_by_track:
+                    fc = first_card_by_track.get(tid)
+                    if fc and fc.casefold() not in indexed and fc.casefold() not in done_names:
+                        plan["notices"].append(
+                            f"NEXT_PHASE_CARD_REQUIRED: inspect prior receipts, then author phases/{fc}"
+                        )
+
+        if len(ordered_live_tracks) == 1:
+            t0 = ordered_live_tracks[0]
+            plan["computed_now"] = first_step_by_track[t0]
+        elif len(ordered_live_tracks) == 2:
+            t1, t2 = ordered_live_tracks[0], ordered_live_tracks[1]
+            plan["computed_now"] = f"[{t1}] {first_step_by_track[t1]} | [{t2}] {first_step_by_track[t2]}"
+            plan["track_now"] = [(t1, first_step_by_track[t1]), (t2, first_step_by_track[t2])]
+
+        k_live = len(ordered_live_tracks)
+        conf_count = 0
+        expl_count = 0
+        scopes_by_track: dict[str, list[tuple[str, ...]]] = {}
+        wt_by_track: dict[str, str] = {}
+        for tid in ordered_live_tracks:
+            path, _, md = live_by_track[tid]
+            rel = path.relative_to(root).as_posix()
+            if "track_class" in md.metadata:
+                tcls = md.field("track_class", r"[A-Z_]+")
+                if tcls not in TRACK_CLASSES:
+                    errors.append(f"{lifecycle} {rel} has invalid track_class")
+                    tcls = "CONFIRMATORY"
+            else:
+                tcls = "CONFIRMATORY"
+            if tcls == "CONFIRMATORY":
+                conf_count += 1
+            else:
+                expl_count += 1
+
+            if "write_scope" in md.metadata:
+                ws_raw = md.field("write_scope", r"\S(?:.*?\S)?")
+                parsed_ws, ws_err = _parse_and_validate_write_scope(ws_raw) if ws_raw else (None, "empty or invalid write_scope")
+                if ws_err or parsed_ws is None:
+                    errors.append(f"TRACK_BOUNDARY_OVERLAP: {rel}: {ws_err}")
+                else:
+                    scopes_by_track[tid] = parsed_ws
+            elif tcls == "EXPLORATORY" or k_live == 2:
+                errors.append(f"TRACK_BOUNDARY_OVERLAP: {rel} requires write_scope")
+
+            if "remote_worktree" in md.metadata:
+                wt_raw = md.field("remote_worktree", r"\S+")
+                wt_cf, wt_err = _parse_and_validate_remote_worktree(wt_raw) if wt_raw else (None, "empty or invalid remote_worktree")
+                if wt_err or wt_cf is None:
+                    errors.append(f"TRACK_WORKTREE_COLLISION: {rel}: {wt_err}")
+                else:
+                    wt_by_track[tid] = wt_cf
+            elif k_live == 2:
+                errors.append(f"TRACK_WORKTREE_COLLISION: {rel} requires remote_worktree for 2-track execution")
+
+            if tcls == "EXPLORATORY":
+                imp = md.field("spine_invariant_impact", r"\S(?:.*?\S)?") if "spine_invariant_impact" in md.metadata else None
+                if imp != "NONE":
+                    errors.append(f"EXPLORATORY_SPINE_IMPACT_FORBIDDEN: {rel} must set 'spine_invariant_impact: NONE'")
+                bud = md.field("max_delegations", r"\S+") if "max_delegations" in md.metadata else None
+                if bud is None or SCOUT_BUDGET_RE.fullmatch(bud) is None:
+                    errors.append(f"MISSING_SCOUT_BUDGET: {rel} must set positive integer max_delegations")
+            else:
+                if "spine_invariant_impact" in md.metadata and md.field("spine_invariant_impact", r"\S(?:.*?\S)?") is None:
+                    errors.append(f"{lifecycle} {rel} has invalid spine_invariant_impact")
+                if "max_delegations" in md.metadata:
+                    bud = md.field("max_delegations", r"\S+")
+                    if bud is None or SCOUT_BUDGET_RE.fullmatch(bud) is None:
+                        errors.append(f"{lifecycle} {rel} has invalid max_delegations")
+
+        if conf_count >= 2:
+            errors.append(f"MULTIPLE_CONFIRMATORY_TRACKS: found {conf_count} CONFIRMATORY/default tracks (max 1)")
+        if expl_count >= 2:
+            errors.append(f"{lifecycle} found {expl_count} EXPLORATORY tracks (max 1)")
+        if k_live == 2:
+            t1, t2 = ordered_live_tracks[0], ordered_live_tracks[1]
+            if t1 in scopes_by_track and t2 in scopes_by_track:
+                overlap = _scopes_overlap(scopes_by_track[t1], scopes_by_track[t2])
+                if overlap is not None:
+                    errors.append(
+                        f"TRACK_BOUNDARY_OVERLAP: tracks '{t1}' and '{t2}' overlap on "
+                        f"'{'/'.join(overlap[0])}' vs '{'/'.join(overlap[1])}'"
+                    )
+            if t1 in wt_by_track and t2 in wt_by_track and wt_by_track[t1] == wt_by_track[t2]:
+                errors.append(
+                    f"TRACK_WORKTREE_COLLISION: tracks '{t1}' and '{t2}' share remote_worktree '{wt_by_track[t1]}'"
+                )
 
     for name in sorted(done_names - open_names):
         tracked = indexed.get(name)
@@ -733,11 +1933,14 @@ def _check_card_lifecycle(
         ):
             errors.append(f"{receipt} {path.relative_to(root).as_posix()} needs exit code 0 and valid evidence")
 
+    return indexed, done_names
+
 
 def _empty_plan(name: str, error: str) -> dict:
     return {
         "mode": "legacy", "name": name, "plan_version": None, "done": [], "active_open": [],
         "superseded": [], "computed_now": "NONE", "notices": [], "untracked_card": None,
+        "untracked_cards": [], "active_tracks": [], "open_tracks": [], "track_now": [],
         "drift_errors": [error],
     }
 
@@ -825,7 +2028,8 @@ def inspect_plan(root: Path) -> dict:
             f"PLAN_CHECKLIST_DRIFT: plan_version is v{plan_ver}, but zero active open steps exist in {cand.name}!"
         )
 
-    cards = {path: PlanMarkdown(path) for path in _phase_files(root)}
+    card_paths, draft_paths, scan_errors = _scan_phases_dir(root)
+    cards = {path: PlanMarkdown(path) for path in card_paths}
     auto = any(CARD_TOKEN_RE.search(body) for _, body in steps) or any(
         "parent_plan" in card.metadata or any(
             (match := re.fullmatch(r"status:[ \t]*([A-Za-z_]+)[ \t]*", line))
@@ -840,9 +2044,18 @@ def inspect_plan(root: Path) -> dict:
         "done": done, "active_open": active_open, "superseded": superseded, "status_done": status_done,
         "computed_now": active_open[0] if active_open else ("DONE" if status_done else "NONE"),
         "drift_errors": drift_errors, "notices": [], "untracked_card": None,
+        "untracked_cards": [], "active_tracks": [], "open_tracks": [], "track_now": [],
     }
     if plan["mode"] != "legacy":
-        _check_two_layer_plan(root, cand, markdown, plan, steps, cards, git_root)
+        bindings, indexed, done_names = _check_two_layer_plan(root, cand, markdown, plan, steps, cards, git_root)
+    else:
+        for _, body in steps:
+            if TRACK_TOKEN_RE.search(body):
+                plan["drift_errors"].append(f"PHASE_CARD_LIFECYCLE_ERROR: track= is forbidden in legacy mode: '{body}'")
+        bindings, indexed, done_names = {}, {}, set()
+    if draft_paths or scan_errors:
+        _check_draft_cards(root, draft_paths, scan_errors, plan, steps, bindings, indexed, done_names)
+    _check_track_ledger(root, plan)
     if git_root is not None:
         wt_count, prunable = _git_worktree_stats(root)
         if prunable > 0 or wt_count > WORKTREE_WARN_THRESHOLD:
@@ -850,19 +2063,26 @@ def inspect_plan(root: Path) -> dict:
                 f"WORKTREE_SPRAWL_WARNING: {wt_count} worktrees ({prunable} prunable); "
                 "run 'git worktree prune' / 'git worktree remove'"
             )
+    elif plan["mode"] == "schema2":
+        plan["notices"].append("LOCAL_WORKSPACE_NOT_GIT_WARNING: coordinator workspace is outside Git")
     return plan
 
 
-def _git_dirty(root: Path, untracked_card: str | None = None) -> tuple[int, bool]:
+def _git_dirty(root: Path, untracked_card: str | Sequence[str] | None = None) -> tuple[int, bool]:
     rc, status = _git(root, "status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":!00_SESSION_HANDOFF.md")
-    allowed = f"?? {untracked_card}" if untracked_card else ""
-    return rc, any(entry and entry != allowed for entry in status.split("\0"))
+    if isinstance(untracked_card, str):
+        allowed = {f"?? {untracked_card}"} if untracked_card else set()
+    elif untracked_card:
+        allowed = {f"?? {item}" for item in untracked_card if item}
+    else:
+        allowed = set()
+    return rc, any(entry and entry not in allowed for entry in status.split("\0"))
 
 
 def _build_auto_lines(
-    root: Path, gpu01_info: str, mode: str, max_lines: int = 50, timestamp: str | None = None,
-    *, anchor_sha: str | None = None, local_head: str | None = None, plan: dict | None = None,
-    header_style: str = "en",
+    root: Path, gpu01_info: str | None = None, mode: str = "NORMAL", max_lines: int = 50,
+    timestamp: str | None = None, *, anchor_sha: str | None = None, local_head: str | None = None,
+    plan: dict | None = None, header_style: str = "en", track_remotes: dict[str, str] | None = None,
 ) -> list[str]:
     now_str = timestamp or dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
     agents_path = root / "AGENTS.md"
@@ -875,7 +2095,7 @@ def _build_auto_lines(
         _, branch = _git(root, "branch", "--show-current")
         _, head = _git(root, "rev-parse", "--short", "HEAD")
         head = local_head or head
-        _, dirty = _git_dirty(root, plan["untracked_card"])
+        _, dirty = _git_dirty(root, plan["untracked_cards"])
         wt_count, prunable = _git_worktree_stats(root)
         live_wt_count = max(0, wt_count - prunable)
         branch_disp = f"{branch or 'HEAD'} ({live_wt_count} worktrees)" if live_wt_count > 1 else (branch or "HEAD")
@@ -884,18 +2104,49 @@ def _build_auto_lines(
         local_git_row = f"| local ({root.name}) | n/a | not-git | n/a |"
 
     last_done = plan["done"][-1] if plan["done"] else "none"
+    active_total = len(plan["done"]) + len(plan["active_open"])
+    anchor_suffix = f" · anchor=pass@{anchor_sha}" if anchor_sha else ""
+    header_suffix = (
+        f"\uff08\u4e00\u6b21\u6027\u63a5\u529b\u68d2\uff0c≤{max_lines} \u884c\uff09"
+        if header_style == "zh"
+        else f" (one-shot baton, <={max_lines} lines)"
+    )
+    active_tracks = plan.get("active_tracks") or []
+    if len(active_tracks) == 2 and plan.get("track_now"):
+        t_map = track_remotes or {}
+        now_lines = []
+        gpu_lines = []
+        for tid, step_text in plan["track_now"]:
+            disp = (
+                "BLOCKED: plan revision / PI triage required (STUCK mode)"
+                if mode.upper() == "STUCK"
+                else step_text
+            )
+            now_lines.append(f"Now [{tid}]: - [ ] {disp}")
+            info = t_map.get(tid, "N/A-local-only")
+            gpu_lines.append(f"| gpu01 ({tid}) | {info} | - | - |")
+        return [
+            f"# HANDOFF · {now_str} · mode={mode.upper()} · plan=v{plan_ver_disp}{anchor_suffix}{header_suffix}",
+            "<!-- AUTO extract_handoff_state.py — do not hand-edit -->",
+            (
+                f"Plan: {plan['name']} (v{plan_ver_disp}) · {len(plan['done'])}/{active_total} active done "
+                f"({len(plan['superseded'])} superseded) · AGENTS.md @ {agents_sha}"
+            ),
+            f"Last-[x]: {last_done}",
+            *now_lines,
+            "| repo | branch | HEAD | dirty |",
+            "|---|---|---|---|",
+            local_git_row,
+            *gpu_lines,
+            "<!-- /AUTO -->",
+        ]
+
     computed_now = (
         "BLOCKED: plan revision / PI triage required (STUCK mode)"
         if mode.upper() == "STUCK"
         else plan["computed_now"]
     )
-    active_total = len(plan["done"]) + len(plan["active_open"])
-    anchor_suffix = f" · anchor=pass@{anchor_sha}" if anchor_sha else ""
-    header_suffix = (
-        f"（一次性接力棒，≤{max_lines} 行）"
-        if header_style == "zh"
-        else f" (one-shot baton, <={max_lines} lines)"
-    )
+    info = gpu01_info if gpu01_info is not None else "N/A-local-only"
     return [
         f"# HANDOFF · {now_str} · mode={mode.upper()} · plan=v{plan_ver_disp}{anchor_suffix}{header_suffix}",
         "<!-- AUTO extract_handoff_state.py — do not hand-edit -->",
@@ -908,15 +2159,20 @@ def _build_auto_lines(
         "| repo | branch | HEAD | dirty |",
         "|---|---|---|---|",
         local_git_row,
-        f"| gpu01 | {gpu01_info} | - | - |",
+        f"| gpu01 | {info} | - | - |",
         "<!-- /AUTO -->",
     ]
 
 
 def render_auto_block(
-    project_dir: Path, gpu01_info: str, mode: str = "NORMAL", max_lines: int = 50
+    project_dir: Path, gpu01_info: str | None = None, mode: str = "NORMAL", max_lines: int = 50,
+    *, track_remotes: dict[str, str] | None = None,
 ) -> str:
-    return "\n".join(_build_auto_lines(project_dir.resolve(), gpu01_info, mode, max_lines=max_lines))
+    return "\n".join(
+        _build_auto_lines(
+            project_dir.resolve(), gpu01_info, mode, max_lines=max_lines, track_remotes=track_remotes
+        )
+    )
 
 
 def _parse_bullets_strict(section_name: str, body: str, errors: list[str]) -> list[list[str]]:
@@ -988,18 +2244,20 @@ def _validate_claim_evidence(bullet_lines: list[str], root: Path, errors: list[s
     if first_tok.lower().startswith(REMOTE_EVIDENCE_PREFIXES):
         prefix, rest = first_tok.split(":", 1)
         rest_base = LINE_ANCHOR_RE.sub("", LINE_ANCHOR_RE.sub("", rest.strip()).strip().strip("\"'")).strip()
-        rest_norm = rest_base.strip(".,;:!?。；，！？\"'`()[]<>-—…").lower()
+        rest_norm = rest_base.strip(EVIDENCE_STRIP_CHARS).lower()
         if not rest_base or rest_base.startswith(":") or not rest_norm or rest_norm in PLACEHOLDER_TOKENS:
             errors.append(f"INVALID_REMOTE_EVIDENCE: empty or placeholder target after '{prefix}:': {joined}")
+        elif _is_circular_remote_target(rest, allow_archived_phase=True, block_governance=False):
+            errors.append(f"CIRCULAR_CLAIM_EVIDENCE: {joined}")
         return
 
-    first_norm = first_tok.strip(".,;:!?。；，！？\"'`()[]<>-—…").lower()
+    first_norm = first_tok.strip(EVIDENCE_STRIP_CHARS).lower()
     if not first_norm or first_norm in PLACEHOLDER_TOKENS:
         errors.append(f"UNVERIFIED_CLAIM: placeholder 'evidence={first_tok}' is forbidden: {joined}")
         return
 
     ev_target = LINE_ANCHOR_RE.sub("", raw_ev).strip()
-    ev_norm = ev_target.strip(".,;:!?。；，！？\"'`()[]<>-—…").lower()
+    ev_norm = ev_target.strip(EVIDENCE_STRIP_CHARS).lower()
     if not ev_target or not ev_norm or ev_norm in PLACEHOLDER_TOKENS:
         errors.append(f"UNVERIFIED_CLAIM: empty local 'evidence=' target: {joined}")
         return
@@ -1009,11 +2267,35 @@ def _validate_claim_evidence(bullet_lines: list[str], root: Path, errors: list[s
         errors.append(
             f"MISSING_LOCAL_EVIDENCE: '{ev_target}' is not an existing local file (prefix remote paths with 'remote:' or 'gpu01:'): {joined}"
         )
+        return
+
+    try:
+        resolved = cand_path.resolve()
+        stat_res = resolved.stat()
+        if _is_verified_archived_card(root, cand_path, resolved, stat_res):
+            return
+        if (
+            _is_circular_doc_name(cand_path.name) or _is_circular_doc_name(resolved.name)
+            or cand_path.name.casefold() == "track_ledger.jsonl"
+            or resolved.name.casefold() == "track_ledger.jsonl"
+            or _has_phase_component(root, cand_path) or _has_phase_component(root, resolved)
+            or _has_tracks_component(root, cand_path) or _has_tracks_component(root, resolved)
+            or (stat_res.st_nlink > 1 and _links_to_nested_governance(root, resolved))
+        ):
+            errors.append(f"CIRCULAR_CLAIM_EVIDENCE: {joined}")
+        elif _validate_verify_receipt_json(cand_path, resolved, stat_res, root=root) is False:
+            errors.append(f"INVALID_VERIFY_RECEIPT: {joined}")
+        elif _is_link_or_reparse(cand_path) or (
+            resolved.is_relative_to(root) and not _has_safe_uncollapsed_path(root, cand_path, resolved)
+        ):
+            errors.append(f"CIRCULAR_CLAIM_EVIDENCE: {joined}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        errors.append(f"UNVERIFIED_CLAIM: cannot inspect '{ev_target}': {exc}")
 
 
 def _has_valid_test_spec(bullet: str) -> bool:
     for m in TEST_SPEC_CAPTURE_RE.finditer(bullet):
-        tok = m.group(1).strip(".,;:!?。；，！？\"'`()[]<>-—…")
+        tok = m.group(1).strip(".,;:!?\u3002\uff1b\uff0c\uff01\uff1f\"'`()[]<>-—…")
         if tok and tok.lower() not in PLACEHOLDER_TOKENS:
             return True
     return False
@@ -1082,23 +2364,51 @@ def lint_or_boot(
 
     auto_lines = [ln.rstrip("\r\n") for ln in raw_lines[: close_idx + 1]]
     auto_block_text = "\n".join(auto_lines[1:])
-    gpu_row_m = re.search(r"^\| gpu01 \| (.+?) \| - \| - \|$", auto_block_text, flags=re.MULTILINE)
-    gpu01_cell = gpu_row_m.group(1).strip() if gpu_row_m else ""
-    if not GPU01_INFO_RE.fullmatch(gpu01_cell):
-        errors.append(
-            f"UNPROBED_GPU01_STATE: '{gpu01_cell}' must match '<branch>@<sha> dirty=yes|no [jobs=...]' or 'N/A-local-only'"
-        )
+    parsed_track_remotes: dict[str, str] | None = None
+    gpu01_cell = ""
+    if len(auto_lines) == 12:
+        t_rows = [AUTO_GPU_2TRACK_RE.fullmatch(ln) for ln in auto_lines[9:11]]
+        if not all(t_rows):
+            errors.append("UNPROBED_GPU01_STATE: malformed 2-track gpu01 rows in AUTO block")
+            return 1, errors, ""
+        parsed_track_remotes = {}
+        expect_parts: list[str] = []
+        for m in t_rows:
+            assert_tid, assert_info = m.group(1), m.group(2).strip()
+            if not GPU01_INFO_RE.fullmatch(assert_info):
+                errors.append(
+                    f"UNPROBED_GPU01_STATE: '{assert_info}' for track '{assert_tid}' must match "
+                    "'<branch>@<sha> dirty=yes|no [jobs=...]' or 'N/A-local-only'"
+                )
+            parsed_track_remotes[assert_tid] = assert_info
+            expect_parts.append(f"{assert_tid}={assert_info}")
+        gpu01_cell = "; ".join(expect_parts)
+    else:
+        gpu_row_m = re.search(r"^\| gpu01 \| (.+?) \| - \| - \|$", auto_block_text, flags=re.MULTILINE)
+        gpu01_cell = gpu_row_m.group(1).strip() if gpu_row_m else ""
+        if not GPU01_INFO_RE.fullmatch(gpu01_cell):
+            errors.append(
+                f"UNPROBED_GPU01_STATE: '{gpu01_cell}' must match '<branch>@<sha> dirty=yes|no [jobs=...]' or 'N/A-local-only'"
+            )
 
     expected_auto_lines = _build_auto_lines(
-        root, gpu01_info=gpu01_cell, mode=mode_str, max_lines=max_lines,
+        root, gpu01_info=gpu01_cell if parsed_track_remotes is None else None, mode=mode_str, max_lines=max_lines,
         timestamp=ts_str, anchor_sha=anchor_sha, plan=plan, header_style=header_style,
+        track_remotes=parsed_track_remotes,
     )
-    if valid_anchor:
+    if valid_anchor and len(auto_lines) == len(expected_auto_lines):
         local_row_idx = 2 + AUTO_BODY_PREFIXES.index("| local (")
-        previous_head_row = expected_auto_lines[local_row_idx].split(" | ")
-        previous_head_row[2] = anchor_sha
-        if auto_lines[local_row_idx] == " | ".join(previous_head_row):
-            expected_auto_lines[local_row_idx] = auto_lines[local_row_idx]
+        if len(auto_lines) == 12:
+            local_row_idx = 8
+        if (
+            local_row_idx < len(auto_lines)
+            and auto_lines[local_row_idx].startswith("| local (")
+            and expected_auto_lines[local_row_idx].startswith("| local (")
+        ):
+            previous_head_row = expected_auto_lines[local_row_idx].split(" | ")
+            previous_head_row[2] = anchor_sha
+            if auto_lines[local_row_idx] == " | ".join(previous_head_row):
+                expected_auto_lines[local_row_idx] = auto_lines[local_row_idx]
     if auto_lines != expected_auto_lines:
         for idx, (act, exp) in enumerate(zip(auto_lines, expected_auto_lines, strict=False), start=1):
             if act != exp:
@@ -1180,9 +2490,22 @@ def _require_writable_plan(plan: dict) -> None:
         raise ValueError("\n".join(errors))
 
 
+def _dominant_eol(head_bytes: bytes) -> bytes:
+    counts = {b"\r\n": 0, b"\r": 0, b"\n": 0}
+    for tok in re.findall(rb"\r\n|\r|\n", head_bytes):
+        counts[tok] += 1
+    best_tok = b"\n"
+    best_cnt = -1
+    for tok in (b"\r\n", b"\n", b"\r"):
+        if counts[tok] > best_cnt:
+            best_cnt = counts[tok]
+            best_tok = tok
+    return best_tok if best_cnt > 0 else b"\n"
+
+
 def write_auto_in_place(
-    project_dir: Path, gpu01_info: str, mode: str, max_lines: int = 50, *,
-    anchor_sha: str | None = None,
+    project_dir: Path, gpu01_info: str | None = None, mode: str = "NORMAL", max_lines: int = 50, *,
+    anchor_sha: str | None = None, track_remotes: dict[str, str] | None = None,
 ) -> None:
     _validate_max_lines(max_lines)
     root = project_dir.resolve()
@@ -1191,7 +2514,7 @@ def write_auto_in_place(
     path = root / "00_SESSION_HANDOFF.md"
     auto_lines = _build_auto_lines(
         root, gpu01_info=gpu01_info, mode=mode, max_lines=max_lines,
-        anchor_sha=anchor_sha, local_head=anchor_sha, plan=plan,
+        anchor_sha=anchor_sha, local_head=anchor_sha, plan=plan, track_remotes=track_remotes,
     )
     if path.is_file():
         raw_bytes = path.read_bytes()
@@ -1210,10 +2533,8 @@ def write_auto_in_place(
         if AUTO_MARKER_RE.search(tail_bytes.decode("utf-8", errors="replace")):
             raise ValueError("CORRUPTED_AUTO_BLOCK: unexpected extra AUTO marker after closing marker")
         _locate_strict_auto_span(head_text)
-        endings = re.findall(rb"\r\n|\r|\n", head_bytes) + [b""]
-        new_header_and_auto = b"".join(
-            line.encode("utf-8") + ending for line, ending in zip(auto_lines, endings, strict=True)
-        )
+        eol = _dominant_eol(head_bytes)
+        new_header_and_auto = eol.join(line.encode("utf-8") for line in auto_lines)
         out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + new_header_and_auto + tail_bytes
         path.write_bytes(out_bytes)
         return
@@ -1223,12 +2544,64 @@ def write_auto_in_place(
     )
 
 
-def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info: str) -> None:
+def _already_initialized(root: Path) -> bool:
+    return (root / "00_SESSION_HANDOFF.md").is_file() or (
+        root.is_dir() and any(MASTER_PLAN_NAME_RE.fullmatch(path.name) for path in root.iterdir() if path.is_file())
+    )
+
+
+def _init_workspace_git(root: Path, project_name: str, plan_file: Path) -> None:
+    ignore = root / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text(
+            "__pycache__/\n*.py[cod]\n.pytest_cache/\n.ruff_cache/\n.venv/\n"
+            "*.parquet\n*.pt\n*.pth\n*.ckpt\n*.chk\n*.safetensors\n*.bin\n*.h5\n*.hdf5\n*.npz\n*.npy\n"
+            "*.tar\n*.tar.gz\n*.tgz\n*.zip\n*.7z\ndata/raw/\ndata/sealed/\ncheckpoints/\n"
+            "!*.sha256\n!split_manifest.json\n!DATASET_CARD.md\n!VERIFY_RECEIPT*.json\n",
+            encoding="utf-8",
+        )
+    progress = root / "PROGRESS.md"
+    if not progress.exists():
+        progress.write_text(
+            f"# {project_name} Progress\n\nRecord dated attempts, observations, and evidence links here.\n",
+            encoding="utf-8",
+        )
+
+    def run(*args: str, required: bool = True) -> int:
+        try:
+            proc = _run_git(root, *args)
+        except OSError as exc:
+            raise ValueError(f"GIT_INIT_FAILED: git {' '.join(args)}: {exc}") from exc
+        if required and proc.returncode != 0:
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(f"GIT_INIT_FAILED: git {' '.join(args)} exited {proc.returncode}: {detail}")
+        return proc.returncode
+
+    if run("init", "-b", "main", required=False) != 0:
+        run("init")
+        run("symbolic-ref", "HEAD", "refs/heads/main")
+    identity = ()
+    for key in ("user.name", "user.email"):
+        rc, value = _git(root, "config", key)
+        if rc != 0 or not value:
+            identity = ("-c", "user.name=anti-drift-init", "-c", "user.email=anti-drift-init@localhost")
+            break
+    run("add", "--", ignore.name, "AGENTS.md", plan_file.name, "phases/Phase_0_Contract.md", progress.name)
+    run(*identity, "commit", "-m", f"chore(init): scaffold {project_name} coordinator workspace")
+    run("checkout", "-b", "dev/workspace")
+
+
+def init_coordinator_workspace(
+    project_dir: Path, project_name: str, gpu01_info: str, *, init_git: bool = True, already_init: bool = False,
+) -> None:
     project_name = _validate_project_slug(project_name)
     if gpu_err := _validate_gpu01_cli(gpu01_info):
         raise ValueError(gpu_err)
     root = project_dir.resolve()
+    already_init = already_init or _already_initialized(root)
     root.mkdir(parents=True, exist_ok=True)
+    rc_top, top = _git(root, "rev-parse", "--show-toplevel")
+    has_own_git = rc_top == 0 and bool(top) and Path(top).resolve() == root
     is_local = gpu01_info == "N/A-local-only"
     agents_file = root / "AGENTS.md"
     if not agents_file.exists():
@@ -1242,6 +2615,8 @@ def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info:
         agents_file.write_text(
             f"# AGENTS.md — {project_name} Coordination, Write/Review Separation & Anti-Drift Redlines\n\n"
             + wt_rule
+            + "- **Dual-Site Git**: Version coordination on `main` and `dev/workspace` and experiments in their remote Git repo. "
+            "Keep raw data, checkpoints and sealed hold-outs outside Git. Track immutable data SHA-256 manifests.\n"
             + "- **Language Isolation**: Keep all internal plans, docs, code, logs, commits, agent-to-agent briefs, "
             "and remote `gpu01`/`bwg` communications in 100% English; reply to the human user in plain ELI5 user language.\n"
             + "- **3-State Exit**: Every run MUST exit as `DONE` (with `VERIFY_RECEIPT.json`), "
@@ -1316,6 +2691,8 @@ def init_coordinator_workspace(project_dir: Path, project_name: str, gpu01_info:
                 "`verify_evidence: logs/VERIFY_RECEIPT.json`, and move this card to `phases/completed/`.\n",
                 encoding="utf-8",
             )
+    if init_git and not has_own_git and not already_init:
+        _init_workspace_git(root, project_name, plan_file)
     write_auto_in_place(root, gpu01_info=gpu01_info, mode="NORMAL")
 
 
@@ -1340,7 +2717,9 @@ def _load_baseline_anchor():
     return None
 
 
-def _require_clean_worktree(root: Path, allowed_untracked: str | None, *, boot: bool = False) -> str | None:
+def _require_clean_worktree(
+    root: Path, allowed_untracked: str | Sequence[str] | None, *, boot: bool = False
+) -> str | None:
     if _git(root, "rev-parse", "--is-inside-work-tree") != (0, "true"):
         return None
     rc, dirty = _git_dirty(root, allowed_untracked)
@@ -1383,6 +2762,52 @@ def _validate_gpu01_cli(gpu01_info: str) -> str | None:
     return f"INVALID_GPU01_INFO: '{gpu01_info}' must match '<branch>@<sha> dirty=yes|no [jobs=...]' or 'N/A-local-only'"
 
 
+def _parse_track_remotes(raw_items: list[str] | None) -> tuple[dict[str, str] | None, str | None]:
+    if not raw_items:
+        return None, None
+    out: dict[str, str] = {}
+    for item in raw_items:
+        if "=" not in item:
+            return None, f"INVALID_TRACK_REMOTE: expected '<track_id>=<gpu01_info>', got '{item}'"
+        tid, info = item.split("=", 1)
+        if TRACK_ID_RE.fullmatch(tid) is None:
+            return None, f"INVALID_TRACK_REMOTE: invalid track id '{tid}'"
+        if tid in out:
+            return None, f"INVALID_TRACK_REMOTE: duplicate track id '{tid}'"
+        if gpu_err := _validate_gpu01_cli(info):
+            return None, f"INVALID_TRACK_REMOTE: {gpu_err}"
+        out[tid] = info
+    return out, None
+
+
+def _validate_remote_args_for_plan(
+    plan: dict, gpu01_info: str | None, raw_track_remotes: list[str] | None
+) -> tuple[str | None, dict[str, str] | None, str | None]:
+    active_tracks = plan.get("active_tracks") or []
+    k_live = len(active_tracks)
+    if raw_track_remotes and gpu01_info is not None:
+        return None, None, "INVALID_TRACK_REMOTE: cannot combine --track-remote with --gpu01-info"
+    if k_live == 2:
+        if gpu01_info is not None:
+            return None, None, "INVALID_TRACK_REMOTE: 2-track plan requires --track-remote instead of --gpu01-info"
+        t_map, err = _parse_track_remotes(raw_track_remotes)
+        if err:
+            return None, None, err
+        if t_map is None or set(t_map.keys()) != set(active_tracks):
+            return (
+                None,
+                None,
+                f"INVALID_TRACK_REMOTE: must provide exact track remotes for {active_tracks}",
+            )
+        return None, t_map, None
+    if raw_track_remotes:
+        return None, None, "INVALID_TRACK_REMOTE: --track-remote is only valid for 2-track plans"
+    resolved_gpu = gpu01_info if gpu01_info is not None else "N/A-local-only"
+    if err := _validate_gpu01_cli(resolved_gpu):
+        return None, None, err
+    return resolved_gpu, None, None
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1394,13 +2819,20 @@ def main() -> int:
         default=None,
         help="Root directory for --init <project_slug> (overrides ANTI_DRIFT_PROJECTS_ROOT; defaults to ./projects)",
     )
-    parser.add_argument("--gpu01-info", default="N/A-local-only", help="'<branch>@<sha> dirty=yes|no [jobs=...]' or 'N/A-local-only'")
+    parser.add_argument("--gpu01-info", default=None, help="'<branch>@<sha> dirty=yes|no [jobs=...]' or 'N/A-local-only'")
+    parser.add_argument(
+        "--track-remote",
+        action="append",
+        default=None,
+        help="Repeatable '<track_id>=<gpu01_info>' for 2-track AUTO blocks",
+    )
     parser.add_argument("--mode", choices=["NORMAL", "STUCK"], default="NORMAL")
     parser.add_argument("--max-lines", type=int, default=50)
     parser.add_argument("--baseline-tag", default=None, help="Explicit baseline/* Git tag to anchor against")
     parser.add_argument("--no-smoke", action="store_true", help="Skip baseline smoke_cmd execution")
     parser.add_argument("--require-signed", action="store_true", help="Require git verify-tag signature check")
     parser.add_argument("--init", metavar="PROJECT_SLUG", help="Scaffold a two-layer coordinator workspace using a strict ASCII slug")
+    parser.add_argument("--no-git", action="store_true", help="Skip Git setup during --init")
     parser.add_argument("--write-auto", action="store_true", help="Refresh ONLY <!-- AUTO --> block in place")
     parser.add_argument("--lint", action="store_true", help="Outgoing pre-handoff anti-poisoning & plan-sync check")
     parser.add_argument("--boot", action="store_true", help="Incoming zero-trust cold-boot verification")
@@ -1435,8 +2867,14 @@ def main() -> int:
     if args.projects_root is not None and args.init is None:
         print("INVALID_ARGS: --projects-root is only valid with --init <project_slug>", file=sys.stderr)
         return 1
+    if args.no_git and args.init is None:
+        print("INVALID_ARGS: --no-git is only valid with --init <project_slug>", file=sys.stderr)
+        return 1
     if args.projects_root is not None and not args.projects_root.strip():
         print("INVALID_ARGS: --projects-root must be a non-empty directory path", file=sys.stderr)
+        return 1
+    if args.track_remote and (args.init is not None or args.lint or args.boot):
+        print("INVALID_TRACK_REMOTE: --track-remote is not allowed with --init, --lint, or --boot", file=sys.stderr)
         return 1
 
     if args.init is not None:
@@ -1445,20 +2883,19 @@ def main() -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        if err := _validate_gpu01_cli(args.gpu01_info):
+        gpu_val = args.gpu01_info if args.gpu01_info is not None else "N/A-local-only"
+        if err := _validate_gpu01_cli(gpu_val):
             print(err, file=sys.stderr)
             return 1
         root = _resolve_init_project_dir(slug, args.project_dir, args.projects_root)
-        already_init = (root / "00_SESSION_HANDOFF.md").is_file() or (
-            root.is_dir() and any(MASTER_PLAN_NAME_RE.fullmatch(p.name) for p in root.iterdir() if p.is_file())
-        )
+        already_init = _already_initialized(root)
         if already_init:
             dirty_err = _require_clean_worktree(root, None)
-            if dirty_err or inspect_plan(root)["untracked_card"] is not None:
+            if dirty_err or inspect_plan(root)["untracked_cards"]:
                 print(dirty_err or "DIRTY_WORKTREE: Uncommitted changes outside 00_SESSION_HANDOFF.md.", file=sys.stderr)
                 return 1
         try:
-            init_coordinator_workspace(root, slug, gpu01_info=args.gpu01_info)
+            init_coordinator_workspace(root, slug, gpu_val, init_git=not args.no_git, already_init=already_init)
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -1491,8 +2928,8 @@ def main() -> int:
             for error in plan["drift_errors"]:
                 print(error, file=sys.stderr)
             return 1
-        dirty_err = _require_clean_worktree(root, None if args.write_auto else plan["untracked_card"], boot=args.boot)
-        if dirty_err or (args.write_auto and plan["untracked_card"] is not None):
+        dirty_err = _require_clean_worktree(root, None if args.write_auto else plan["untracked_cards"], boot=args.boot)
+        if dirty_err or (args.write_auto and plan["untracked_cards"]):
             print(dirty_err or "DIRTY_WORKTREE: Uncommitted changes outside 00_SESSION_HANDOFF.md.", file=sys.stderr)
             return 1
         anchor = _check_baseline_anchor(
@@ -1500,7 +2937,8 @@ def main() -> int:
         )
 
     if args.write_auto:
-        if err := _validate_gpu01_cli(args.gpu01_info):
+        resolved_gpu, t_map, err = _validate_remote_args_for_plan(plan, args.gpu01_info, args.track_remote)
+        if err:
             print(err, file=sys.stderr)
             return 1
         try:
@@ -1510,7 +2948,10 @@ def main() -> int:
                 rc, anchor_sha = _git(root, "rev-parse", "--short", "HEAD")
                 if rc != 0 or not re.fullmatch(r"[0-9a-f]{4,40}", anchor_sha):
                     raise ValueError("INVALID_HANDOFF_ANCHOR: cannot resolve the verified HEAD")
-            write_auto_in_place(root, gpu01_info=args.gpu01_info, mode=mode, max_lines=args.max_lines, anchor_sha=anchor_sha)
+            write_auto_in_place(
+                root, gpu01_info=resolved_gpu, mode=mode, max_lines=args.max_lines,
+                anchor_sha=anchor_sha, track_remotes=t_map,
+            )
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -1540,10 +2981,16 @@ def main() -> int:
                 print(f"DOMAIN_REDLINES ({anchor['tag']}): {disp}")
         return 0
 
-    if err := _validate_gpu01_cli(args.gpu01_info):
+    plan = inspect_plan(root)
+    resolved_gpu, t_map, err = _validate_remote_args_for_plan(plan, args.gpu01_info, args.track_remote)
+    if err:
         print(err, file=sys.stderr)
         return 1
-    print(render_auto_block(root, gpu01_info=args.gpu01_info, mode=args.mode, max_lines=args.max_lines))
+    print(
+        render_auto_block(
+            root, gpu01_info=resolved_gpu, mode=args.mode, max_lines=args.max_lines, track_remotes=t_map
+        )
+    )
     return 0
 
 
