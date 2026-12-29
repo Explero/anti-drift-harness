@@ -54,11 +54,14 @@ anti-drift-harness/
 │   │   ├── ketchup/                     # 1-minute plain-language progress & decision briefing
 │   │   ├── sharpen/                     # Prompt deepener (deeper, not bigger)
 │   │   ├── reframe/                     # 8–12 high-leverage expert terms & cross-field analogies
-│   │   └── kickoff/                     # S0/S3 universal project framing & route-pivot protocol + domain profiles
+│   │   ├── kickoff/                     # S0/S3 universal project framing & route-pivot protocol + domain profiles
+│   │   ├── upgrade/                     # 5-stage /upgrade governance pipeline & check_upgrade_spec.py
+│   │   └── flight-guard/                # Dual-pillar pre/post-flight contracts, training health & fork probes
 │   └── codex/
 │       └── project-handoff/             # Codex compaction/size handoff reminder hook + tests
 ├── templates/
-│   └── starter-kit/                     # Minimal 6-file local_baseline Day-1 starter repo template
+│   ├── starter-kit/                     # Minimal 6-file local_baseline Day-1 starter repo template
+│   └── flight-guard/                    # Stdlib flight_telemetry.py emitter adapter
 ├── exp-kit/                             # Layer 3 — Experimental workspace gatekeeper (v2.3)
 │   ├── pyproject.toml
 │   ├── src/expkit/                      # Trunk-anchored locks, scout channel, empirical & v2.3 gates
@@ -100,6 +103,10 @@ Scoped strictly to ML / scientific experiment workspaces (completely optional fo
 ## Quick Verification (Run All Tests)
 
 **v3.3.3** adds dual-site Git traceability and immutable data SHA-256 anchors. New coordinator workspaces start with a scaffold commit on `main` and check out `dev/workspace`. Use `--no-git` only with `--init` to opt out. Keep raw data, checkpoints and sealed hold-outs outside both Git repositories, and version the data hashes and split manifest. Handoff rejects circular claims and validates local `VERIFY_RECEIPT*.json` citations. ML R3 opens with the six-row Plan-to-Code Parity Table backed by full production source and measured runtime values.
+
+**v3.3.4** adds backward-compatible Layer-2 governance upgrades: draft card staging in `phases/drafts/*.md` (`status: DRAFT`, `<= 120` lines / `24 KiB`), opt-in 2-track parallel phase cards (`track=<id>`) with multi-row `<!-- AUTO -->` blocks and append-only `tracks/TRACK_LEDGER.jsonl` incident/run tracking, single-branch `dev/workspace` conventions, the 5-stage `/upgrade` pipeline (`upgrade_spec_v1` + `check_upgrade_spec.py` enforcing diff scope and live-config SHA-256 parity), and Flight Guard v1 (`check_training_health.py` + `ml-chem.md` pre-flight/mid-flight audit hooks).
+
+**v3.3.5** ships `flight-guard v2` — dual-pillar silent pre/post-flight contracts, live training dynamics, and non-destructive fork probes: `check_eval_integrity.py` (eval/split integrity, anti-cheat lint, and diff checks), `check_fork_probe.py` with a raw-signal Pathology Zoo, `templates/flight-guard/flight_telemetry.py` stdlib telemetry emitter, `SCHEMAS_V2.json` as the frozen runtime schema source of truth, `QUARANTINE_OVERLAY.md` + `EXTERNAL_ASSETS.json` for curated external skill reuse, and `RUN_START` / `PROBE_RESULT` / `DEAD_END` ledger events in `extract_handoff_state.py`.
 
 ```bash
 python -B -O -m pytest -p no:cacheprovider -q local-guard/hooks/tests skills/gemini/handoff/tests skills/gemini/pin/tests skills/codex/project-handoff/tests

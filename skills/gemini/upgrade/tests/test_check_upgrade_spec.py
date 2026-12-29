@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -49,15 +50,16 @@ class TestCheckUpgradeSpec(unittest.TestCase):
             tmp = Path(td)
             mutations = [
                 ("bad_tier", orig.replace("tier: 2", "tier: 9")),
-                ("bad_status", orig.replace("status: APPROVED", "status: BOGUS")),
+                ("bad_status", re.sub(r"(?m)^status: (?:APPROVED|IMPLEMENTED)$", "status: BOGUS", orig, count=1)),
                 ("bom", "\ufeff" + orig),
                 ("crlf", orig.replace("\n", "\r\n")),
                 ("cjk", orig + "\n# \u6d4b\u8bd5\n"),
                 ("unlock_hooks", orig.replace("### Allowed Edit Paths\n", "### Allowed Edit Paths\n- `local-guard/hooks/runtime_guard.py`\n")),
-                ("unapproved_draft", orig.replace("status: APPROVED", "status: DRAFT")),
+                ("unapproved_draft", re.sub(r"(?m)^status: (?:APPROVED|IMPLEMENTED)$", "status: DRAFT", orig, count=1)),
             ]
             for label, body in mutations:
                 with self.subTest(case=label):
+                    self.assertNotEqual(body, orig, f"Mutation was a no-op for {label}")
                     p = tmp / f"{label}.md"
                     p.write_bytes(body.encode("utf-8"))
                     extra = ["--require-approved"] if label == "unapproved_draft" else []

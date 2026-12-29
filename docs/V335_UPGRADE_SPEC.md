@@ -4,7 +4,7 @@ title: anti-drift-harness v3.3.5 Flight Guard v2 Dual-Pillar Silent Contracts, L
 target_release: v3.3.5
 tier: 2
 base_commit: 71c06e70a164a20739bb3714352eee9fcb46074d
-status: APPROVED
+status: IMPLEMENTED
 layer1_unlock: false
 spec_redteam_rounds: 3
 spec_redteam_verdict: PASS_WITH_NOTES
