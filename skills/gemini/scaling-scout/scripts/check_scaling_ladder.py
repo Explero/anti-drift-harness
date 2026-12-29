@@ -33,9 +33,6 @@ SHA256_HEX_RE = _TH.SHA256_HEX_RE
 SCHEMAS_V1_PATH = Path(__file__).resolve().parents[1] / "references" / "SCALING_SCHEMAS_V1.json"
 INT_STR_RE = re.compile(r"^[0-9]+$")
 EXP_CLAMP = 700.0
-COORD_ALLOWED_KEYS = frozenset(
-    {"schema", "arch_id", "arch_uses_equivariant_irreps", "width_checks", "irrep_checks", "lr_sweep"}
-)
 EXIT2_CODES = frozenset(
     {
         "SCHEMA_ERROR",
@@ -372,11 +369,19 @@ def _refine_3p(
     return e_val, beta0, alpha, loss
 
 
-def _pack_fit(log_cs: list[float], log_ls: list[float], e_val: float, beta0: float, alpha: float, e_phys: float) -> dict[str, float]:
+def _pack_fit(
+    log_cs: list[float],
+    log_ls: list[float],
+    e_val: float,
+    beta0: float,
+    alpha: float,
+    e_phys: float,
+    delta: float,
+) -> dict[str, float]:
     if alpha <= 0.0:
         alpha = 0.0
         e_val = e_phys
-        beta0, _ = _fit_const_huber(log_ls, e_val, 0.005)
+        beta0, _ = _fit_const_huber(log_ls, e_val, delta)
     a_val = math.exp(beta0)
     resids: list[float] = []
     for lc, ll in zip(log_cs, log_ls, strict=True):
@@ -434,7 +439,7 @@ def fit_power_law_huber(
 
     if two_param:
         b0, al, _ = _refine_2p(log_cs, f_ls, log_ls, ep, dl)
-        return _pack_fit(log_cs, log_ls, ep, b0, al, ep)
+        return _pack_fit(log_cs, log_ls, ep, b0, al, ep, dl)
 
     # 3-param fit: start with exact 2-param candidate at e_phys
     b0_best, al_best, best_loss = _refine_2p(log_cs, f_ls, log_ls, ep, dl)
@@ -513,7 +518,7 @@ def fit_power_law_huber(
             if loss_lm < best_loss:
                 best_e, b0_best, al_best, best_loss = e_lm, b0_lm, al_lm, loss_lm
 
-    return _pack_fit(log_cs, log_ls, best_e, b0_best, al_best, ep)
+    return _pack_fit(log_cs, log_ls, best_e, b0_best, al_best, ep, dl)
 
 
 def predict_power_law(params: dict[str, float], c: float) -> float:
@@ -535,7 +540,7 @@ def predict_power_law(params: dict[str, float], c: float) -> float:
 def _validate_scaling_tournament(contract: dict[str, object], schemas: dict[str, object]) -> dict[str, object]:
     st = contract.get("scaling_tournament")
     if not isinstance(st, dict):
-        raise TypeError("SCHEMA_ERROR: contract.scaling_tournament is required and must be an object")
+        raise ValueError("SCHEMA_ERROR: contract.scaling_tournament is required and must be an object")  # noqa: TRY004
     req_keys = set(schemas["contract_scaling_tournament_required_keys"])  # type: ignore[arg-type]
     opt_keys = set(schemas["contract_scaling_tournament_optional_keys"])  # type: ignore[arg-type]
     _check_keys(st, req_keys, opt_keys, "contract.scaling_tournament")
@@ -604,7 +609,7 @@ def _validate_scaling_tournament(contract: dict[str, object], schemas: dict[str,
         if not isinstance(arch_id, str) or not arch_id.strip():
             raise ValueError("SCHEMA_ERROR: seed_plan arch_id must be a non-empty string")
         if not isinstance(entry, dict):
-            raise TypeError(f"SCHEMA_ERROR: seed_plan[{arch_id}] must be an object")
+            raise ValueError(f"SCHEMA_ERROR: seed_plan[{arch_id}] must be an object")  # noqa: TRY004
         _check_keys(entry, {"family", "rungs"}, set(), f"seed_plan[{arch_id}]")
         family = _req_nonempty_str(entry, "family", f"seed_plan[{arch_id}]")
         raw_rungs = entry["rungs"]
@@ -698,7 +703,7 @@ def _validate_and_pair_ledger(
 
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
-            raise TypeError(f"SCHEMA_ERROR: ledger row {idx} must be an object")
+            raise ValueError(f"SCHEMA_ERROR: ledger row {idx} must be an object")  # noqa: TRY004
         rtype = row.get("record_type")
         if rtype not in rec_schemas:  # type: ignore[operator]
             raise ValueError(f"SCHEMA_ERROR: ledger row {idx} has invalid record_type {rtype!r}")
@@ -1081,6 +1086,7 @@ def evaluate_ladder(
         else:
             if any(n_rungs_map[a] < 3 for a in arch_ids):
                 gate_codes.add("INSUFFICIENT_LADDER_POINTS")
+                fit_policy_used = "2param_advisory" if all(n_rungs_map[a] < 4 for a in arch_ids) else "auto_mixed"
             else:
                 for a in arch_ids:
                     if n_rungs_map[a] == 3:
@@ -1096,6 +1102,24 @@ def evaluate_ladder(
         ref_c = c_max_map[arch_ids[0]]
         if any(not math.isclose(c_max_map[a], ref_c, rel_tol=1e-9, abs_tol=1e-12) for a in arch_ids[1:]):
             gate_codes.add("INCOMPARABLE_MAX_PROXY_C")
+
+    e_max_frac = float(consts["e_max_frac"])  # type: ignore[index]
+    if budget_regime == "program_budget" and fit_policy != "max_proxy":
+        min_l_bar_pre = float("inf")
+        for aid in arch_ids:
+            for rid, _c_val, seeds in arch_rungs_sorted[aid]:
+                vals = [
+                    float(results[(aid, rid, s)]["metric_value"])
+                    for s in seeds
+                    if results[(aid, rid, s)]["status"] == "ok"
+                    and results[(aid, rid, s)]["metric_value"] is not None
+                    and float(results[(aid, rid, s)]["metric_value"]) > 0.0
+                ]
+                if vals:
+                    zb_pre = math.fsum(math.log(v) for v in vals) / len(vals)
+                    min_l_bar_pre = min(min_l_bar_pre, math.exp(zb_pre))
+        if math.isfinite(min_l_bar_pre) and e_phys >= e_max_frac * min_l_bar_pre:
+            raise ValueError(f"INVALID_E_PHYS: e_phys ({e_phys}) >= {e_max_frac} * min(L_bar) ({min_l_bar_pre})")
 
     if gate_codes:
         per_arch_fail: dict[str, dict[str, object]] = {}
@@ -1188,10 +1212,6 @@ def evaluate_ladder(
                     nu_eff[a] = nu_pool
                     var_eff[a] = max(var_seed_map[a], pool_floor_frac * var_pool)
     sigma_eff = {a: math.sqrt(var_eff[a]) for a in arch_ids}
-
-    e_max_frac = float(consts["e_max_frac"])  # type: ignore[index]
-    if not use_max_proxy and e_phys >= e_max_frac * min_l_bar_all:
-        raise ValueError(f"INVALID_E_PHYS: e_phys ({e_phys}) >= {e_max_frac} * min(L_bar) ({min_l_bar_all})")
 
     top_codes: set[str] = set()
     top_warnings: set[str] = set()
@@ -1474,10 +1494,12 @@ def evaluate_ladder(
             >= pareto_ratio * (math.fsum(float(x) for x in lead_tps) / len(lead_tps))  # type: ignore[arg-type]
         )
         cp_shield = (
-            all(type(x) is bool for x in a_cps)
+            bool(a_cps)
+            and bool(lead_cps)
+            and all(type(x) is bool for x in a_cps)
             and all(type(x) is bool for x in lead_cps)
             and all(x is True for x in a_cps)
-            and all(x is False for x in lead_cps)
+            and not all(x is True for x in lead_cps)
         )
         if tp_shield or cp_shield:
             shielded.add(aid)
@@ -1607,7 +1629,7 @@ def _evaluate_coord(
         by_layer: dict[str, list[float]] = {}
         for idx, item in enumerate(width_checks):
             if not isinstance(item, dict):
-                raise TypeError(f"SCHEMA_ERROR: width_checks[{idx}] must be object")
+                raise ValueError(f"SCHEMA_ERROR: width_checks[{idx}] must be object")  # noqa: TRY004
             _check_keys(item, {"width", "layers"}, set(), f"width_checks[{idx}]")
             w = _req_int(item, "width", f"width_checks[{idx}]", min_val=1)
             if w in seen_w:
@@ -1641,7 +1663,7 @@ def _evaluate_coord(
         by_layer_irrep: dict[tuple[str, str], list[float]] = {}
         for idx, item in enumerate(irrep_checks):
             if not isinstance(item, dict):
-                raise TypeError(f"SCHEMA_ERROR: irrep_checks[{idx}] must be object")
+                raise ValueError(f"SCHEMA_ERROR: irrep_checks[{idx}] must be object")  # noqa: TRY004
             _check_keys(item, {"width", "layers"}, set(), f"irrep_checks[{idx}]")
             w = _req_int(item, "width", f"irrep_checks[{idx}]", min_val=1)
             if w in seen_iw:
@@ -1679,7 +1701,7 @@ def _evaluate_coord(
         entries: list[tuple[float, float]] = []
         for idx, item in enumerate(lr_sweep):
             if not isinstance(item, dict):
-                raise TypeError(f"SCHEMA_ERROR: lr_sweep[{idx}] must be object")
+                raise ValueError(f"SCHEMA_ERROR: lr_sweep[{idx}] must be object")  # noqa: TRY004
             _check_keys(item, {"lr", "val_loss"}, set(), f"lr_sweep[{idx}]")
             lr_v = _req_float(item, "lr", f"lr_sweep[{idx}]", gt=0.0)
             vl_v = _req_float(item, "val_loss", f"lr_sweep[{idx}]")
@@ -1774,7 +1796,7 @@ def main(argv: list[str] | None = None) -> int:
         return ec
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
-    except (ValueError, TypeError, KeyError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, TypeError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(_format_exit2(exc), file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001
