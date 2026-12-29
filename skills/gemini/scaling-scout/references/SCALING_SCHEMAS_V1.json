@@ -1,0 +1,334 @@
+{
+  "schema_version": "scaling_schemas_v1",
+  "spec_release": "v3.3.6",
+  "output_schemas": {
+    "verdict": "scaling_verdict_v1",
+    "coord_verdict": "scaling_coord_verdict_v1",
+    "coord_input": "scaling_coord_v1"
+  },
+  "strict_jsonl": {
+    "encoding": "utf-8",
+    "forbid_bom": true,
+    "forbid_blank_lines": true,
+    "require_dict_rows": true,
+    "forbid_duplicate_keys": true,
+    "forbid_nonfinite": true,
+    "require_regular_nonlink": true,
+    "require_st_nlink_one": true
+  },
+  "allowlists": {
+    "budget_regimes": [
+      "single_run",
+      "program_budget"
+    ],
+    "ladder_modes": [
+      "fixed_N_epoch_ladder",
+      "multi_N_envelope_ladder",
+      "nested_subset_ladder",
+      "hybrid_fixed_D_plus_probe"
+    ],
+    "fit_policies": [
+      "auto",
+      "max_proxy",
+      "ci_union_4pt",
+      "3param_ladder"
+    ],
+    "fit_policies_used": [
+      "max_proxy",
+      "2param_advisory",
+      "ci_union_4pt",
+      "3param_ladder",
+      "auto_mixed"
+    ],
+    "compute_axes": [
+      "gpu_hours",
+      "flops",
+      "epochs"
+    ],
+    "schedulers": [
+      "wsd_1_minus_sqrt",
+      "linear_d2z"
+    ],
+    "wsd_schedulers": [
+      "wsd_1_minus_sqrt"
+    ],
+    "record_types": [
+      "LAUNCH",
+      "RESULT",
+      "OVERHEAD"
+    ],
+    "run_statuses": [
+      "ok",
+      "diverged",
+      "oom",
+      "nan"
+    ],
+    "verdicts": [
+      "PROMOTE",
+      "KEEP_BOTH",
+      "INCONCLUSIVE",
+      "GATE_FAIL"
+    ],
+    "per_arch_verdicts": [
+      "PROMOTE",
+      "KEEP_BOTH",
+      "ELIMINATE",
+      "INCONCLUSIVE",
+      "SCALE_INSTABILITY_BLOCKED"
+    ],
+    "coord_verdicts": [
+      "COORD_PASS",
+      "COORD_FAIL"
+    ],
+    "allowed_continuous_metrics": [
+      "val_loss",
+      "energy_mae",
+      "energy_rmse",
+      "force_mae",
+      "force_rmse",
+      "ef_composite_loss",
+      "barrier_mae",
+      "barrier_rmse",
+      "property_mae",
+      "property_rmse",
+      "nll_pos",
+      "clean_rmse_logsnr",
+      "geom_w1",
+      "fcd_2d",
+      "frechet_3d_frozen",
+      "mlip_force_rms_w90",
+      "ts_kabsch_rmsd",
+      "ts_mlip_barrier_mae"
+    ],
+    "banned_discrete_metrics": [
+      "success_at_k",
+      "fraction_stable",
+      "validity_pct",
+      "pass_rate",
+      "accuracy_threshold",
+      "top1_acc",
+      "exact_match"
+    ],
+    "equivariant_symmetry_groups": [
+      "E3",
+      "SE3",
+      "SO3"
+    ],
+    "allowed_eval_splits": [
+      "val_main"
+    ],
+    "allowed_selection_rules": [
+      "final_cooled"
+    ]
+  },
+  "constants": {
+    "lr_ratio_max": 0.1,
+    "wsd_decay_frac_min": 0.08,
+    "wsd_decay_frac_max": 0.25,
+    "full_horizon_decay_frac_min": 0.5,
+    "single_run_cap_frac_max": 0.25,
+    "program_budget_min_c_full_mult": 2.0,
+    "program_budget_cap_frac_max": 0.2,
+    "program_budget_c_full_mult_max": 1.0,
+    "eval_subcap_frac_max": 0.25,
+    "e_max_frac": 0.999,
+    "near_floor_warn_frac": 0.95,
+    "huber_delta_min": 0.001,
+    "huber_delta_max": 0.01,
+    "huber_sigma_mult": 1.345,
+    "outlier_abs_floor": 0.05,
+    "outlier_sigma_mult": 3.5,
+    "overfit_rel_floor": 0.005,
+    "slope_collapse_ratio": 0.25,
+    "llo_gap_mult": 1.5,
+    "extrap_4pt_max": 3.0,
+    "extrap_5pt_decision_max": 10.0,
+    "extrap_hard_max": 30.0,
+    "min_compute_decades": 1.0,
+    "min_multi_seed_rungs": 3,
+    "alpha": 0.05,
+    "p_best_elim_max": 0.05,
+    "required_seed": 42,
+    "min_n_boot": 1000,
+    "default_n_boot": 2000,
+    "homoscedastic_var_ratio_max": 4.0,
+    "pool_nu_threshold": 6,
+    "pool_var_floor_frac": 0.5,
+    "width_spread_max": 1.35,
+    "irrep_spread_max": 2.0,
+    "pareto_throughput_ratio": 1.5,
+    "entry_min_c_full_gpu_h": 24.0,
+    "entry_min_candidates": 4,
+    "wsd_cost_tol_frac": 0.95
+  },
+  "contract_scaling_tournament_required_keys": [
+    "budget_regime",
+    "ladder_mode",
+    "fit_policy",
+    "compute_axis",
+    "c_full_gpu_hours",
+    "program_budget_gpu_hours",
+    "c_target",
+    "search_budget_cap_gpu_hours",
+    "val_size",
+    "val_manifest_sha256",
+    "evaluator_sha256",
+    "eval_protocol_id",
+    "metric_name",
+    "gpu_sku",
+    "precision",
+    "hp_trials_per_arch",
+    "delta_prac",
+    "e_phys",
+    "seed_plan"
+  ],
+  "contract_scaling_tournament_optional_keys": [
+    "max_cpu_hours",
+    "preserve_family_diversity",
+    "min_distinct_families",
+    "initial_candidates"
+  ],
+  "ledger_record_schemas": {
+    "LAUNCH": {
+      "required_keys": [
+        "record_type",
+        "contract_sha256",
+        "arch_id",
+        "family",
+        "rung_id",
+        "seed",
+        "compute_c"
+      ],
+      "optional_keys": []
+    },
+    "RESULT": {
+      "required_keys": [
+        "record_type",
+        "arch_id",
+        "rung_id",
+        "seed",
+        "status",
+        "nonfinite_steps",
+        "compute_c",
+        "metric_name",
+        "metric_value",
+        "scheduler_type",
+        "peak_lr",
+        "lr_at_eval",
+        "decay_steps",
+        "total_steps",
+        "eval_step",
+        "cooled_final_step",
+        "selection_rule",
+        "eval_split",
+        "n_eval",
+        "val_manifest_sha256",
+        "evaluator_sha256",
+        "eval_protocol_id",
+        "gpu_sku",
+        "precision",
+        "hp_trials",
+        "incremental_train_gpu_hours",
+        "eval_gpu_hours"
+      ],
+      "optional_keys": [
+        "cpu_hours",
+        "throughput_samples_per_sec",
+        "canary_pass"
+      ]
+    },
+    "OVERHEAD": {
+      "required_keys": [
+        "record_type",
+        "stage",
+        "incremental_train_gpu_hours",
+        "eval_gpu_hours"
+      ],
+      "optional_keys": [
+        "cpu_hours"
+      ]
+    }
+  },
+  "coord_schema": {
+    "schema": "scaling_coord_v1",
+    "required_keys": [
+      "schema",
+      "arch_id",
+      "arch_uses_equivariant_irreps"
+    ],
+    "optional_keys": [
+      "width_checks",
+      "irrep_checks",
+      "lr_sweep"
+    ],
+    "min_width_checks": 3,
+    "min_irrep_checks": 1,
+    "min_irreps_per_layer": 2,
+    "min_lr_sweep": 3
+  },
+  "error_codes": [
+    "CONTRACT_SHA_MISMATCH",
+    "SCALE_INSTABILITY_BLOCKED",
+    "DISALLOWED_SCHEDULER",
+    "UNCOOLED_CHECKPOINT_FORBIDDEN",
+    "INVALID_COOLDOWN_FRAC",
+    "BEST_CKPT_CHERRY_PICK_FORBIDDEN",
+    "INVALID_EVAL_SPLIT",
+    "EVAL_DENOMINATOR_MISMATCH",
+    "VAL_MANIFEST_MISMATCH",
+    "INCOMPARABLE_EVAL_PROTOCOL",
+    "DISCRETE_METRIC_FORBIDDEN",
+    "DISALLOWED_METRIC",
+    "HARDWARE_SKU_MISMATCH",
+    "PRECISION_MISMATCH",
+    "UNEQUAL_HP_TRIALS",
+    "BUDGET_CAP_EXCEEDED",
+    "EVAL_SUBCAP_EXCEEDED",
+    "CPU_BUDGET_EXCEEDED",
+    "WSD_COST_UNDERREPORTED",
+    "SINGLE_RUN_3PARAM_FORBIDDEN",
+    "EXTRAPOLATION_RATIO_EXCEEDED",
+    "INSUFFICIENT_POINTS_FOR_3PARAM",
+    "INSUFFICIENT_LADDER_POINTS",
+    "INCOMPARABLE_MAX_PROXY_C",
+    "WIDTH_COORD_DRIFT",
+    "IRREP_BLOCK_STEP_DIVERGENCE",
+    "LR_EDGE_OF_GRID"
+  ],
+  "diagnostic_codes": [
+    "LADDER_OUTLIER_DETECTED",
+    "EPOCH_OVERFIT_REGIME",
+    "LLO_BACKTEST_VETO",
+    "FAMILY_DIVERSITY_SHIELD",
+    "PARETO_CANARY_SHIELD"
+  ],
+  "warning_codes": [
+    "NEAR_FLOOR_SATURATION",
+    "REPETITION_SATURATION_WARN",
+    "ADVISORY_EXTRAPOLATION_ONLY",
+    "ADVISORY_3PT_ONLY",
+    "INSUFFICIENT_COMPUTE_SPAN",
+    "INSUFFICIENT_MULTI_SEED_RUNGS",
+    "TOURNAMENT_SKIP_ADVISORY"
+  ],
+  "elimination_blocking_flags": [
+    "LADDER_OUTLIER_DETECTED",
+    "EPOCH_OVERFIT_REGIME",
+    "REPETITION_SATURATION_WARN",
+    "ADVISORY_EXTRAPOLATION_ONLY",
+    "ADVISORY_3PT_ONLY",
+    "INSUFFICIENT_COMPUTE_SPAN",
+    "INSUFFICIENT_MULTI_SEED_RUNGS"
+  ],
+  "exit2_codes": [
+    "SCHEMA_ERROR",
+    "CONTRACT_UNLOCKED_OR_DRIFTED",
+    "INVALID_E_PHYS",
+    "MISSING_LAUNCHED_SEED",
+    "UNREGISTERED_LAUNCH_SEED",
+    "UNREGISTERED_RESULT_SEED",
+    "DUPLICATE_RUN_RECORD",
+    "MISSING_IRREP_CHECKS",
+    "INTERNAL_ERROR"
+  ]
+}
