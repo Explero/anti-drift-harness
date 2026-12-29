@@ -26,6 +26,7 @@
   "trivial_baselines": null,
   "kill_criteria": null,
   "declared_stage_switches": null,
+  "scaling_tournament": null,
   "domain_pack_order": [
     "mlip",
     "flow_ts",
